@@ -1840,7 +1840,7 @@ pub struct Want<'a> {
     /// Subtitle languages to offer as renditions, most wanted first.
     pub subtitle_languages: &'a [String],
     /// The title's original language, as its catalogue names it: what tells a dub from original audio
-    /// (`subs::dub_language`). `None` is read as original audio.
+    /// (den-core's `subtitle_pick`, through `subs::plan`). `None` is read as original audio.
     pub original_language: Option<&'a str>,
     /// The video codecs the player takes (`h264`, `hevc`); empty is both. Without HEVC, H.264 releases
     /// are tried first and an HEVC one is transcoded on the GPU.

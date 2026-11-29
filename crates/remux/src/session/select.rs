@@ -595,10 +595,9 @@ pub async fn create(
         })?;
         Some(Requested { filename: f.to_string(), why })
     });
-    // What language the session's own audio is in, and whether it is a dub in it, so `plan()` can tell a dub's
-    // captions (forced/foreign-parts-only is right) apart from a subtitle over original audio (the full track is).
+    // What language the session's own audio is in, so `plan()` can tell a dub's captions (forced/foreign-parts-only
+    // is right) apart from a subtitle over original audio (the full track is) with the title's original language.
     let audio_lang = info.audio[audio].language.as_deref().map(crate::lang::canonical);
-    let dub = crate::subs::dub_language(audio_lang.as_deref(), want.original_language);
     let head_sum = resolved.head.get(..crate::subs::HASH_CHUNK as usize).map(crate::subs::chunk_sum);
     // den-subtitles' own list for the title, fetched now — before any rendition is promised — so `plan()`
     // offers a `den: true` language only when den-subtitles can actually serve it, never one it merely
@@ -636,14 +635,19 @@ pub async fn create(
         sub_base.is_some(),
         &info.subtitles,
         audio_lang.as_deref(),
-        dub,
+        want.original_language,
         &den_list,
     );
     let text_tracks: Vec<usize> = renditions.iter().filter_map(|r| r.own).collect();
     let subs = sub_base.map(|base| crate::subs::Subs { base, head_sum, cache: Default::default() });
     let named: Vec<(String, String)> =
         renditions.iter().map(|r| (r.lang.clone(), crate::subs::name(r))).collect();
-    let subtitles_line = crate::subs::describe_subtitles(&info.subtitles, &renditions, dub);
+    let subtitles_line = crate::subs::describe_subtitles(
+        &info.subtitles,
+        &renditions,
+        audio_lang.as_deref(),
+        want.original_language,
+    );
     let opened_key = opened_key(&source.base, &c);
     // A transcode's keyframes are its encoder's IDRs, in closed GOPs; a copy's are the release's own.
     let closed_gops = transcode || info.closed_gops;
