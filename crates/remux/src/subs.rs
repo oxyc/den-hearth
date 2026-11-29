@@ -64,101 +64,97 @@ pub fn name(r: &Rendition) -> String {
     }
 }
 
-/// A full track, read start to end: the best a track of a language can be, when the session's audio is in some
-/// other language and the viewer needs the whole dialogue translated.
-pub(crate) const FULL_TIER: u8 = 0;
-/// SDH: a full track plus sound descriptions. Ranked the same whichever language the audio is in — it is still a
-/// full track, just one also meant for a deaf or hard-of-hearing viewer.
-const SDH_TIER: u8 = 1;
-/// Forced, or foreign-parts-only: cues only over whatever is NOT in the session's own audio language. The best a
-/// track can be when the audio is a dub in this very language, where a full track would just repeat it.
-pub(crate) const FORCED_TIER: u8 = 2;
-
-/// A release's own track, before any audio-aware reordering: mirrors the Apple TV's `subtitleRank` (full, then
-/// SDH, then forced).
-pub(crate) fn own_tier(t: &SubtitleTrack) -> u8 {
-    match (t.forced, t.hearing_impaired) {
-        (true, _) => FORCED_TIER,
-        (false, true) => SDH_TIER,
-        (false, false) => FULL_TIER,
-    }
+/// What den-core's `subtitle_pick` chose among one language's candidates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chosen {
+    /// The release's own track, as its index among the subtitle tracks.
+    Own(usize),
+    /// den-subtitles' best candidate.
+    Download,
 }
 
-/// `tier`, read in the session's audio context. `dub` is whether the session's audio is itself a dub in the
-/// track's own language (`dub_language`): a subtitle in a dub's language wants only the untranslated, forced
-/// parts, where over original audio in that language it is an accessibility track and the full one is wanted.
-/// Only the full/forced ends swap; SDH sits in the middle either way, since it is a full track regardless of
-/// context.
-pub(crate) fn in_context(tier: u8, dub: bool) -> u8 {
-    if dub {
-        FORCED_TIER - tier
-    } else {
-        tier
-    }
+/// Does the track's title call it a commentary? The container has no subtitle flag for it, so the title is all there is.
+fn commentary(t: &SubtitleTrack) -> bool {
+    t.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("commentary"))
 }
 
-/// Does the release's own track win its language's rendition over den-subtitles' best candidate (`plan`), given whether
-/// the session's audio is a dub in this language? Own wins ties: it is official, already in sync, and costs no
-/// download, so den-subtitles only overrides it when den's candidate ranks strictly better here — e.g. the
-/// release's only own track is forced/foreign-parts-only but the audio is not a dub, so a full download wins, or
-/// the audio IS a dub and den's listed candidate is flagged foreign-parts-only/looks-dubbed while the release's
-/// own track is a full one, so the flagged download — a better fit for a dub — wins instead.
-pub(crate) fn own_wins(own: &SubtitleTrack, den: Option<&Entry>, dub: bool) -> bool {
-    let own_rank = in_context(own_tier(own), dub);
-    match den {
-        Some(e) => own_rank <= in_context(e.tier(), dub),
-        None => true,
-    }
-}
-
-/// The language the session's audio is a dub in, or `None` when it is the title's original audio. Only a known
-/// original language different from the audio's makes a dub: unknown is read as original, the common case, and
-/// the cheaper mistake — a full track over a dub repeats the dialogue, where a forced track over original audio
-/// (The Morning Show's English "Forced" track, listed first) shows next to nothing.
-pub fn dub_language<'a>(audio_lang: Option<&'a str>, original: Option<&str>) -> Option<&'a str> {
-    let original = original.map(crate::lang::canonical).filter(|o| !o.is_empty())?;
-    audio_lang.filter(|a| *a != original)
-}
-
-/// The index of the best of `tracks`' own candidates in `lang`, for a session whose audio is a dub in `dub` — or
-/// `None` when the release has no USABLE text track in `lang`. Ties (two tracks at the same tier) keep the lower
-/// index, so an earlier track is not displaced by a later one that ranks no better.
-///
-/// Outside a dub context, a forced/foreign-parts-only track is never a candidate at all — not even as a last
-/// resort when it is the only track in its language. Offered plain, it captions only the foreign-language parts,
-/// which over an otherwise-single-language film reads as "barely any subtitles", not "some subtitles": exactly
-/// the Fauda complaint this fix started from, just aimed at the release's own track instead of a downloaded one.
-/// A forced track is only ever right where the dub it accompanies supplies the rest — `own_wins` still applies
-/// `in_context` to rank it against den-subtitles' candidate once it IS one.
-fn best_own(tracks: &[SubtitleTrack], lang: &str, dub: Option<&str>) -> Option<usize> {
-    let dub = dub == Some(lang);
-    tracks
+/// The subtitle for `lang` ("" for the tracks that name no language), by den-core's `subtitle_pick`: the rule the
+/// Apple TV, the iPhone and Den Web pick with. Which tracks can be offered at all stays here, as only a text track
+/// becomes WebVTT; everything else — full over SDH over forced, a forced track only over a dub, a commentary last,
+/// the container's default as a tiebreak, the file's own track over a download of the same tier, a hash match
+/// first among downloads — is the shared rule. `original` is the title's original language: with the session's
+/// `audio_lang` it tells a dub (`pick` reads unknown as original audio, the cheaper mistake: a full track over a
+/// dub repeats the dialogue, where a forced track over original audio shows next to nothing).
+fn pick(
+    lang: &str,
+    tracks: &[SubtitleTrack],
+    audio_lang: Option<&str>,
+    original: Option<&str>,
+    downloads: &[Entry],
+) -> Option<Chosen> {
+    let text: Vec<usize> = (0..tracks.len()).filter(|&n| tracks[n].text).collect();
+    let embedded: Vec<serde_json::Value> = text
         .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            t.text
-                && t.language.as_deref().map(crate::lang::canonical).as_deref() == Some(lang)
-                && (dub || !t.forced)
+        .map(|&n| {
+            let t = &tracks[n];
+            serde_json::json!({
+                "language": t.language.as_deref().map(crate::lang::canonical).unwrap_or_default(),
+                "forced": t.forced,
+                "hearing_impaired": t.hearing_impaired,
+                "commentary": commentary(t),
+                "default": t.default,
+            })
         })
-        .min_by_key(|(_, t)| in_context(own_tier(t), dub))
-        .map(|(n, _)| n)
+        .collect();
+    let external: Vec<serde_json::Value> = downloads
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "language": crate::lang::canonical(&e.lang),
+                "partial": e.foreign_parts_only || e.looks_dubbed,
+                "hash_match": e.hash_match,
+            })
+        })
+        .collect();
+    let original = original.map(crate::lang::canonical).filter(|o| !o.is_empty());
+    let request = serde_json::json!({
+        "explicit": true,
+        "language": lang,
+        "audio": audio_lang,
+        "original": original,
+        "embedded": embedded,
+        "external": external,
+        "settled": true,
+    });
+    let answer = den_sync::subtitle_pick(request.as_object()?)
+        .inspect_err(|e| {
+            crate::log_limited("subtitle_pick", || {
+                format!("subtitles: den-core's subtitle_pick refused: {e}")
+            });
+        })
+        .ok()?;
+    let index = answer["index"].as_u64().map(|i| i as usize);
+    match (answer["outcome"].as_str(), answer["source"].as_str(), index) {
+        (Some("pick"), Some("embedded"), Some(i)) => text.get(i).map(|&n| Chosen::Own(n)),
+        (Some("pick"), Some("external"), Some(_)) => Some(Chosen::Download),
+        _ => None,
+    }
 }
 
-/// The index of the best text track that names no language at all, among tracks that name none — or `None`
-/// where there is no such track, or every one of them is forced. There is no language here to call a dub of, so
-/// unlike `best_own` there is no `dub` context to flip forced and full: a forced, language-less track stays out
-/// unconditionally, the same as a forced track outside a dub context.
-fn best_undetermined(tracks: &[SubtitleTrack]) -> Option<usize> {
-    tracks
-        .iter()
-        .enumerate()
-        .filter(|(_, t)| {
-            t.text
-                && t.language.as_deref().map(crate::lang::canonical).is_none_or(|l| l.is_empty())
-                && !t.forced
-        })
-        .min_by_key(|(_, t)| own_tier(t))
-        .map(|(n, _)| n)
+/// The index of the track `pick` takes for `lang` from the release alone, or `None` when it has no USABLE text
+/// track in it: a forced track outside a dub is no candidate at all, not even as the language's only one — offered
+/// plain it captions only the foreign-language parts, which over an otherwise single-language film reads as "barely
+/// any subtitles" (the Fauda complaint).
+fn best_own(
+    tracks: &[SubtitleTrack],
+    lang: &str,
+    audio_lang: Option<&str>,
+    original: Option<&str>,
+) -> Option<usize> {
+    match pick(lang, tracks, audio_lang, original, &[]) {
+        Some(Chosen::Own(n)) => Some(n),
+        _ => None,
+    }
 }
 
 /// The renditions of a session, most wanted first, filling `MAX_LANGUAGES` in this order: the viewer's own first
@@ -175,25 +171,25 @@ fn best_undetermined(tracks: &[SubtitleTrack]) -> Option<usize> {
 /// any language this viewer or the cap would otherwise reach still has cues, which beats offering none (Fauda
 /// S1E3's own 17 GB release: no embedded English, but an untagged full track that almost certainly is one).
 /// `audio_lang` is the session's own selected audio language (`lang::canonical`), preferred after the viewer's
-/// own; `dub` is the language that audio is a dub in (`dub_language`), for the tier pick within one language's
-/// own tracks — full, SDH, or forced/foreign-parts-only — which is the best one: see `in_context`.
+/// own; with `original`, the title's original language, it tells a dub from original audio for the pick within one
+/// language's candidates (`pick`, den-core's `subtitle_pick`).
 ///
 /// `den_list` is den-subtitles' own list for the title (fetched before the session answers, at no OpenSubtitles
-/// cost — see `fetch_list`), never the OpenSubtitles quota itself, sorted best first within each language. Each
-/// rendition's source is decided here, once, from it: the release's own track where it ranks at least as well
-/// as den-subtitles' best candidate in its language (`own_wins`), else that candidate. So the name the menu shows
-/// (`name`) is the source the player is then served. A language with no own track is promised a `den: true`
-/// rendition only when `den_list` names a candidate for it: without this, a viewer's preferred language with
-/// nothing servable anywhere still got a slot on the strength of "den-subtitles may have it", which the web menu
-/// then offered and loaded empty (the Fauda S1E3 phantom-English report). An empty `den_list` (the fetch failed,
-/// timed out, or genuinely found nothing) is read the same as "nothing": the safe default is the release's own
-/// track, or no rendition, never one promised on a guess.
+/// cost — see `fetch_list`), never the OpenSubtitles quota itself. Each rendition's source is decided here, once,
+/// by `pick`: the release's own track where it ranks at least as well as den-subtitles' best candidate in its
+/// language, else that candidate. So the name the menu shows (`name`) is the source the player is then served. A
+/// language with no own track is promised a `den: true` rendition only when `den_list` names a usable candidate
+/// for it: without this, a viewer's preferred language with nothing servable anywhere still got a slot on the
+/// strength of "den-subtitles may have it", which the web menu then offered and loaded empty (the Fauda S1E3
+/// phantom-English report). An empty `den_list` (the fetch failed, timed out, or genuinely found nothing) is read
+/// the same as "nothing": the safe default is the release's own track, or no rendition, never one promised on a
+/// guess.
 pub fn plan(
     requested: &[String],
     den: bool,
     tracks: &[SubtitleTrack],
     audio_lang: Option<&str>,
-    dub: Option<&str>,
+    original: Option<&str>,
     den_list: &[Entry],
 ) -> Vec<Rendition> {
     let mut own: Vec<(String, usize)> = Vec::new();
@@ -201,16 +197,12 @@ pub fn plan(
         let lang = t.language.as_deref().map(crate::lang::canonical).filter(|l| !l.is_empty());
         let key = lang.as_deref().unwrap_or(UNDETERMINED);
         if t.text && !own.iter().any(|(l, _)| l == key) {
-            let best = match &lang {
-                Some(l) => best_own(tracks, l, dub),
-                None => best_undetermined(tracks),
-            };
-            if let Some(n) = best {
+            if let Some(n) = best_own(tracks, lang.as_deref().unwrap_or(""), audio_lang, original) {
                 own.push((key.to_string(), n));
             }
         }
     }
-    let found = |lang: &str| own.iter().find(|(l, _)| l == lang).map(|(_, n)| *n);
+    let downloads: &[Entry] = if den { den_list } else { &[] };
 
     // The viewer's own first choice leads; English sits right behind it (or leads itself, where that choice is
     // already English or there is none) so the cap never has to pick between the two.
@@ -234,15 +226,10 @@ pub fn plan(
     let mut out: Vec<Rendition> = preferred
         .iter()
         .filter_map(|l| {
-            let listed = den_list.iter().find(|e| crate::lang::canonical(&e.lang) == *l).filter(|_| den);
             let lang = (*l).to_string();
-            match (found(l), listed) {
-                (Some(n), Some(e)) if !own_wins(&tracks[n], Some(e), dub == Some(*l)) => {
-                    Some(Rendition { lang, den: true, own: None })
-                }
-                (Some(n), _) => Some(Rendition { lang, den: false, own: Some(n) }),
-                (None, Some(_)) => Some(Rendition { lang, den: true, own: None }),
-                (None, None) => None,
+            match pick(l, tracks, audio_lang, original, downloads)? {
+                Chosen::Own(n) => Some(Rendition { lang, den: false, own: Some(n) }),
+                Chosen::Download => Some(Rendition { lang, den: true, own: None }),
             }
         })
         .collect();
@@ -260,7 +247,13 @@ pub fn plan(
 /// the next session's log instead of needing the file: whether this release even HAS an embedded
 /// full track in the reported language, and if it does, why it wasn't the one served. Calls `plan()`'s
 /// own `best_own` rather than re-deriving the same rule by eye, so the two can never drift apart.
-fn explain_track(tracks: &[SubtitleTrack], n: usize, renditions: &[Rendition], dub: Option<&str>) -> String {
+fn explain_track(
+    tracks: &[SubtitleTrack],
+    n: usize,
+    renditions: &[Rendition],
+    audio_lang: Option<&str>,
+    original: Option<&str>,
+) -> String {
     let t = &tracks[n];
     let lang = t.language.as_deref().map(crate::lang::canonical).filter(|l| !l.is_empty());
     let reason = match &lang {
@@ -268,7 +261,7 @@ fn explain_track(tracks: &[SubtitleTrack], n: usize, renditions: &[Rendition], d
         // No language to be a dub of either: a forced, language-less track stays out regardless of what else
         // the release carries, the same as a forced tagged track outside a dub context.
         None if t.forced => "dropped (forced, no usable language tag)".to_string(),
-        None => match best_undetermined(tracks) {
+        None => match best_own(tracks, "", audio_lang, original) {
             Some(best_n) if best_n != n => {
                 format!("dropped (track {best_n} ranks higher with no usable language tag)")
             }
@@ -277,7 +270,7 @@ fn explain_track(tracks: &[SubtitleTrack], n: usize, renditions: &[Rendition], d
             None => "dropped (no usable language tag)".to_string(),
         },
         Some(_) if !t.text => "dropped (bitmap, can't become WebVTT)".to_string(),
-        Some(l) => match best_own(tracks, l, dub) {
+        Some(l) => match best_own(tracks, l, audio_lang, original) {
             Some(best_n) if best_n != n => format!("dropped (track {best_n} ranks higher for {l})"),
             Some(_) if renditions.iter().any(|r| r.own == Some(n)) => format!("offered as {l}"),
             Some(_) if renditions.iter().any(|r| r.lang == *l) => {
@@ -308,11 +301,19 @@ fn explain_track(tracks: &[SubtitleTrack], n: usize, renditions: &[Rendition], d
 
 /// One line, logged once per session: every subtitle stream the release carries — index, language,
 /// codec, disposition flags, title — and why `plan()` offered or dropped each. Never a URL.
-pub fn describe_subtitles(tracks: &[SubtitleTrack], renditions: &[Rendition], dub: Option<&str>) -> String {
+pub fn describe_subtitles(
+    tracks: &[SubtitleTrack],
+    renditions: &[Rendition],
+    audio_lang: Option<&str>,
+    original: Option<&str>,
+) -> String {
     if tracks.is_empty() {
         return "no subtitle tracks".to_string();
     }
-    (0..tracks.len()).map(|n| explain_track(tracks, n, renditions, dub)).collect::<Vec<_>>().join("; ")
+    (0..tracks.len())
+        .map(|n| explain_track(tracks, n, renditions, audio_lang, original))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// The subtitle side of a session.
@@ -349,20 +350,6 @@ pub struct Entry {
     /// that dub leaves untranslated. Ranked the same as `foreign_parts_only` — both mean "not a full track".
     #[serde(default, rename = "looksDubbed")]
     pub looks_dubbed: bool,
-}
-
-impl Entry {
-    /// This entry, read the same way a release's own track is: `FORCED_TIER` when it covers only part of the
-    /// dialogue (either flag), else `FULL_TIER` — den-subtitles has no SDH signal to offer, so there is no
-    /// middle tier for a downloaded file. `in_context` still applies: the tier flips in a dub context the same
-    /// way an own forced track's does.
-    pub(crate) fn tier(&self) -> u8 {
-        if self.foreign_parts_only || self.looks_dubbed {
-            FORCED_TIER
-        } else {
-            FULL_TIER
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -839,7 +826,7 @@ mod tests {
             ]
         );
 
-        let desc = describe_subtitles(&tracks, &renditions, None);
+        let desc = describe_subtitles(&tracks, &renditions, None, None);
         assert!(desc.contains("0 lang=he codec=S_TEXT/UTF8 [forced,default]"), "{desc}");
         assert!(desc.contains("dropped (track 1 ranks higher for he)"), "{desc}");
         assert!(desc.contains("1 lang=he") && desc.contains("-> offered as he"), "{desc}");
@@ -893,7 +880,7 @@ mod tests {
         );
         assert_eq!(renditions.len(), MAX_LANGUAGES);
 
-        let desc = describe_subtitles(&tracks, &renditions, None);
+        let desc = describe_subtitles(&tracks, &renditions, Some("he"), None);
         assert!(
             desc.contains("5 lang=und") && desc.contains("dropped (forced, no usable language tag)"),
             "{desc}"
@@ -903,7 +890,7 @@ mod tests {
 
     #[test]
     fn describe_subtitles_says_so_when_there_are_none() {
-        assert_eq!(describe_subtitles(&[], &[], None), "no subtitle tracks");
+        assert_eq!(describe_subtitles(&[], &[], None, None), "no subtitle tracks");
     }
 
     /// Mirrors the Apple TV's `subtitleRank`: within one language's own tracks, a full track wins over an
@@ -937,9 +924,9 @@ mod tests {
             plan(&requested, false, &tracks, None, None, &[]),
             [Rendition { lang: "en".into(), den: false, own: Some(0) }]
         );
-        // The session's own audio is an English dub: forced is now the better own candidate.
+        // The session's own audio is an English dub of a Swedish title: forced is now the better own candidate.
         assert_eq!(
-            plan(&requested, false, &tracks, Some("en"), Some("en"), &[]),
+            plan(&requested, false, &tracks, Some("en"), Some("sv"), &[]),
             [Rendition { lang: "en".into(), den: false, own: Some(1) }]
         );
     }
@@ -959,25 +946,21 @@ mod tests {
         let requested = ["en".to_string()];
         let english = [den_entry("en")];
         for original in [Some("en"), None] {
-            let dub = dub_language(Some("en"), original);
-            assert_eq!(dub, None, "{original:?}");
-            let renditions = plan(&requested, true, &tracks, Some("en"), dub, &english);
+            let renditions = plan(&requested, true, &tracks, Some("en"), original, &english);
             assert_eq!(
                 renditions[0],
                 Rendition { lang: "en".into(), den: false, own: Some(1) },
                 "{original:?}"
             );
             assert_eq!(name(&renditions[0]), "English (in file)");
-            let desc = describe_subtitles(&tracks, &renditions, dub);
+            let desc = describe_subtitles(&tracks, &renditions, Some("en"), original);
             assert!(
                 desc.contains("0 lang=en") && desc.contains("dropped (track 1 ranks higher for en)"),
                 "{desc}"
             );
         }
         // A real English dub (a title originally in Swedish): the forced track is the English rendition.
-        let dub = dub_language(Some("en"), Some("sv"));
-        assert_eq!(dub, Some("en"));
-        assert_eq!(plan(&requested, true, &tracks, Some("en"), dub, &english)[0].own, Some(0));
+        assert_eq!(plan(&requested, true, &tracks, Some("en"), Some("sv"), &english)[0].own, Some(0));
     }
 
     /// Where the release's only English is forced and the audio is original English, den-subtitles' full
@@ -995,9 +978,9 @@ mod tests {
         let renditions = plan(&requested, true, &full, Some("en"), None, &[den_entry("en")]);
         assert_eq!(renditions, [Rendition { lang: "en".into(), den: false, own: Some(0) }]);
         let flagged = Entry { foreign_parts_only: true, ..den_entry("en") };
-        let renditions = plan(&requested, true, &full, Some("en"), Some("en"), &[flagged]);
+        let renditions = plan(&requested, true, &full, Some("en"), Some("sv"), &[flagged]);
         assert_eq!(renditions, [Rendition { lang: "en".into(), den: true, own: None }]);
-        assert!(describe_subtitles(&full, &renditions, Some("en"))
+        assert!(describe_subtitles(&full, &renditions, Some("en"), Some("sv"))
             .contains("passed over (den-subtitles' en ranks higher)"));
     }
 
@@ -1012,13 +995,13 @@ mod tests {
         let requested = ["sv".to_string()];
         // English audio: not a Swedish dub. The forced Swedish track is no candidate at all.
         assert!(plan(&requested, false, &swedish, Some("en"), None, &[]).is_empty());
-        assert_eq!(best_own(&swedish, "sv", Some("en")), None);
-        // A Swedish dub: now it's the only, and therefore the default, candidate.
+        assert_eq!(best_own(&swedish, "sv", Some("en"), None), None);
+        // A Swedish dub of an English title: now it's the only, and therefore the default, candidate.
         assert_eq!(
-            plan(&requested, false, &swedish, Some("sv"), Some("sv"), &[]),
+            plan(&requested, false, &swedish, Some("sv"), Some("en"), &[]),
             [Rendition { lang: "sv".into(), den: false, own: Some(0) }]
         );
-        assert_eq!(best_own(&swedish, "sv", Some("sv")), Some(0));
+        assert_eq!(best_own(&swedish, "sv", Some("sv"), Some("en")), Some(0));
     }
 
     /// A plain, unflagged den-subtitles entry — not marked foreign-parts-only or dubbed.
@@ -1041,8 +1024,14 @@ mod tests {
         /// the own track is the default — it costs no download and is already in sync, so it wins the tie.
         #[test]
         fn an_own_full_track_beats_a_plain_download() {
-            let own = track("S_TEXT/UTF8", Some("eng"), true, false);
-            assert!(own_wins(&own, Some(&den_entry("en")), true));
+            let own = [track("S_TEXT/UTF8", Some("eng"), true, false)];
+            for original in [None, Some("sv")] {
+                assert_eq!(
+                    plan(&["en".to_string()], true, &own, Some("en"), original, &[den_entry("en")]),
+                    [Rendition { lang: "en".into(), den: false, own: Some(0) }],
+                    "{original:?}"
+                );
+            }
         }
 
         /// Hebrew audio with a full own English track and a den-subtitles file flagged foreign-parts-only: full
@@ -1050,9 +1039,12 @@ mod tests {
         /// foreign-parts file would miss whatever the Hebrew dialogue says.
         #[test]
         fn a_full_own_track_beats_a_foreign_parts_download_when_the_audio_is_not_its_dub() {
-            let own = track("S_TEXT/UTF8", Some("eng"), true, false);
+            let own = [track("S_TEXT/UTF8", Some("eng"), true, false)];
             let partial = Entry { foreign_parts_only: true, ..den_entry("en") };
-            assert!(own_wins(&own, Some(&partial), false));
+            assert_eq!(
+                plan(&["en".to_string()], true, &own, Some("he"), Some("he"), &[partial]),
+                [Rendition { lang: "en".into(), den: false, own: Some(0) }]
+            );
         }
 
         /// English dub audio with an own forced English track, against a plain (unflagged) den-subtitles
@@ -1061,13 +1053,15 @@ mod tests {
         /// untranslated — wins even over a download that out-tiers it in every other context.
         #[test]
         fn an_own_forced_track_beats_a_full_download_when_the_audio_is_its_dub() {
-            let own = track("S_TEXT/UTF8", Some("eng"), true, true);
-            assert!(own_wins(&own, Some(&den_entry("en")), true));
+            let own = [track("S_TEXT/UTF8", Some("eng"), true, true)];
+            assert_eq!(
+                plan(&["en".to_string()], true, &own, Some("en"), Some("sv"), &[den_entry("en")]),
+                [Rendition { lang: "en".into(), den: false, own: Some(0) }]
+            );
         }
 
         /// A release with no own English track at all, and den-subtitles' own list naming English as a
-        /// candidate: den-subtitles is used — there is no own candidate for `own_wins` to call, and
-        /// `plan()` never puts one in a `Rendition` to call it with.
+        /// candidate: den-subtitles is used — a bitmap track is no candidate for `pick` to weigh.
         #[test]
         fn no_own_track_means_plan_names_none() {
             let tracks = [track("S_HDMV/PGS", Some("eng"), false, false)];
@@ -1083,12 +1077,15 @@ mod tests {
         /// point of carrying the flags through from den-subtitles#15.
         #[test]
         fn a_flagged_download_never_beats_a_full_own_track_outside_a_dub_context() {
-            let own = track("S_TEXT/UTF8", Some("eng"), true, false);
+            let own = [track("S_TEXT/UTF8", Some("eng"), true, false)];
             for partial in [
                 Entry { foreign_parts_only: true, ..den_entry("en") },
                 Entry { looks_dubbed: true, ..den_entry("en") },
             ] {
-                assert!(own_wins(&own, Some(&partial), false));
+                assert_eq!(
+                    plan(&["en".to_string()], true, &own, Some("en"), None, &[partial]),
+                    [Rendition { lang: "en".into(), den: false, own: Some(0) }]
+                );
             }
         }
     }

@@ -3905,6 +3905,136 @@ async fn a_release_offers_its_own_subtitles_where_den_subtitles_has_none() {
     state.end_all("test").await;
 }
 
+/// Which subtitle a rendition is, for every audio/original/download situation, is den-core's `subtitle_pick` — the rule
+/// the Apple TV, the iPhone and Den Web pick with. The lists are the shapes releases come in: `forced-first.mkv`
+/// as probed (The Morning Show), the same release with its SDH track, a Blu-ray with a commentary, a release whose
+/// muxer left default on a later full track, and a Swedish/English release with a forced Swedish track. Each answer
+/// is checked against a request written in the rule's own vocabulary, so a drift in `subs::pick`'s mapping of the
+/// facts shows up here, not in a viewer's menu.
+#[tokio::test]
+async fn subtitle_renditions_follow_den_cores_subtitle_pick_on_real_shaped_lists() {
+    use crate::probe::SubtitleTrack;
+    use crate::subs::{plan, Entry, Rendition};
+    let track = |lang: &str, forced: bool, sdh: bool, default: bool, name: &str| SubtitleTrack {
+        codec: "S_TEXT/UTF8".into(),
+        language: Some(lang.into()),
+        text: true,
+        forced,
+        default,
+        hearing_impaired: sdh,
+        name: (!name.is_empty()).then(|| name.into()),
+    };
+    let download = |lang: &str, partial: bool| Entry {
+        hash_match: false,
+        url: "http://subs.test/subtitle/1.srt".into(),
+        lang: lang.into(),
+        foreign_parts_only: partial,
+        looks_dubbed: false,
+    };
+    let forced_first =
+        probe_with_head(&fixture("forced-first.mkv"), crate::scout::HEAD_BYTES as usize).await.subtitles;
+    assert_eq!(forced_first.len(), 2, "{forced_first:?}");
+    let lists = [
+        forced_first,
+        vec![
+            track("eng", true, false, true, "Forced"),
+            track("eng", false, true, false, "English [SDH]"),
+            track("eng", false, false, false, "English"),
+            track("ara", false, false, false, ""),
+        ],
+        vec![
+            track("eng", false, false, true, "Director's Commentary"),
+            track("eng", false, false, false, "English"),
+            track("swe", false, false, false, ""),
+        ],
+        vec![track("eng", false, false, false, ""), track("eng", false, false, true, "")],
+        vec![
+            track("swe", true, false, false, "Forced"),
+            track("swe", false, false, false, ""),
+            track("eng", false, false, false, ""),
+        ],
+    ];
+    let downloads =
+        [vec![], vec![download("en", false)], vec![download("en", true)], vec![download("sv", false)]];
+    let requested = ["en".to_string(), "sv".to_string()];
+    for tracks in &lists {
+        for (audio, original) in [
+            (None, None),
+            (Some("en"), None),
+            (Some("en"), Some("en")),
+            (Some("en"), Some("sv")),
+            (Some("sv"), Some("en")),
+        ] {
+            for offered in &downloads {
+                let renditions = plan(&requested, true, tracks, audio, original, offered);
+                let wanted: Vec<&str> = ["en", "sv"]
+                    .into_iter()
+                    .chain(audio)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for lang in &wanted {
+                    let language = crate::lang::canonical(lang);
+                    let request = serde_json::json!({
+                        "explicit": true,
+                        "language": language,
+                        "audio": audio,
+                        "original": original,
+                        "embedded": tracks.iter().map(|t| serde_json::json!({
+                            "language": t.language.as_deref().map(crate::lang::canonical),
+                            "forced": t.forced,
+                            "hearing_impaired": t.hearing_impaired,
+                            "commentary": t.name.as_deref().is_some_and(|n| n.to_lowercase().contains("commentary")),
+                            "default": t.default,
+                        })).collect::<Vec<_>>(),
+                        "external": offered.iter().map(|e| serde_json::json!({
+                            "language": e.lang,
+                            "partial": e.foreign_parts_only,
+                            "hash_match": e.hash_match,
+                        })).collect::<Vec<_>>(),
+                        "settled": true,
+                    });
+                    let answer = den_sync::subtitle_pick(request.as_object().unwrap()).unwrap();
+                    let got = renditions.iter().find(|r| r.lang == language);
+                    let want = match (answer["outcome"].as_str(), answer["source"].as_str()) {
+                        (Some("pick"), Some("embedded")) => Some(Rendition {
+                            lang: language.clone(),
+                            den: false,
+                            own: answer["index"].as_u64().map(|i| i as usize),
+                        }),
+                        (Some("pick"), Some("external")) => {
+                            Some(Rendition { lang: language.clone(), den: true, own: None })
+                        }
+                        _ => None,
+                    };
+                    assert_eq!(got, want.as_ref(), "{lang} over audio {audio:?} of a title originally {original:?}, tracks {tracks:?}, downloads {offered:?}");
+                }
+            }
+        }
+    }
+
+    // What changed against the rule Remux had of its own, on the shapes above.
+    let english = ["en".to_string()];
+    let own = |tracks: &[SubtitleTrack]| plan(&english, true, tracks, Some("en"), None, &[])[0].own;
+    // A commentary is the last resort of its language, however it is listed.
+    assert_eq!(own(&lists[2]), Some(1));
+    // Of two full tracks, the one the container marks default.
+    assert_eq!(own(&lists[3]), Some(1));
+    // A download that covers only part of the dialogue is no candidate over original audio, where it was promised.
+    let release = [track("pol", false, false, false, "")];
+    assert_eq!(
+        plan(&english, true, &release, Some("pl"), None, &[download("en", true)]),
+        [Rendition { lang: "pl".into(), den: false, own: Some(0) }]
+    );
+    assert_eq!(
+        plan(&english, true, &release, Some("pl"), None, &[download("en", false)]),
+        [
+            Rendition { lang: "en".into(), den: true, own: None },
+            Rendition { lang: "pl".into(), den: false, own: Some(0) }
+        ]
+    );
+}
+
 /// The Morning Show S1E1's shape (`forced-first.mkv`): English audio, an English track titled "Forced", flagged
 /// forced and default and listed first, then the full English one. Over original English audio — the title's
 /// original language named English, or not named at all — English is the release's full track: it ties
