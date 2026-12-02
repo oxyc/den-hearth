@@ -109,8 +109,14 @@ jobs:
         run: |
           set -euo pipefail
           for _ in $(seq 1 80); do
-            row=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$SHA&per_page=100" \
-              --jq '[.workflow_runs[] | select(.head_branch == "main")] | sort_by(.run_number) | last | if . == null then "" else [.id, .status, (.conclusion // "-")] | @tsv end')
+            ids=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | select(.name == "candidate" and .status == "completed" and .conclusion == "success") | .details_url | capture("/actions/runs/(?<id>[0-9]+)/").id')
+            row=""
+            for id in $ids; do
+              row=$(gh api "repos/$REPO/actions/runs/$id" \
+                --jq "select(.path == \".github/workflows/ci.yml\" and .event == \"push\" and .head_branch == \"main\" and .head_sha == \"$SHA\") | [.id, .status, (.conclusion // \"-\")] | @tsv")
+              [ -z "$row" ] || break
+            done
             if [ -n "$row" ]; then
               IFS=$'\t' read -r id status conclusion <<<"$row"
               if [ "$status" = completed ]; then
