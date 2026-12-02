@@ -4413,11 +4413,11 @@ async fn prepare_v2_names_its_plans_relative_to_the_request_and_no_origin_of_its
     cfg.ytdlp = yt;
     cfg.play_secret = Some("s3cret".into());
     cfg.public_base_url = Some("http://10.20.30.40:8092".into());
-    let state = build_state_cfg(
+    let clock = TestClock::default();
+    let state = build_state_cfg_clock(
         cfg,
         Box::new(FakeUpstream::new(&["dQw4w9WgXcQ", "alternate01"], None)),
-        always_playable(),
-        noop_prewarm(),
+        clock.as_fn(),
     );
     let segment = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(r#"{"tmdbKey":"byok","iid":"AAAAAAAAAAAAAAAAAAAAAA","ep":9}"#);
