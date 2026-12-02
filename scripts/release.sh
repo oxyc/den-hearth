@@ -120,8 +120,9 @@ sha="$(git rev-parse HEAD)"
 echo "==> waiting for exact-main candidate $sha"
 status=""; conclusion=""
 for _ in $(seq 1 120); do
-    read -r status conclusion <<<"$(gh run list --repo "$slug" --workflow ci.yml --branch "$main" --commit "$sha" \
-        --event push --limit 1 --json status,conclusion --jq '.[0] | "\(.status // "-") \(.conclusion // "-")"')"
+    read -r status conclusion <<<"$(gh run list --repo "$slug" --workflow ci.yml --limit 50 \
+        --json status,conclusion,headSha,event \
+        --jq "map(select(.headSha == \"$sha\" and .event == \"push\"))[0] | \"\(.status // \"-\") \(.conclusion // \"-\")\"")"
     [ "$status" = completed ] && break
     sleep 15
 done
@@ -152,8 +153,9 @@ for _ in $(seq 1 80); do
     # This tag's own promotion run. The newest run of ANY workflow is whatever started last, and reading that one
     # reported an image built while the build was still running. Until the tag's run exists `.[0]` is null,
     # which reads as not completed, so the loop waits for it.
-    read -r status conclusion <<<"$(gh run list --repo "$slug" --workflow docker-publish.yml --branch "v$version" \
-        --limit 1 --json status,conclusion --jq '.[0] | "\(.status // "-") \(.conclusion // "-")"')"
+    read -r status conclusion <<<"$(gh run list --repo "$slug" --workflow docker-publish.yml --limit 50 \
+        --json status,conclusion,headBranch,event \
+        --jq "map(select(.headBranch == \"v$version\" and .event == \"push\"))[0] | \"\(.status // \"-\") \(.conclusion // \"-\")\"")"
     [ "$status" = completed ] && break
     sleep 15
 done
