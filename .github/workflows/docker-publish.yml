@@ -286,7 +286,7 @@ jobs:
         run: trivy convert --format sarif --output trivy.sarif trivy.json
 
       - name: Upload scan to code scanning
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         # The report is advisory: a code-scanning outage must not hold a security rebuild.
         continue-on-error: true
         with:
@@ -296,7 +296,7 @@ jobs:
         continue-on-error: true
         run: trivy convert --format sarif --output trivy-controller.sarif trivy-controller.json
       - name: Upload controller scan to code scanning
-        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         continue-on-error: true
         with:
           sarif_file: trivy-controller.sarif
@@ -321,7 +321,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless: Fulcio issues a short-lived certificate to this workflow's GitHub OIDC identity and the
       # signature is recorded in Rekor. The box verifies that identity before deploying.
