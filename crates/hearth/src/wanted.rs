@@ -718,6 +718,7 @@ fn decide(answer: Option<&Value>, row: &Value) -> Option<(Value, String, usize)>
 pub(crate) enum PreparationStart {
     Unanswered,
     Nothing,
+    Rejected { identity: String },
     Started { identity: String, source_option_id: String },
 }
 
@@ -737,6 +738,18 @@ pub(crate) fn preparation_due(item: &Item, now: i64) -> bool {
         unanswered_until: 0,
     };
     retry(&tracked, now).is_some_and(|(due, _, _)| due)
+}
+
+fn preparation_start(status: StatusCode, identity: String, source_option_id: String) -> PreparationStart {
+    if status.is_success() || status.is_redirection() {
+        PreparationStart::Started { identity, source_option_id }
+    } else if status == StatusCode::NOT_FOUND {
+        // Scout's play-ticket contract uses 404 dead_link only when this release is definitively unusable.
+        // Capacity, provider and transport failures are 5xx and remain unanswered so the same release retries.
+        PreparationStart::Rejected { identity }
+    } else {
+        PreparationStart::Unanswered
+    }
 }
 
 pub(crate) async fn start_preparation(
@@ -767,11 +780,7 @@ pub(crate) async fn start_preparation(
     };
     let Some(url) = stream["url"].as_str() else { return PreparationStart::Unanswered };
     let status = finder.add(hearth, url, Some(operation_id)).await;
-    if status.is_success() || status.is_redirection() {
-        PreparationStart::Started { identity, source_option_id }
-    } else {
-        PreparationStart::Unanswered
-    }
+    preparation_start(status, identity, source_option_id)
 }
 
 /// Reconcile or start the exact release frozen into a converted work partition. The stable operation id reaches
@@ -807,11 +816,7 @@ pub(crate) async fn start_converted_preparation(
     }
     let Some(url) = stream["url"].as_str() else { return PreparationStart::Unanswered };
     let status = finder.add(hearth, url, Some(operation_id)).await;
-    if status.is_success() || status.is_redirection() {
-        PreparationStart::Started { identity: release_identity.to_owned(), source_option_id }
-    } else {
-        PreparationStart::Unanswered
-    }
+    preparation_start(status, release_identity.to_owned(), source_option_id)
 }
 
 pub(crate) async fn observe_preparation(

@@ -250,6 +250,35 @@ impl Jobs {
         self.lock().execution.contains_key(job_id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_release_for_test(&self, job_id: &str, identity: &str) {
+        let mut state = self.lock().clone();
+        let execution = state.execution.get_mut(job_id).expect("test job execution");
+        execution.release_identity = Some(identity.to_owned());
+        execution.item.in_flight = vec![identity.to_owned()];
+        self.commit(state).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn convert_for_test(&self, mut input: Value) -> HashMap<String, String> {
+        let mut state = State::default();
+        begin_cutover(&mut state, &json!({"action":"begin","minimumClientGeneration":1})).unwrap();
+        let cutover_id = state.marker.as_ref().unwrap()["cutoverId"].as_str().unwrap().to_owned();
+        acknowledge(&mut state, &cutover_id, &json!({"fence":"edge","at":150})).unwrap();
+        acknowledge(&mut state, &cutover_id, &json!({"fence":"legacyScheduler","at":160})).unwrap();
+        input["cutoverId"] = json!(cutover_id);
+        commit_cutover(&mut state, &cutover_id, &input).unwrap();
+        let converted = state
+            .migration_receipts
+            .iter()
+            .filter_map(|receipt| {
+                Some((receipt["sourceName"].as_str()?.to_owned(), receipt["jobId"].as_str()?.to_owned()))
+            })
+            .collect();
+        self.commit(state).unwrap();
+        converted
+    }
+
     fn commit(&self, candidate: State) -> Result<(), ()> {
         if let Some(file) = &self.file {
             let bytes = serde_json::to_vec(&candidate).map_err(|_| ())?;
@@ -1589,23 +1618,31 @@ pub async fn tick(hearth: &Arc<Hearth>, now: i64) {
     let outcome = if matches!(outcome, ScheduleOutcome::Search) {
         let operation_id = execution.operation_id.as_deref().unwrap_or(&job_id);
         let started = if let Some(identity) = execution.release_identity.as_deref() {
-            let (operation_id, add) = match &selected.adoption {
-                AdoptionRun::Perform(operation_id) => (operation_id.as_str(), true),
-                AdoptionRun::Reconcile(response) => {
+            match &selected.adoption {
+                AdoptionRun::Reconcile(response) if response["decision"] == "unavailable" => {
                     adoption_response = Some(response.clone());
-                    (operation_id, false)
+                    wanted::PreparationStart::Rejected { identity: identity.to_owned() }
                 }
-                AdoptionRun::None => (operation_id, true),
-            };
-            wanted::start_converted_preparation(
-                hearth,
-                &execution.config,
-                &execution.item,
-                identity,
-                operation_id,
-                add,
-            )
-            .await
+                adoption => {
+                    let (operation_id, add) = match adoption {
+                        AdoptionRun::Perform(operation_id) => (operation_id.as_str(), true),
+                        AdoptionRun::Reconcile(response) => {
+                            adoption_response = Some(response.clone());
+                            (operation_id, false)
+                        }
+                        AdoptionRun::None => (operation_id, true),
+                    };
+                    wanted::start_converted_preparation(
+                        hearth,
+                        &execution.config,
+                        &execution.item,
+                        identity,
+                        operation_id,
+                        add,
+                    )
+                    .await
+                }
+            }
         } else {
             wanted::start_preparation(hearth, &execution.config, &execution.item, operation_id).await
         };
@@ -1623,6 +1660,13 @@ pub async fn tick(hearth: &Arc<Hearth>, now: i64) {
                     adoption_response = Some(json!({"decision":"unavailable"}));
                 }
                 ScheduleOutcome::Wanted
+            }
+            wanted::PreparationStart::Rejected { identity } => {
+                // A converted queued owner has no adoption run of its own, but it can still own the same work as
+                // an active converted sibling. Persist the definitive provider rejection on that shared adoption
+                // so every sibling replays it instead of reconciling the dead release with add=false.
+                adoption_response = Some(json!({"decision":"unavailable"}));
+                ScheduleOutcome::Rejected { identity }
             }
             wanted::PreparationStart::Unanswered => ScheduleOutcome::Unanswered,
         }
@@ -1649,6 +1693,7 @@ enum ScheduleOutcome {
     Active,
     Completed,
     Wanted,
+    Rejected { identity: String },
     Unanswered,
     Cancelled,
 }
@@ -1661,9 +1706,9 @@ fn settle_schedule(
     now: i64,
 ) {
     let mut state = hearth.jobs.lock().clone();
-    if matches!(&outcome, ScheduleOutcome::Wanted) {
-        // The selected release disappeared. Relinquish that work partition now, while retaining the job and
-        // its wanted retry schedule so a later release can join the correct shared partition.
+    if matches!(&outcome, ScheduleOutcome::Wanted | ScheduleOutcome::Rejected { .. }) {
+        // The selected release disappeared or was definitively rejected. Relinquish that work partition now,
+        // while retaining the job's wanted intent so a later release can join the correct shared partition.
         release_work_reference(&mut state, job_id);
     }
     let mut attach_work_identity = None;
@@ -1705,6 +1750,24 @@ fn settle_schedule(
             execution.operation_id =
                 Some(format!("job:{job_id}:attempt:{attempt}:search:{}", execution.item.retries));
             set_job_state(job, "wanted", now);
+            consume_adoption(&mut state, job_id, adoption_response.as_ref());
+        }
+        ScheduleOutcome::Rejected { identity } => {
+            for rejected in
+                std::mem::take(&mut execution.item.in_flight).into_iter().chain(std::iter::once(identity))
+            {
+                if !execution.item.tried.contains(&rejected) {
+                    execution.item.tried.push(rejected);
+                }
+            }
+            execution.retry_at = 0;
+            execution.source_option_id = None;
+            execution.release_identity = None;
+            execution.adoption = false;
+            let attempt = job["attempt"].as_u64().unwrap_or(1);
+            execution.operation_id =
+                Some(format!("job:{job_id}:attempt:{attempt}:alternative:{}", execution.item.tried.len()));
+            set_job_state(job, "queued", now);
             consume_adoption(&mut state, job_id, adoption_response.as_ref());
         }
         ScheduleOutcome::Unanswered => {
