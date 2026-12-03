@@ -591,13 +591,23 @@ function collectConfig() {
   if (parsed.error) { err.textContent = parsed.error; revealAndFocus("sources"); return null; }
   if (parsed.sources.length) {
     var used = {};
-    config.addons = parsed.sources.map(function (url, index) {
+    // Reserve every exact match before assigning anything positionally. Otherwise inserting one addon at the
+    // front consumes the first old authority and shifts every configured addon onto the wrong identity.
+    var records = parsed.sources.map(function (url) {
       var record = readAddonRecords.filter(function (candidate) {
         return !used[candidate.authority] && candidate.url === url;
       })[0];
-      if (!record && readAddonRecords[index] && !used[readAddonRecords[index].authority]) {
-        record = readAddonRecords[index];
-      }
+      if (record) used[record.authority] = true;
+      return record;
+    });
+    // With the same number of addons, unmatched records are endpoint/configuration edits and retain the remaining
+    // authorities in their previous order. A length change is insertion/removal, so its unmatched entries are new.
+    if (parsed.sources.length === readAddonRecords.length) {
+      var remaining = readAddonRecords.filter(function (record) { return !used[record.authority]; });
+      records = records.map(function (record) { return record || remaining.shift(); });
+    }
+    config.addons = parsed.sources.map(function (url, index) {
+      var record = records[index];
       var authority = record ? record.authority : mintAddonAuthority();
       used[authority] = true;
       return { authority: authority, url: url };

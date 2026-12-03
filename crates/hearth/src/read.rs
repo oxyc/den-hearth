@@ -1,5 +1,7 @@
 //! Provider-neutral projection of configured Stremio read resources (`den-spec` read-resources-v1).
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use blake2::{Blake2s256, Digest};
 use bytes::Bytes;
@@ -14,6 +16,66 @@ use crate::Body;
 const MAX_BODY: usize = 128 << 10;
 const MIN_LIBRARY_WIRE: i64 = 6;
 const CONTRACT: i64 = 1;
+
+/// Profile state resolved and authenticated by the trusted Edge ingress. This is intentionally a request extension,
+/// not another client-controlled read-resource header or operation member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectionContext {
+    pub(crate) interface_locale: String,
+    pub(crate) profile_id: String,
+    pub(crate) content_policy: ContentPolicy,
+    pub(crate) kid_approvals: HashSet<ApprovedContent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContentPolicy {
+    pub(crate) maximum_age: Option<u8>,
+    pub(crate) unknown_ratings: String,
+    pub(crate) revision: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct ApprovedContent {
+    pub(crate) authority: String,
+    pub(crate) kind: String,
+    pub(crate) id: String,
+}
+
+impl ProjectionContext {
+    fn valid(&self) -> bool {
+        valid_locale(&self.interface_locale)
+            && !self.profile_id.is_empty()
+            && self.profile_id.len() <= 128
+            && self.profile_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            && self.content_policy.maximum_age.is_none_or(|age| age <= 18)
+            && matches!(self.content_policy.unknown_ratings.as_str(), "allow" | "block")
+            && !self.content_policy.revision.is_empty()
+            && self.content_policy.revision.len() <= 128
+    }
+
+    fn allows(&self, addon: &ReadAddon, item: &Value) -> bool {
+        let explicit_approval =
+            item.get("type").and_then(Value::as_str).zip(item.get("id").and_then(Value::as_str)).is_some_and(
+                |(kind, id)| {
+                    self.kid_approvals.contains(&ApprovedContent {
+                        authority: addon.authority.clone(),
+                        kind: kind.to_owned(),
+                        id: id.to_owned(),
+                    })
+                },
+            );
+        let request = json!({
+            "op":"profile_policy_allows",
+            "policy":{"maximumAge":self.content_policy.maximum_age,"unknownRatings":self.content_policy.unknown_ratings},
+            "minimumAge":item.get("minimumAge").cloned().unwrap_or(Value::Null),
+            "explicitApproval":explicit_approval
+        });
+        serde_json::from_str::<Value>(&den_sync::evaluate(&request.to_string()))
+            .ok()
+            .and_then(|answer| answer.get("ok").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+}
 
 pub(crate) fn capabilities(method: &Method, headers: &hyper::HeaderMap) -> Response<Body> {
     if *method == Method::OPTIONS {
@@ -70,6 +132,10 @@ where
     if !gated.status().is_success() {
         return gated;
     }
+    let context = match projection_context(&req) {
+        Ok(context) => context,
+        Err(error) => return *error,
+    };
     let install = match hearth.den.open(config) {
         Ok(install) => install,
         Err(_) => return response_json(StatusCode::BAD_REQUEST, &json!({"error":"bad_config"})),
@@ -88,7 +154,7 @@ where
             let Some(manifest) = reader.get(addon, &["manifest.json"], &[]).await else {
                 continue;
             };
-            addons.push(project_manifest(addon, &manifest));
+            addons.push(project_manifest(addon, &manifest, &context));
         }
         return response_json(StatusCode::OK, &json!({"addons":addons,"compatibility":compatibility()}));
     }
@@ -102,10 +168,10 @@ where
         return response_json(StatusCode::BAD_GATEWAY, &json!({"error":"addon_unavailable"}));
     };
     let answer = match operation {
-        "catalog" => catalog(reader, addon, &manifest, &request).await,
-        "metadata" => item_resource(reader, addon, &manifest, &request, "meta").await,
-        "sources" => item_resource(reader, addon, &manifest, &request, "stream").await,
-        "subtitles" => item_resource(reader, addon, &manifest, &request, "subtitles").await,
+        "catalog" => catalog(reader, addon, &manifest, &request, &context).await,
+        "metadata" => item_resource(reader, addon, &manifest, &request, "meta", &context).await,
+        "sources" => item_resource(reader, addon, &manifest, &request, "stream", &context).await,
+        "subtitles" => item_resource(reader, addon, &manifest, &request, "subtitles", &context).await,
         _ => return response_json(StatusCode::NOT_FOUND, &json!({"error":"not_found"})),
     };
     match answer {
@@ -164,11 +230,37 @@ fn integer_header(headers: &hyper::HeaderMap, name: &str) -> Option<i64> {
     header(headers, name)?.parse::<i64>().ok().filter(|value| *value >= 0)
 }
 
+fn projection_context<B>(req: &Request<B>) -> Result<ProjectionContext, Box<Response<Body>>> {
+    let Some(context) = req.extensions().get::<ProjectionContext>() else {
+        return Err(Box::new(response_json(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"projection_context_required"}),
+        )));
+    };
+    if !context.valid()
+        || header(req.headers(), "x-den-interface-locale") != Some(context.interface_locale.as_str())
+    {
+        return Err(Box::new(response_json(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":"bad_projection_context"}),
+        )));
+    }
+    Ok(context.clone())
+}
+
+fn valid_locale(locale: &str) -> bool {
+    (2..=35).contains(&locale.len())
+        && !locale.starts_with('-')
+        && !locale.ends_with('-')
+        && locale.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
 async fn catalog(
     reader: &dyn Reader,
     addon: &ReadAddon,
     manifest: &Value,
     request: &Value,
+    context: &ProjectionContext,
 ) -> Result<Value, (StatusCode, &'static str)> {
     let ty = string(request, "type")?;
     let catalog_id = string(request, "catalogId")?;
@@ -187,13 +279,18 @@ async fn catalog(
         .get(addon, &["catalog", ty, catalog_id], &encoded)
         .await
         .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
+    Ok(project_catalog(addon, &answer, context))
+}
+
+fn project_catalog(addon: &ReadAddon, answer: &Value, context: &ProjectionContext) -> Value {
     let items = answer["metas"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|meta| project_meta(addon, meta, false))
+        .filter(|meta| context.allows(addon, meta))
+        .filter_map(|meta| project_meta(addon, meta, false, context))
         .collect::<Vec<_>>();
-    Ok(json!({"items":items}))
+    json!({"items":items})
 }
 
 async fn item_resource(
@@ -202,6 +299,7 @@ async fn item_resource(
     manifest: &Value,
     request: &Value,
     resource: &str,
+    context: &ProjectionContext,
 ) -> Result<Value, (StatusCode, &'static str)> {
     validate_identity(request, addon)?;
     let locator =
@@ -218,12 +316,15 @@ async fn item_resource(
         .await
         .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
     match resource {
+        "meta" if !context.allows(addon, &answer["meta"]) => {
+            Err((StatusCode::NOT_FOUND, "content_not_available"))
+        }
         "meta" => answer["meta"]
             .as_object()
-            .and_then(|_| project_meta(addon, &answer["meta"], true))
+            .and_then(|_| project_meta(addon, &answer["meta"], true, context))
             .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response")),
-        "stream" => Ok(project_streams(addon, request, &answer)),
-        _ => Ok(project_subtitles(&answer)),
+        "stream" => Ok(project_streams(addon, request, &answer, context)),
+        _ => Ok(project_subtitles(&answer, context)),
     }
 }
 
@@ -380,7 +481,9 @@ fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>().replace('+', "%20")
 }
 
-fn project_manifest(addon: &ReadAddon, manifest: &Value) -> Value {
+fn project_manifest(addon: &ReadAddon, manifest: &Value, context: &ProjectionContext) -> Value {
+    let manifest = localized(manifest, context);
+    let manifest = &manifest;
     let top_types = strings(&manifest["types"]);
     let top_prefixes = strings(&manifest["idPrefixes"]);
     let resources = manifest["resources"]
@@ -407,6 +510,8 @@ fn project_manifest(addon: &ReadAddon, manifest: &Value) -> Value {
         .into_iter()
         .flatten()
         .map(|catalog| {
+            let catalog = localized(catalog, context);
+            let catalog = &catalog;
             let extras = catalog["extra"]
                 .as_array()
                 .into_iter()
@@ -433,6 +538,8 @@ fn project_manifest(addon: &ReadAddon, manifest: &Value) -> Value {
         "required":manifest["behaviorHints"]["configurationRequired"].as_bool().unwrap_or(false),
         "configured":true,
         "fields":manifest["config"].as_array().into_iter().flatten().map(|field| {
+            let field = localized(field, context);
+            let field = &field;
             let mut out = json!({
                 "key":field["key"],"kind":field["type"],"label":field["title"],
                 "required":field["required"].as_bool().unwrap_or(false)
@@ -451,7 +558,14 @@ fn project_manifest(addon: &ReadAddon, manifest: &Value) -> Value {
     })
 }
 
-fn project_meta(addon: &ReadAddon, meta: &Value, details: bool) -> Option<Value> {
+fn project_meta(
+    addon: &ReadAddon,
+    meta: &Value,
+    details: bool,
+    context: &ProjectionContext,
+) -> Option<Value> {
+    let meta = localized(meta, context);
+    let meta = &meta;
     let ty = meta.get("type")?.as_str()?;
     let id = meta.get("id")?.as_str()?;
     let name = meta.get("name")?.as_str()?;
@@ -509,7 +623,7 @@ fn project_meta(addon: &ReadAddon, meta: &Value, details: bool) -> Option<Value>
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|video| project_video(addon, &identity, video))
+        .filter_map(|video| project_video(addon, &identity, video, context))
         .collect::<Vec<_>>();
     if !videos.is_empty() {
         out["videos"] = Value::Array(videos);
@@ -529,7 +643,14 @@ fn project_meta(addon: &ReadAddon, meta: &Value, details: bool) -> Option<Value>
     Some(out)
 }
 
-fn project_video(addon: &ReadAddon, content: &Value, video: &Value) -> Option<Value> {
+fn project_video(
+    addon: &ReadAddon,
+    content: &Value,
+    video: &Value,
+    context: &ProjectionContext,
+) -> Option<Value> {
+    let video = localized(video, context);
+    let video = &video;
     let id = video.get("id")?.as_str()?;
     let mut out = json!({"identity":video_identity(content,id)});
     for key in [
@@ -564,18 +685,20 @@ fn project_video(addon: &ReadAddon, content: &Value, video: &Value) -> Option<Va
     }
     if video["streams"].is_array() {
         let request = json!({"content":content,"video":video_identity(content,id)});
-        let projected = project_streams(addon, &request, &json!({"streams":video["streams"]}));
+        let projected = project_streams(addon, &request, &json!({"streams":video["streams"]}), context);
         out["sources"] = projected["sources"].clone();
         out["externalActions"] = projected["externalActions"].clone();
     }
     Some(out)
 }
 
-fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value) -> Value {
+fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value, context: &ProjectionContext) -> Value {
     let content = request.get("content").cloned().unwrap_or(Value::Null);
     let mut sources = Vec::new();
     let mut external_actions = Vec::new();
     for stream in answer["streams"].as_array().into_iter().flatten() {
+        let stream = localized(stream, context);
+        let stream = &stream;
         if let Some(url) = stream.get("externalUrl").and_then(Value::as_str) {
             let label =
                 stream.get("name").or_else(|| stream.get("title")).and_then(Value::as_str).unwrap_or("Open");
@@ -596,11 +719,19 @@ fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value) -> Value 
         let id = stream["denSource"]["sourceOptionId"]
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| source_id(addon, request, stream));
+            .unwrap_or_else(|| source_id(addon, request, stream, sources.len()));
+        let (readiness, actions) = if stream.get("denSource").is_some() {
+            (
+                stream["denSource"]["readiness"].as_str().unwrap_or("unknown"),
+                stream["denSource"]["actions"].as_array().cloned().unwrap_or_default(),
+            )
+        } else {
+            ("ready", vec![json!("play")])
+        };
         let mut source = json!({
             "sourceOptionId":id,
-            "readiness":stream["denSource"]["readiness"].as_str().unwrap_or("ready"),
-            "actions":stream["denSource"]["actions"].as_array().cloned().unwrap_or_else(|| vec![json!("play")])
+            "readiness":readiness,
+            "actions":actions
         });
         for key in ["name", "description"] {
             if let Some(value) = stream.get(key) {
@@ -629,7 +760,7 @@ fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value) -> Value 
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(project_track)
+            .filter_map(|track| project_track(track, context))
             .collect::<Vec<_>>();
         if !subtitles.is_empty() {
             source["subtitles"] = Value::Array(subtitles);
@@ -642,13 +773,19 @@ fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value) -> Value 
     json!({"sources":sources,"externalActions":external_actions})
 }
 
-fn project_subtitles(answer: &Value) -> Value {
-    let tracks =
-        answer["subtitles"].as_array().into_iter().flatten().filter_map(project_track).collect::<Vec<_>>();
+fn project_subtitles(answer: &Value, context: &ProjectionContext) -> Value {
+    let tracks = answer["subtitles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|track| project_track(track, context))
+        .collect::<Vec<_>>();
     json!({"tracks":tracks})
 }
 
-fn project_track(track: &Value) -> Option<Value> {
+fn project_track(track: &Value, context: &ProjectionContext) -> Option<Value> {
+    let track = localized(track, context);
+    let track = &track;
     let mut out = json!({
         "id":track.get("id")?.as_str()?,"language":track.get("lang")?.as_str()?,
         "delivery":{"url":track.get("url")?.as_str()?}
@@ -739,8 +876,63 @@ fn fields(value: &Value, names: &[(&str, &str)]) -> Map<String, Value> {
         .collect()
 }
 
-fn source_id(addon: &ReadAddon, request: &Value, stream: &Value) -> String {
-    let bytes = serde_json::to_vec(&(addon.authority.as_str(), request, stream)).unwrap_or_default();
+fn localized(value: &Value, context: &ProjectionContext) -> Value {
+    let mut out = value.clone();
+    let Some(base) = out.as_object_mut() else { return out };
+    let Some(overrides) = value["localized"][&context.interface_locale].as_object() else { return out };
+    base.extend(overrides.clone());
+    out
+}
+
+/// A stock Stremio stream has no identity of its own. Build one from stable presentation and locator kinds, never
+/// locator values: signed media and subtitle URLs routinely renew while the playback choice remains the same.
+fn source_id(addon: &ReadAddon, request: &Value, stream: &Value, occurrence: usize) -> String {
+    let mut presentation =
+        fields(stream, &[("name", "name"), ("description", "description"), ("title", "title")]);
+    let locator_kinds =
+        ["url", "ytId", "infoHash", "nzbUrl", "rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"]
+            .into_iter()
+            .filter(|key| stream.get(*key).is_some_and(|value| !value.is_null()))
+            .collect::<Vec<_>>();
+    presentation.insert("locatorKinds".into(), json!(locator_kinds));
+    let hints = fields(
+        &stream["behaviorHints"],
+        &[
+            ("videoSize", "videoSize"),
+            ("countryWhitelist", "countryWhitelist"),
+            ("countryBlacklist", "countryBlacklist"),
+            ("bingeGroup", "bingeGroup"),
+        ],
+    );
+    if !hints.is_empty() {
+        presentation.insert("behaviorHints".into(), Value::Object(hints));
+    }
+    let subtitles = stream["subtitles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|track| fields(track, &[("id", "id"), ("lang", "lang"), ("label", "label")]))
+        .collect::<Vec<_>>();
+    if !subtitles.is_empty() {
+        presentation.insert("subtitles".into(), json!(subtitles));
+    }
+    if let Some(extension) = stream["denSource"].as_object() {
+        let extension = fields(
+            &Value::Object(extension.clone()),
+            &[("readiness", "readiness"), ("actions", "actions"), ("media", "media")],
+        );
+        if !extension.is_empty() {
+            presentation.insert("denSource".into(), Value::Object(extension));
+        }
+    }
+    let bytes = serde_json::to_vec(&(
+        addon.authority.as_str(),
+        &request["content"],
+        &request["video"],
+        presentation,
+        occurrence,
+    ))
+    .unwrap_or_default();
     format!("src_{}", hex(&Blake2s256::digest(bytes)[..16]))
 }
 
@@ -787,6 +979,39 @@ mod tests {
         ReadAddon { authority: AUTHORITY.into(), url: "https://stock.invalid/config".into() }
     }
 
+    fn owner_context(locale: &str) -> ProjectionContext {
+        ProjectionContext {
+            interface_locale: locale.into(),
+            profile_id: "owner".into(),
+            content_policy: ContentPolicy {
+                maximum_age: None,
+                unknown_ratings: "allow".into(),
+                revision: "policy-7".into(),
+            },
+            kid_approvals: HashSet::new(),
+        }
+    }
+
+    fn kid_context(approvals: &[(&str, &str)]) -> ProjectionContext {
+        ProjectionContext {
+            interface_locale: "en-US".into(),
+            profile_id: "kid".into(),
+            content_policy: ContentPolicy {
+                maximum_age: Some(12),
+                unknown_ratings: "block".into(),
+                revision: "policy-9".into(),
+            },
+            kid_approvals: approvals
+                .iter()
+                .map(|(kind, id)| ApprovedContent {
+                    authority: AUTHORITY.into(),
+                    kind: (*kind).into(),
+                    id: (*id).into(),
+                })
+                .collect(),
+        }
+    }
+
     fn gate_headers(product: &str, client: i64, contract: i64, wire: i64) -> hyper::HeaderMap {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("x-den-client", product.parse().unwrap());
@@ -823,7 +1048,7 @@ mod tests {
     #[test]
     fn manifest_projection_keeps_dispatch_contract_and_unsupported_epg_visible() {
         let manifest = fixture_manifest();
-        let projected = project_manifest(&addon(), &manifest);
+        let projected = project_manifest(&addon(), &manifest, &owner_context("en-US"));
         assert_eq!(projected["authority"], AUTHORITY);
         assert_eq!(projected["resources"][0]["idPrefixes"], json!(["stock:"]));
         assert_eq!(projected["resources"][4]["support"], "declared");
@@ -838,7 +1063,8 @@ mod tests {
             "behaviorHints":{"defaultVideoId":"stock:shared:live","isLive":true,"hasScheduledVideos":true},
             "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true,"streams":[{"title":"Live channel","url":"https://media.invalid/live.m3u8"}]},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
         });
-        let projected = project_meta(&addon(), &meta, true).unwrap();
+        let context = owner_context("en-US");
+        let projected = project_meta(&addon(), &meta, true, &context).unwrap();
         assert_eq!(projected["identity"], json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"}));
         assert_eq!(projected["external"], json!([]), "missing TMDB mapping keeps the item");
         assert_eq!(projected["videos"][0]["identity"]["id"], "stock:shared:live");
@@ -854,6 +1080,7 @@ mod tests {
             "subtitles":[{"id":"embedded-es","lang":"spa","url":"https://media.invalid/es.vtt"}],
             "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200,"countryWhitelist":["ury"]}
         },{"title":"Legacy","url":"https://media.invalid/episode.m3u8"},{"name":"Watch","externalUrl":"https://watch.invalid/title/7"}]}),
+            &context,
         );
         assert_eq!(streams["sources"][0]["readiness"], "preparing");
         assert_eq!(streams["sources"][0]["media"]["sizeBytes"], 734003200);
@@ -864,8 +1091,77 @@ mod tests {
 
         let tracks = project_subtitles(
             &json!({"subtitles":[{"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}]}),
+            &context,
         );
         assert_eq!(tracks["tracks"][0]["delivery"]["url"], "https://subs.invalid/es.vtt");
+    }
+
+    #[test]
+    fn locale_and_kid_policy_select_projected_catalog_items() {
+        let localized = json!({
+            "id":"stock:localized","type":"series","name":"Harbor Lights",
+            "description":"A coast-town story",
+            "localized":{"sv-SE":{"name":"Hamnljus","description":"En berättelse från kusten"}}
+        });
+        let swedish = owner_context("sv-SE");
+        let projected = project_catalog(&addon(), &json!({"metas":[localized]}), &swedish);
+        assert_eq!(projected["items"][0]["name"], "Hamnljus");
+        assert_eq!(projected["items"][0]["facts"]["description"], "En berättelse från kusten");
+
+        let unknown = json!({"id":"stock:unknown","type":"series","name":"Unknown rating"});
+        let mature = json!({"id":"stock:mature","type":"series","name":"Mature title","minimumAge":16});
+        let kid = kid_context(&[]);
+        assert_eq!(
+            project_catalog(&addon(), &json!({"metas":[unknown.clone(),mature]}), &kid)["items"],
+            json!([])
+        );
+        assert_eq!(
+            project_catalog(
+                &addon(),
+                &json!({"metas":[unknown]}),
+                &kid_context(&[("series", "stock:unknown")]),
+            )["items"][0]["identity"]["id"],
+            "stock:unknown"
+        );
+    }
+
+    #[test]
+    fn advertised_den_source_without_state_stays_unknown_and_non_playable() {
+        let projected = project_streams(
+            &addon(),
+            &json!({
+                "content":{"namespace":AUTHORITY,"type":"series","id":"stock:shared"},
+                "video":{"content":{"namespace":AUTHORITY,"type":"series","id":"stock:shared"},"id":"stock:shared:s1e2"}
+            }),
+            &json!({"streams":[{
+                "name":"Not ready yet","url":"https://media.invalid/signed.m3u8",
+                "denSource":{"sourceOptionId":"src_pending"}
+            }]}),
+            &owner_context("en-US"),
+        );
+        assert_eq!(projected["sources"][0]["readiness"], "unknown");
+        assert_eq!(projected["sources"][0]["actions"], json!([]));
+    }
+
+    #[test]
+    fn assigned_source_identity_survives_signed_url_refresh() {
+        let request = json!({
+            "content":{"namespace":AUTHORITY,"type":"series","id":"stock:shared"},
+            "video":{"content":{"namespace":AUTHORITY,"type":"series","id":"stock:shared"},"id":"stock:shared:s1e2"},
+            "locator":{"addon":AUTHORITY,"type":"series","id":"today:mutable"},
+            "arguments":{"quality":"1080p"}
+        });
+        let answer = |signature: &str| {
+            json!({"streams":[{
+                "name":"1080p","description":"Direct","url":format!("https://media.invalid/movie.m3u8?sig={signature}"),
+                "subtitles":[{"id":"es","lang":"spa","url":format!("https://subs.invalid/es.vtt?sig={signature}")}],
+                "behaviorHints":{"videoSize":734003200,"bingeGroup":"stock-1080p"}
+            }]})
+        };
+        let context = owner_context("en-US");
+        let first = project_streams(&addon(), &request, &answer("first"), &context);
+        let refreshed = project_streams(&addon(), &request, &answer("second"), &context);
+        assert_eq!(first["sources"][0]["sourceOptionId"], refreshed["sources"][0]["sourceOptionId"]);
     }
 
     #[test]
@@ -973,17 +1269,41 @@ mod tests {
         operation: &str,
         body: Value,
     ) -> Value {
-        let request = Request::post(format!("/den/{segment}/read/{operation}"))
+        let mut request = Request::post(format!("/den/{segment}/read/{operation}"))
             .header("x-den-read-resources", "1")
             .header("x-den-client", "web")
             .header("x-den-client-version", "411")
             .header("x-den-library-wire", "6")
+            .header("x-den-interface-locale", "en-US")
             .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
             .unwrap();
+        request.extensions_mut().insert(owner_context("en-US"));
         let answer = handle_with(reader, hearth, segment, operation, request).await;
         assert_eq!(answer.status(), StatusCode::OK, "{operation}");
         let bytes = answer.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn public_read_requires_trusted_projection_context() {
+        let fixture = Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) };
+        let (hearth, segment) = fixture_hearth();
+        let request = Request::post(format!("/den/{segment}/read/addons"))
+            .header("x-den-read-resources", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-library-wire", "6")
+            .header("x-den-interface-locale", "en-US")
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap();
+        let answer = handle_with(&fixture, &hearth, &segment, "addons", request).await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+        let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"], "projection_context_required");
+        assert!(
+            fixture.calls.lock().unwrap().is_empty(),
+            "no addon is fetched before trusted context exists"
+        );
     }
 
     #[tokio::test]

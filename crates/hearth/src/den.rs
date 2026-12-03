@@ -839,6 +839,19 @@ mod tests {
     }
 
     #[test]
+    fn addon_insertion_reserves_existing_authorities_before_minting_a_new_one() {
+        let page = include_str!("den_configure.html");
+        let reserve = page.find("var records = parsed.sources.map").expect("the exact-match reservation");
+        let length_gate = page
+            .find("if (parsed.sources.length === readAddonRecords.length)")
+            .expect("the endpoint-edit remap gate");
+        let assign = page.find("config.addons = parsed.sources.map").expect("the final addon assignment");
+        assert!(reserve < length_gate && length_gate < assign);
+        assert!(page.contains("return !used[candidate.authority] && candidate.url === url"));
+        assert!(page.contains("var remaining = readAddonRecords.filter"));
+    }
+
+    #[test]
     fn the_guest_bridge_requires_sealing_before_saving() {
         let page = include_str!("den_configure.html");
         let at =

@@ -12,6 +12,7 @@
 //! address a connection is about to reach must be public. A hostname that resolves to the LAN, loopback or
 //! the tailnet is refused however it got there — by DNS, a rebinding answer or a redirect.
 
+use std::fmt;
 use std::io;
 use std::net::IpAddr;
 use std::sync::LazyLock;
@@ -174,28 +175,53 @@ impl Doer for SourceClient {
 
 impl SourceClient {
     /// Fetch one configured addon's bounded JSON resource through the same public-address guard used by Scout.
-    pub async fn json(&self, url: url::Url) -> Result<serde_json::Value, ()> {
+    pub async fn json(&self, url: url::Url) -> Result<serde_json::Value, JsonError> {
         const MAX_JSON: usize = 4 * 1024 * 1024;
-        let request = self.client.get(url).build().map_err(|_| ())?;
-        let response = self.do_request(request).await.map_err(|_| ())?;
+        let request = self.client.get(url).build().map_err(|_| JsonError::Request)?;
+        let response = self.do_request(request).await.map_err(|_| JsonError::Transport)?;
         if !response.status().is_success() {
-            return Err(());
+            return Err(JsonError::Status);
         }
         if response.content_length().is_some_and(|length| length > MAX_JSON as u64) {
-            return Err(());
+            return Err(JsonError::TooLarge);
         }
         let mut bytes = Vec::new();
         let mut body = response.bytes_stream();
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| ())?;
+            let chunk = chunk.map_err(|_| JsonError::Transport)?;
             if bytes.len().saturating_add(chunk.len()) > MAX_JSON {
-                return Err(());
+                return Err(JsonError::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| ())
+        serde_json::from_slice(&bytes).map_err(|_| JsonError::Invalid)
     }
 }
+
+/// Why a configured addon's bounded JSON resource could not be read. It deliberately carries no URL because the
+/// configured endpoint may contain household credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonError {
+    Request,
+    Transport,
+    Status,
+    TooLarge,
+    Invalid,
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Request => "invalid addon request",
+            Self::Transport => "addon request failed",
+            Self::Status => "addon returned an unsuccessful status",
+            Self::TooLarge => "addon response is too large",
+            Self::Invalid => "addon response is not JSON",
+        })
+    }
+}
+
+impl std::error::Error for JsonError {}
 
 /// Go `errNotPublic`, as the error a refused connection returns.
 fn refused() -> DoError {
