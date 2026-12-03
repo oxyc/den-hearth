@@ -22,7 +22,7 @@ den-http.workspace = true
 den-seal.workspace = true
 # The download rules both clients run (`download_retry`, `rank_releases`), for the searches Hearth makes for them
 # (`wanted.rs`).
-den-sync.workspace = true
+den-sync = { workspace = true, features = ["hearth"] }
 den-assistant.workspace = true
 async-trait.workspace = true
 # The services were written for a current_thread runtime; one process serving all of them has more to
