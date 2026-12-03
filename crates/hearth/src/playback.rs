@@ -198,6 +198,8 @@ fn retain_live_records(records: &mut HashMap<(String, String, String), Record>, 
 /// Bounded, process-local replay state. Signed URLs and idempotency keys are neither persisted nor logged.
 pub struct Playback {
     enabled: bool,
+    source_key: [u8; 32],
+    source_refs: std::sync::Mutex<HashMap<String, neutral::SourceRef>>,
     records: Mutex<HashMap<(String, String, String), Record>>,
     metrics: Metrics,
     sidecars: Mutex<HashMap<String, SidecarSession>>,
@@ -281,14 +283,22 @@ impl DirectFailure {
 
 impl Playback {
     pub fn new(enabled: bool) -> Self {
+        let mut source_key = [0; 32];
+        getrandom::fill(&mut source_key).expect("the OS random source is unavailable");
         Self {
             enabled,
+            source_key,
+            source_refs: std::sync::Mutex::new(HashMap::new()),
             records: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             sidecars: Mutex::new(HashMap::new()),
             receipts: Mutex::new(HashMap::new()),
             neutral: Mutex::new(neutral::State::default()),
         }
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
     }
 
     async fn put_sidecars(&self, owner: &str, tracks: HashMap<i64, Arc<str>>) -> Option<String> {
@@ -1280,7 +1290,7 @@ where
 
 /// All sources that can change a guest playback answer belong to its replay scope. Keeping the tuple encoded
 /// rather than concatenated prevents one segment boundary from being confused for another.
-fn guest_scope(
+pub(crate) fn guest_scope(
     personal: Option<&str>,
     host_scout: Option<&str>,
     effective_subtitles: Option<&str>,

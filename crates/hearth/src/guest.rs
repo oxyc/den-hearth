@@ -67,6 +67,7 @@ struct OpenedHost {
 
 struct PlaybackSources<'a> {
     direct: Option<&'a str>,
+    addon: Option<&'a str>,
     remux_scout: Option<String>,
     subtitles: Option<String>,
 }
@@ -137,7 +138,7 @@ where
         .await
     } else if let Some(playback_path) = path.strip_prefix("/playback/") {
         let sources = playback_sources(&opened);
-        if sources.direct.is_none() && sources.remux_scout.is_none() {
+        if sources.direct.is_none() && sources.addon.is_none() && sources.remux_scout.is_none() {
             return refused(StatusCode::BAD_REQUEST);
         }
         playback::neutral::handle_guest(
@@ -163,6 +164,12 @@ where
                 .expect("validated interface locale is a header value"),
         );
         request.extensions_mut().insert(context);
+        let sources = playback_sources(&opened);
+        request.extensions_mut().insert(read::PlaybackScope(playback::guest_scope(
+            opened.personal.as_ref().map(|(segment, _)| segment.as_str()),
+            sources.remux_scout.as_deref(),
+            sources.subtitles.as_deref(),
+        )));
         read::handle(hearth, config, operation, request).await
     } else if path == "/jobs" || path.starts_with("/jobs/") {
         let config = opened
@@ -195,6 +202,11 @@ fn playback_sources(opened: &Opened) -> PlaybackSources<'_> {
         .map(|(segment, _)| format!("{}/{segment}", playback::DEN_ADDON_BASE));
     PlaybackSources {
         direct,
+        addon: opened
+            .personal
+            .as_ref()
+            .filter(|(_, install)| !install.addons.is_empty())
+            .map(|(segment, _)| segment.as_str()),
         remux_scout: opened
             .host
             .den

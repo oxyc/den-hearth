@@ -251,6 +251,11 @@ impl Jobs {
     }
 
     #[cfg(test)]
+    pub(crate) fn playback_owners_for_test(&self, job_id: &str) -> Vec<String> {
+        self.lock().playback_owners.get(job_id).cloned().unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(crate) fn select_release_for_test(&self, job_id: &str, identity: &str) {
         let mut state = self.lock().clone();
         let execution = state.execution.get_mut(job_id).expect("test job execution");

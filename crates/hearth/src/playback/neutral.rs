@@ -12,13 +12,18 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use super::{content_type_is_json, owner_scope, snapshot, stamp, trusted_edge, Body, Hearth, Snapshot};
 
 const VERSION: u64 = 1;
+const SOURCE_REF_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+// Stock addon URLs carry no expiry metadata. A short delivery lease makes renewal re-resolve them while the
+// opaque source reference is still live, instead of claiming an unknown signed URL is good for that full window.
+const ADDON_DELIVERY_FOR: Duration = Duration::from_secs(5 * 60);
+const MAX_SOURCE_REFS: usize = 1024;
 const MAX_MUTATIONS: usize = 512;
 const MUTATION_REPLAY_FOR: Duration = Duration::from_secs(120);
 const GRANTS_HEADER: &str = "x-den-playback-grants";
@@ -53,9 +58,30 @@ struct Selection {
 
 #[derive(Clone)]
 struct Content {
-    imdb: String,
+    imdb: Option<String>,
     season: Option<i64>,
     episode: Option<i64>,
+    managed_ref: Option<String>,
+    addon: Option<AddonContent>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AddonContent {
+    pub(crate) owner: String,
+    pub(crate) config: String,
+    pub(crate) scope: String,
+    pub(crate) authority: String,
+    pub(crate) content: Value,
+    pub(crate) video: Value,
+    pub(crate) locator: Value,
+    pub(crate) arguments: Value,
+    pub(crate) origin: String,
+}
+
+pub(super) struct SourceRef {
+    content: AddonContent,
+    touched: Instant,
 }
 
 #[derive(Clone)]
@@ -149,11 +175,18 @@ impl OwnedSources {
 struct RunContext {
     headers: hyper::HeaderMap,
     peer: Option<den_remux::Peer>,
+    #[cfg(test)]
+    reader: Option<crate::read::TestReader>,
 }
 
 impl RunContext {
     fn new(parts: &hyper::http::request::Parts) -> Self {
-        Self { headers: parts.headers.clone(), peer: parts.extensions.get::<den_remux::Peer>().copied() }
+        Self {
+            headers: parts.headers.clone(),
+            peer: parts.extensions.get::<den_remux::Peer>().copied(),
+            #[cfg(test)]
+            reader: parts.extensions.get::<crate::read::TestReader>().cloned(),
+        }
     }
 }
 
@@ -207,7 +240,7 @@ where
         return den_http::not_found();
     }
     let install = match hearth.den.open(config) {
-        Ok(install) if install.members.contains(&"scout") => install,
+        Ok(install) if install.members.contains(&"scout") || !install.addons.is_empty() => install,
         _ => return error(StatusCode::BAD_REQUEST, "bad_request"),
     };
     let combined = super::install_url(config);
@@ -215,7 +248,7 @@ where
     handle_with_sources(
         hearth,
         Sources {
-            direct_config: Some(config),
+            direct_config: install.members.contains(&"scout").then_some(config),
             scope_config: config,
             remux_scout: Some(&combined),
             remux_subtitles: subtitles,
@@ -475,7 +508,7 @@ fn grants_for(headers: &hyper::HeaderMap, sources: Sources<'_>, edge: bool) -> O
             grants |= grant;
         }
         Some(grants)
-    } else if !sources.guest && sources.direct_config.is_some() {
+    } else if !sources.guest {
         // Opening the admitted install is the local principal's authority. Remote callers instead arrive through
         // authenticated Edge context above and carry the exact grants Edge issued to that principal.
         Some(PREPARE | START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE | DELIVER_LAN)
@@ -486,6 +519,160 @@ fn grants_for(headers: &hyper::HeaderMap, sources: Sources<'_>, edge: bool) -> O
 
 fn authority_owner(authority: &str, scope: &str) -> String {
     format!("{authority}:playback:{:016x}", den_http::stable_hash(scope.as_bytes()))
+}
+
+pub(crate) fn request_owner(headers: &hyper::HeaderMap, config: &str) -> String {
+    let authority = headers
+        .get("x-den-owner")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| valid_id(value))
+        .unwrap_or("local");
+    authority_owner(authority, config)
+}
+
+pub(crate) fn addon_content_ref(playback: &super::Playback, content: AddonContent) -> String {
+    use blake2::{Blake2s256, Digest};
+
+    let bytes = serde_json::to_vec(&content).expect("addon content reference serializes");
+    let mut digest = Blake2s256::new();
+    digest.update(playback.source_key);
+    digest.update(&bytes);
+    let tag = digest.finalize();
+    let reference =
+        format!("content_addon_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&tag[..16]));
+    let now = Instant::now();
+    let mut refs = playback.source_refs.lock().expect("addon source reference lock");
+    refs.retain(|_, entry| now.duration_since(entry.touched) <= SOURCE_REF_FOR);
+    let oldest = (refs.len() >= MAX_SOURCE_REFS && !refs.contains_key(&reference))
+        .then(|| refs.iter().min_by_key(|(_, entry)| entry.touched).map(|(key, _)| key.clone()))
+        .flatten();
+    if let Some(oldest) = oldest {
+        refs.remove(&oldest);
+    }
+    refs.insert(reference.clone(), SourceRef { content, touched: now });
+    reference
+}
+
+fn addon_continuity_id(group: &str) -> String {
+    use blake2::{Blake2s256, Digest};
+
+    let digest = Blake2s256::digest(group.as_bytes());
+    format!("continuity_addon_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&digest[..16]))
+}
+
+fn open_addon_content_ref(
+    playback: &super::Playback,
+    owner: &str,
+    config: &str,
+    value: &str,
+) -> Option<AddonContent> {
+    value.strip_prefix("content_addon_")?;
+    let mut refs = playback.source_refs.lock().ok()?;
+    let entry = refs.get_mut(value)?;
+    if entry.content.owner != owner || entry.content.scope != config {
+        return None;
+    }
+    entry.touched = Instant::now();
+    Some(entry.content.clone())
+}
+
+fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str) -> Option<Content> {
+    if let Some((imdb, season, episode)) = sources
+        .direct_config
+        .and_then(|config| hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, value)))
+    {
+        return Some(Content { imdb: Some(imdb), season, episode, managed_ref: None, addon: None });
+    }
+    let addon = open_addon_content_ref(&hearth.playback, owner, sources.scope_config, value)?;
+    Some(Content { imdb: None, season: None, episode: None, managed_ref: None, addon: Some(addon) })
+}
+
+async fn retain_managed_identity(
+    hearth: &Hearth,
+    content: Content,
+    selection: &Selection,
+    _context: &RunContext,
+) -> Content {
+    if !hearth.jobs.scheduler_active() {
+        return content;
+    }
+    let Some(addon) = content.addon.clone() else { return content };
+    let unresolved =
+        || Content { imdb: None, season: None, episode: None, managed_ref: None, addon: Some(addon.clone()) };
+    let Some(stream) = crate::read::resolve_playback_source(
+        hearth,
+        &addon.config,
+        &addon,
+        selection.source_option_id.as_deref(),
+        #[cfg(test)]
+        _context.reader.as_ref(),
+    )
+    .await
+    else {
+        return unresolved();
+    };
+    let Some(reference) = stream["denSource"]["contentRef"].as_str() else { return unresolved() };
+    let Some((imdb, season, episode)) =
+        hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(&addon.config, reference))
+    else {
+        return unresolved();
+    };
+    Content { imdb: Some(imdb), season, episode, managed_ref: Some(reference.to_owned()), addon: Some(addon) }
+}
+
+fn claim_playback_job(
+    hearth: &Hearth,
+    sources: Sources<'_>,
+    content_ref: &str,
+    content: &Content,
+    owner: &str,
+) -> Option<String> {
+    let (config, content_ref) = match (content.addon.as_ref(), content.managed_ref.as_deref()) {
+        (Some(addon), Some(reference)) => (addon.config.as_str(), reference),
+        _ => (sources.direct_config?, content_ref),
+    };
+    let durable_content = (content.imdb.clone()?, content.season, content.episode);
+    hearth.jobs.claim_playback(config, content_ref, &durable_content, owner, now_ms() as i64)
+}
+
+async fn transfer_managed_ownership(
+    hearth: &Hearth,
+    sources: Sources<'_>,
+    handle: &str,
+    content: &Content,
+) -> Option<String> {
+    content.managed_ref.as_ref()?;
+    let (old_job, owners) = {
+        let state = hearth.playback.neutral.lock().await;
+        let preparation = state.preparations.get(handle)?;
+        let mut owners = Vec::new();
+        if preparation.standalone_owner {
+            owners.push(format!("preparation:{handle}"));
+        }
+        owners.extend(
+            state
+                .sessions
+                .values()
+                .filter(|session| !session.closed && session.preparation == handle)
+                .map(|session| format!("session:{}", session.id)),
+        );
+        (preparation.job_id.clone(), owners)
+    };
+    let first = owners.first()?;
+    let new_job = claim_playback_job(hearth, sources, "", content, first)?;
+    for owner in owners.iter().skip(1) {
+        hearth.jobs.add_playback_owner(&new_job, owner);
+    }
+    if new_job != old_job {
+        for owner in &owners {
+            hearth.jobs.release_playback_owner(&old_job, owner, now_ms() as i64);
+        }
+    }
+    let mut state = hearth.playback.neutral.lock().await;
+    let preparation = state.preparations.get_mut(handle)?;
+    preparation.job_id.clone_from(&new_job);
+    preparation.content = content.clone();
+    Some(new_job)
 }
 
 fn valid_locale(locale: &str) -> bool {
@@ -506,10 +693,7 @@ async fn prepare(
     input: PrepareRequest,
     raw: Value,
 ) -> Response<Body> {
-    let Some(config) = sources.direct_config else { return unavailable("not_found", "source") };
-    let Some((imdb, season, episode)) =
-        hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, &input.content_ref))
-    else {
+    let Some(content) = open_content(hearth, sources, &auth.owner, &input.content_ref) else {
         return unavailable("not_found", "source");
     };
     let op = match begin(hearth, auth, "prepare", &input.request_id, &raw).await {
@@ -525,20 +709,13 @@ async fn prepare(
         }
         return response;
     }
-    let durable_content = (imdb.clone(), season, episode);
-    let content = Content { imdb, season, episode };
     let selection = input.selection;
+    let context = RunContext::new(parts);
+    let content = retain_managed_identity(hearth, content, &selection, &context).await;
     let handle = id("prep");
-    let job_id = hearth
-        .jobs
-        .claim_playback(
-            config,
-            &input.content_ref,
-            &durable_content,
-            &format!("preparation:{handle}"),
-            now_ms() as i64,
-        )
-        .unwrap_or_else(|| id("job"));
+    let job_id =
+        claim_playback_job(hearth, sources, &input.content_ref, &content, &format!("preparation:{handle}"))
+            .unwrap_or_else(|| id("job"));
     let preparation = Preparation {
         owner: auth.owner.clone(),
         handle: handle.clone(),
@@ -562,7 +739,6 @@ async fn prepare(
 
     let hearth = hearth.clone();
     let sources = OwnedSources::new(sources);
-    let context = RunContext::new(parts);
     let request_id = input.request_id;
     tokio::spawn(async move {
         let result =
@@ -601,14 +777,22 @@ async fn recheck_accepted_preparation(
     // A successful legacy response without delivery has no status URL. Recheck its idempotent facade once with the
     // same key, so this cannot duplicate a session/job: if it has become ready we retain that delivery; if it is
     // still only accepted, expose a retryable neutral failure rather than leaving the handle `preparing` forever.
-    let result = accepted_recheck_result(
-        run(hearth, sources, &RunContext::new(parts), request_id, &recheck.content, &recheck.selection, None)
-            .await,
-    );
-    let job_id = {
-        let state = hearth.playback.neutral.lock().await;
-        state.preparations.get(&recheck.handle).map(|preparation| preparation.job_id.clone())
+    let context = RunContext::new(parts);
+    let content = retain_managed_identity(hearth, recheck.content, &recheck.selection, &context).await;
+    let job_id = match transfer_managed_ownership(hearth, sources, &recheck.handle, &content).await {
+        Some(job_id) => Some(job_id),
+        None => hearth
+            .playback
+            .neutral
+            .lock()
+            .await
+            .preparations
+            .get(&recheck.handle)
+            .map(|preparation| preparation.job_id.clone()),
     };
+    let result = accepted_recheck_result(
+        run(hearth, sources, &context, request_id, &content, &recheck.selection, None).await,
+    );
     if let Some(job_id) = job_id {
         hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     }
@@ -707,77 +891,74 @@ async fn start(
     }
 
     let session_id = id("session");
-    let (prep_handle, prep_job_id, owner_already_added) =
-        if let Some(handle) = input.preparation_handle.as_deref() {
-            let mut state = hearth.playback.neutral.lock().await;
-            let Some(prep) = state.preparations.get_mut(handle) else {
-                return error(StatusCode::NOT_FOUND, "not_found");
-            };
-            if prep.owner != auth.owner || prep.closed {
-                return error(StatusCode::GONE, "preparation_closed");
-            }
-            prep.session_owners += 1;
-            (handle.to_string(), prep.job_id.clone(), false)
-        } else {
-            let (Some(content_ref), Some(selection), Some(config)) =
-                (input.content_ref.as_deref(), input.selection.as_ref(), sources.direct_config)
-            else {
-                return error(StatusCode::BAD_REQUEST, "bad_request");
-            };
-            if !valid_selection(selection) {
-                return error(StatusCode::BAD_REQUEST, "bad_request");
-            }
-            let Some((imdb, season, episode)) =
-                hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, content_ref))
-            else {
-                return unavailable("not_found", "source");
-            };
-            let durable_content = (imdb.clone(), season, episode);
-            let content = Content { imdb, season, episode };
-            let context = RunContext::new(parts);
-            let result =
-                run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
-                    .await;
-            let handle = id("prep");
-            let job_id = hearth
-                .jobs
-                .claim_playback(
-                    config,
-                    content_ref,
-                    &durable_content,
-                    &format!("session:{session_id}"),
-                    now_ms() as i64,
-                )
-                .unwrap_or_else(|| id("job"));
-            hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
-            let prep = Preparation {
-                owner: auth.owner.clone(),
-                handle: handle.clone(),
-                job_id: job_id.clone(),
-                content,
-                selection: selection.clone(),
-                degraded: result_degraded(&result),
-                result,
-                attempt: 1,
-                accepted_rechecks: 0,
-                running: false,
-                standalone_owner: false,
-                session_owners: 1,
-                closed: false,
-            };
-            hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
-            (handle, job_id, true)
+    let (prep_handle, prep_job_id, owner_already_added) = if let Some(handle) =
+        input.preparation_handle.as_deref()
+    {
+        let mut state = hearth.playback.neutral.lock().await;
+        let Some(prep) = state.preparations.get_mut(handle) else {
+            return error(StatusCode::NOT_FOUND, "not_found");
         };
+        if prep.owner != auth.owner || prep.closed {
+            return error(StatusCode::GONE, "preparation_closed");
+        }
+        prep.session_owners += 1;
+        (handle.to_string(), prep.job_id.clone(), false)
+    } else {
+        let (Some(content_ref), Some(selection)) = (input.content_ref.as_deref(), input.selection.as_ref())
+        else {
+            return error(StatusCode::BAD_REQUEST, "bad_request");
+        };
+        if !valid_selection(selection) {
+            return error(StatusCode::BAD_REQUEST, "bad_request");
+        }
+        let Some(content) = open_content(hearth, sources, &auth.owner, content_ref) else {
+            return unavailable("not_found", "source");
+        };
+        let context = RunContext::new(parts);
+        let content = retain_managed_identity(hearth, content, selection, &context).await;
+        let job_id =
+            claim_playback_job(hearth, sources, content_ref, &content, &format!("session:{session_id}"))
+                .unwrap_or_else(|| id("job"));
+        let result =
+            run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
+                .await;
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+        let handle = id("prep");
+        let prep = Preparation {
+            owner: auth.owner.clone(),
+            handle: handle.clone(),
+            job_id: job_id.clone(),
+            content,
+            selection: selection.clone(),
+            degraded: result_degraded(&result),
+            result,
+            attempt: 1,
+            accepted_rechecks: 0,
+            running: false,
+            standalone_owner: false,
+            session_owners: 1,
+            closed: false,
+        };
+        hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
+        (handle, job_id, true)
+    };
 
     if !owner_already_added {
         hearth.jobs.add_playback_owner(&prep_job_id, &format!("session:{session_id}"));
     }
 
+    let source_continuity = {
+        let state = hearth.playback.neutral.lock().await;
+        state.preparations.get(&prep_handle).and_then(|prep| match &prep.result {
+            Prepared::Ready(value) => value["_neutralBingeGroup"].as_str().map(addon_continuity_id),
+            _ => None,
+        })
+    };
     let session = Session {
         owner: auth.owner.clone(),
         id: session_id.clone(),
         preparation: prep_handle.clone(),
-        continuity_id: input.continuity_id.unwrap_or_else(|| id("continuity")),
+        continuity_id: input.continuity_id.or(source_continuity).unwrap_or_else(|| id("continuity")),
         receipt_id: parts
             .headers
             .get("x-den-receipt-id")
@@ -845,19 +1026,17 @@ async fn retry_preparation(
         return reply(StatusCode::CONFLICT, value);
     }
     let context = RunContext::new(parts);
-    let result = run_accepted_attempt(
-        hearth,
-        sources,
-        &context,
-        &input.request_id,
-        &prep.content,
-        &prep.selection,
-        None,
-    )
-    .await;
-    hearth.jobs.settle_playback(&prep.job_id, durable_job_outcome(&result), now_ms() as i64);
+    let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+    let job_id = transfer_managed_ownership(hearth, sources, handle, &content)
+        .await
+        .unwrap_or_else(|| prep.job_id.clone());
+    let result =
+        run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, &prep.selection, None)
+            .await;
+    hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
+    prep.content = content;
     prep.degraded = result_degraded(&result);
     prep.result = result;
     prep.attempt += 1;
@@ -906,19 +1085,25 @@ async fn retry_session(
     if failure_of(&prep.result).is_none() {
         return error(StatusCode::CONFLICT, "retry_not_available");
     }
+    let context = RunContext::new(parts);
+    let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+    let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
+        .await
+        .unwrap_or_else(|| prep.job_id.clone());
     let result = run_accepted_attempt(
         hearth,
         sources,
-        &RunContext::new(parts),
+        &context,
         &input.request_id,
-        &prep.content,
+        &content,
         &prep.selection,
         underlying_sid(&prep.result).as_deref(),
     )
     .await;
-    hearth.jobs.settle_playback(&prep.job_id, durable_job_outcome(&result), now_ms() as i64);
+    hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
+    current.content = content;
     current.degraded = result_degraded(&result);
     current.result = result;
     current.attempt += 1;
@@ -953,18 +1138,25 @@ async fn renew(
     if !matches!(prep.result, Prepared::Ready(_)) {
         return error(StatusCode::CONFLICT, "renew_not_available");
     }
+    let context = RunContext::new(parts);
+    let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+    let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
+        .await
+        .unwrap_or_else(|| prep.job_id.clone());
     let result = run_accepted_attempt(
         hearth,
         sources,
-        &RunContext::new(parts),
+        &context,
         &input.request_id,
-        &prep.content,
+        &content,
         &prep.selection,
         underlying_sid(&prep.result).as_deref(),
     )
     .await;
+    hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
+    current.content = content;
     current.degraded = result_degraded(&result);
     current.result = result;
     complete(&mut state, auth, "renew", &input.request_id, Outcome::Session(session_id.into()));
@@ -1005,27 +1197,44 @@ async fn replace(
     {
         return error(StatusCode::CONFLICT, "replace_not_available");
     }
+    let context = RunContext::new(parts);
+    let content = retain_managed_identity(hearth, old.content.clone(), &input.selection, &context).await;
+    let claimed = content
+        .managed_ref
+        .as_ref()
+        .and_then(|_| claim_playback_job(hearth, sources, "", &content, &format!("session:{session_id}")));
+    if content.managed_ref.is_some() && claimed.is_none() {
+        let mut state = hearth.playback.neutral.lock().await;
+        complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
+        return session_response(&state, auth, session_id);
+    }
+    let job_id = claimed.unwrap_or_else(|| old.job_id.clone());
+    let direct_adoption = old.content.managed_ref.is_some() && content.managed_ref.is_none();
     let result = run(
         hearth,
         sources,
-        &RunContext::new(parts),
+        &context,
         &input.request_id,
-        &old.content,
+        &content,
         &input.selection,
         underlying_sid(&old.result).as_deref(),
     )
     .await;
     if !matches!(result, Prepared::Ready(_) | Prepared::External(_)) {
+        if job_id != old.job_id {
+            hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+            hearth.jobs.release_playback_owner(&job_id, &format!("session:{session_id}"), now_ms() as i64);
+        }
         let mut state = hearth.playback.neutral.lock().await;
         complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
         return session_response(&state, auth, session_id);
     }
-    hearth.jobs.settle_playback(&old.job_id, durable_job_outcome(&result), now_ms() as i64);
+    hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     let new = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
-        job_id: old.job_id,
-        content: old.content,
+        job_id: job_id.clone(),
+        content,
         selection: input.selection,
         degraded: result_degraded(&result),
         result,
@@ -1038,15 +1247,24 @@ async fn replace(
     };
     let new_handle = new.handle.clone();
     let mut state = hearth.playback.neutral.lock().await;
-    if let Some(old) = state.preparations.get_mut(&session.preparation) {
+    let end_old = state.preparations.get_mut(&session.preparation).and_then(|old| {
         old.session_owners = old.session_owners.saturating_sub(1);
-    }
+        (direct_adoption && !old.standalone_owner && old.session_owners == 0).then(|| old.result.clone())
+    });
     state.preparations.insert(new_handle.clone(), new);
     let current = state.sessions.get_mut(session_id).expect("session retained while replacement runs");
     current.preparation = new_handle;
     current.delivery = input.delivery;
     complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
-    session_response(&state, auth, session_id)
+    let response = session_response(&state, auth, session_id);
+    drop(state);
+    if let Some(old) = end_old {
+        end_underlying(hearth, &old);
+    }
+    if job_id != old.job_id {
+        hearth.jobs.release_playback_owner(&old.job_id, &format!("session:{session_id}"), now_ms() as i64);
+    }
+    response
 }
 
 async fn tracks(
@@ -1085,14 +1303,22 @@ async fn tracks(
     let subtitle_changed = subtitle != session.requested_subtitle;
     let managed = underlying_sid(&prep.result).is_none();
     if audio_changed || (subtitle_changed && managed) {
+        let context = RunContext::new(parts);
+        let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+        let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
+            .await
+            .unwrap_or_else(|| prep.job_id.clone());
+        let mut execution = prep.clone();
+        execution.content = content.clone();
+        execution.job_id = job_id.clone();
         let audio_index = track_index(&prep.result, "audio", audio).and_then(|index| index.try_into().ok());
         let subtitle_index = track_index(&prep.result, "subtitle", subtitle);
         let result = run_with_tracks(
             hearth,
             sources,
-            &RunContext::new(parts),
+            &context,
             &input.request_id,
-            &prep,
+            &execution,
             TrackChange {
                 audio: audio_index,
                 subtitle: subtitle_index,
@@ -1100,10 +1326,12 @@ async fn tracks(
             },
         )
         .await;
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         if matches!(result, Prepared::Ready(_)) {
             let mut state = hearth.playback.neutral.lock().await;
             let current =
                 state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
+            current.content = content;
             current.degraded = result_degraded(&result);
             current.result = result;
         } else {
@@ -1303,7 +1531,46 @@ async fn run_inner(
     options: RunOptions<'_>,
 ) -> Prepared {
     let RunOptions { request_id, content, selection, replaces, audio_track, subtitle_track } = options;
-    let mut body = json!({"imdb":content.imdb});
+    let resolved;
+    let content = if let Some(addon) = content.addon.as_ref() {
+        let stream = crate::read::resolve_playback_source(
+            hearth,
+            &addon.config,
+            addon,
+            selection.source_option_id.as_deref(),
+            #[cfg(test)]
+            context.reader.as_ref(),
+        )
+        .await;
+        let Some(stream) = stream else {
+            return unavailable_result("not_found", "This source is no longer available.");
+        };
+        if let Some(reference) = stream["denSource"]["contentRef"].as_str() {
+            let Some((imdb, season, episode)) =
+                hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(&addon.config, reference))
+            else {
+                return unavailable_result("not_found", "This managed source is no longer available.");
+            };
+            if hearth.jobs.scheduler_active()
+                && (content.imdb.as_deref() != Some(imdb.as_str())
+                    || content.season != season
+                    || content.episode != episode
+                    || content.managed_ref.is_none())
+            {
+                return unavailable_result("not_found", "This managed source is no longer available.");
+            }
+            resolved = Content { imdb: Some(imdb), season, episode, managed_ref: None, addon: None };
+            &resolved
+        } else {
+            return addon_prepared(hearth, stream);
+        }
+    } else {
+        content
+    };
+    let Some(imdb) = content.imdb.as_deref() else {
+        return unavailable_result("not_found", "This source is unavailable.");
+    };
+    let mut body = json!({"imdb":imdb});
     if let Some(season) = content.season {
         body["season"] = json!(season);
     }
@@ -1344,6 +1611,81 @@ async fn run_inner(
     .await;
     let saved = snapshot(response).await;
     prepared(saved)
+}
+
+pub(crate) fn youtube_available(hearth: &Hearth) -> bool {
+    youtube_base(hearth).is_some()
+}
+
+fn youtube_base(hearth: &Hearth) -> Option<&str> {
+    let reel = hearth.reel.as_ref().filter(|reel| reel.cfg.play_secret.is_none())?;
+    [reel.cfg.public_base_url.as_deref(), hearth.den.reel.public_base.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|base| base.starts_with("https://"))
+}
+
+fn addon_prepared(hearth: &Hearth, stream: Value) -> Prepared {
+    if let Some(readiness) = stream["denSource"]["readiness"].as_str() {
+        let playable = stream["denSource"]["actions"]
+            .as_array()
+            .is_some_and(|actions| actions.iter().any(|action| action == "play"));
+        if readiness != "ready" || !playable {
+            return match readiness {
+                "preparing" => Prepared::Preparing { percent: None },
+                _ => unavailable_result("temporarily_unavailable", "This source is not ready to play."),
+            };
+        }
+    }
+    let url = if let Some(url) = stream["url"].as_str() {
+        if !url.starts_with("https://") || stream["behaviorHints"].get("proxyHeaders").is_some() {
+            return unavailable_result(
+                "not_found",
+                "This direct source needs a transport Hearth cannot execute yet.",
+            );
+        }
+        url.to_owned()
+    } else if let Some(yt_id) = stream["ytId"].as_str() {
+        if yt_id.len() != 11
+            || !yt_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return unavailable_result("not_found", "YouTube playback is not available on this Hearth.");
+        }
+        let Some(base) = youtube_base(hearth) else {
+            return unavailable_result("not_found", "YouTube playback is not available on this Hearth.");
+        };
+        format!("{}/play/{yt_id}.mp4", base.trim_end_matches('/'))
+    } else {
+        return unavailable_result("not_found", "This source type is recognized but cannot be played here.");
+    };
+    let subtitles = stream["subtitles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|track| {
+            let url = track.get("url")?.as_str()?;
+            Some(json!({
+                "id":track.get("id")?.as_str()?,
+                "language":track.get("lang")?.as_str()?,
+                "name":track.get("label").and_then(Value::as_str).unwrap_or(track["lang"].as_str()?),
+                "format":sidecar_format(url),
+                "url":url,
+            }))
+        })
+        .collect::<Vec<_>>();
+    let expires = now_ms().saturating_add(ADDON_DELIVERY_FOR.as_millis().min(u128::from(u64::MAX)) as u64);
+    let mut value = json!({"url":url,"subtitles":subtitles,"_neutralExpiresAt":expires});
+    if let Some(filename) = stream["behaviorHints"]["filename"].as_str() {
+        value["release"] = json!({"filename":filename});
+    }
+    if let Some(group) = stream["behaviorHints"].get("bingeGroup") {
+        value["_neutralBingeGroup"] = group.clone();
+    }
+    Prepared::Ready(value)
+}
+
+fn unavailable_result(code: &'static str, display: &'static str) -> Prepared {
+    Prepared::Unavailable(Failure { code, scope: "source", display, retry_at: None })
 }
 
 fn prepared(snapshot: Snapshot) -> Prepared {
@@ -1639,7 +1981,15 @@ fn tracks_of(result: &Prepared, session: &Session) -> Value {
                     let label = track.get("name").and_then(Value::as_str).unwrap_or(language);
                     let delivery = track.get("url").and_then(Value::as_str).map_or_else(
                         || json!({"kind":"embedded"}),
-                        |url| json!({"expiresAt":expires,"format":"vtt","kind":"sidecar","url":url}),
+                        |url| json!({
+                            "expiresAt":expires,
+                            "format":track.get("format").and_then(Value::as_str).map_or_else(
+                                || sidecar_format(url),
+                                str::to_owned,
+                            ),
+                            "kind":"sidecar",
+                            "url":url,
+                        }),
                     );
                     json!({"delivery":delivery,"handle":track_handle("subtitle", tracks, index),"label":label,"language":language})
                 })
@@ -1747,6 +2097,20 @@ fn delivery_of(result: &Prepared) -> Option<(String, Option<u64>)> {
         .map(|seconds| seconds.saturating_mul(1000))
         .or_else(|| value.get("_neutralExpiresAt").and_then(Value::as_u64));
     Some((url, expires))
+}
+
+fn sidecar_format(url: &str) -> String {
+    url.split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .and_then(|file| file.rsplit_once('.').map(|(_, extension)| extension))
+        .filter(|extension| {
+            !extension.is_empty()
+                && extension.len() <= 16
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn underlying_sid(result: &Prepared) -> Option<String> {
@@ -1880,7 +2244,13 @@ mod tests {
             owner: "household".into(),
             handle: "prep-one".into(),
             job_id: "job-one".into(),
-            content: Content { imdb: "tt0000001".into(), season: None, episode: None },
+            content: Content {
+                imdb: Some("tt0000001".into()),
+                season: None,
+                episode: None,
+                managed_ref: None,
+                addon: None,
+            },
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
             attempt: 2,

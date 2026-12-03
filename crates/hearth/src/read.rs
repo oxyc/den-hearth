@@ -12,11 +12,24 @@ use serde_json::{json, Map, Value};
 
 use crate::application::{json as response_json, Hearth};
 use crate::den::ReadAddon;
+use crate::playback::neutral::{self, AddonContent};
 use crate::Body;
 
 const MAX_BODY: usize = 128 << 10;
 const MIN_LIBRARY_WIRE: i64 = 6;
 const CONTRACT: i64 = 1;
+
+#[derive(Clone, Copy)]
+struct Dispatch<'a> {
+    playback: &'a crate::playback::Playback,
+    scout: Option<&'a crate::scout::Scout>,
+    enabled: bool,
+    owner: &'a str,
+    config: &'a str,
+    scope: &'a str,
+    origin: &'static str,
+    youtube: bool,
+}
 
 /// Profile state resolved and authenticated by the trusted Edge ingress. This is intentionally a request extension,
 /// not another client-controlled read-resource header or operation member.
@@ -155,6 +168,9 @@ impl ProjectionContext {
 #[derive(Clone)]
 pub(crate) struct TestReader(std::sync::Arc<dyn Reader>);
 
+#[derive(Clone)]
+pub(crate) struct PlaybackScope(pub(crate) String);
+
 pub(crate) fn capabilities(method: &Method, headers: &hyper::HeaderMap) -> Response<Body> {
     if *method == Method::OPTIONS {
         return stamped(preflight());
@@ -218,6 +234,12 @@ where
         Ok(context) => context,
         Err(error) => return *error,
     };
+    let dispatch_scope = req
+        .extensions()
+        .get::<PlaybackScope>()
+        .map(|scope| scope.0.clone())
+        .unwrap_or_else(|| config.to_owned());
+    let dispatch_owner = neutral::request_owner(req.headers(), &dispatch_scope);
     let install = match hearth.den.open(config) {
         Ok(install) => install,
         Err(_) => return response_json(StatusCode::BAD_REQUEST, &json!({"error":"bad_config"})),
@@ -238,7 +260,12 @@ where
             };
             addons.push(project_manifest(addon, &manifest, &context));
         }
-        return response_json(StatusCode::OK, &json!({"addons":addons,"compatibility":compatibility()}));
+        let managed = install.members.contains(&"scout") && hearth.scout.is_some();
+        let youtube = neutral::youtube_available(hearth);
+        return response_json(
+            StatusCode::OK,
+            &json!({"addons":addons,"compatibility":compatibility(hearth.playback.enabled(),managed,youtube)}),
+        );
     }
     let Some(authority) = request.get("authority").and_then(Value::as_str) else {
         return bad_request();
@@ -251,9 +278,49 @@ where
     };
     let answer = match operation {
         "catalog" => catalog(reader, addon, &manifest, &request, &context).await,
-        "metadata" => item_resource(reader, addon, &manifest, &request, "meta", &context).await,
-        "sources" => item_resource(reader, addon, &manifest, &request, "stream", &context).await,
-        "subtitles" => item_resource(reader, addon, &manifest, &request, "subtitles", &context).await,
+        "metadata" => {
+            item_resource(
+                reader,
+                addon,
+                &manifest,
+                &request,
+                "meta",
+                &context,
+                Some(Dispatch {
+                    playback: &hearth.playback,
+                    scout: hearth.scout.as_ref(),
+                    enabled: hearth.playback.enabled(),
+                    owner: &dispatch_owner,
+                    config,
+                    scope: &dispatch_scope,
+                    origin: "metadata",
+                    youtube: neutral::youtube_available(hearth),
+                }),
+            )
+            .await
+        }
+        "sources" => {
+            item_resource(
+                reader,
+                addon,
+                &manifest,
+                &request,
+                "stream",
+                &context,
+                Some(Dispatch {
+                    playback: &hearth.playback,
+                    scout: hearth.scout.as_ref(),
+                    enabled: hearth.playback.enabled(),
+                    owner: &dispatch_owner,
+                    config,
+                    scope: &dispatch_scope,
+                    origin: "stream",
+                    youtube: neutral::youtube_available(hearth),
+                }),
+            )
+            .await
+        }
+        "subtitles" => item_resource(reader, addon, &manifest, &request, "subtitles", &context, None).await,
         _ => return response_json(StatusCode::NOT_FOUND, &json!({"error":"not_found"})),
     };
     match answer {
@@ -370,7 +437,7 @@ fn project_catalog(addon: &ReadAddon, answer: &Value, context: &ProjectionContex
         .into_iter()
         .flatten()
         .filter(|meta| context.allows(addon, meta))
-        .filter_map(|meta| project_meta(addon, meta, false, context))
+        .filter_map(|meta| project_meta(addon, meta, false, context, None, None))
         .collect::<Vec<_>>();
     json!({"items":items})
 }
@@ -382,6 +449,7 @@ async fn item_resource(
     request: &Value,
     resource: &str,
     context: &ProjectionContext,
+    dispatch: Option<Dispatch<'_>>,
 ) -> Result<Value, (StatusCode, &'static str)> {
     validate_identity(request, addon)?;
     let locator =
@@ -408,9 +476,9 @@ async fn item_resource(
         }
         "meta" => answer["meta"]
             .as_object()
-            .and_then(|_| project_meta(addon, &answer["meta"], true, context))
+            .and_then(|_| project_meta(addon, &answer["meta"], true, context, dispatch, Some(request)))
             .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response")),
-        "stream" => Ok(project_streams(addon, request, &answer, context)),
+        "stream" => Ok(project_streams(addon, request, &answer, context, dispatch)),
         _ => Ok(project_subtitles(&answer, context)),
     }
 }
@@ -694,6 +762,8 @@ fn project_meta(
     meta: &Value,
     details: bool,
     context: &ProjectionContext,
+    dispatch: Option<Dispatch<'_>>,
+    request: Option<&Value>,
 ) -> Option<Value> {
     let meta = localized(meta, context);
     let meta = &meta;
@@ -754,7 +824,7 @@ fn project_meta(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|video| project_video(addon, &identity, video, context))
+        .filter_map(|video| project_video(addon, &identity, video, context, dispatch, request))
         .collect::<Vec<_>>();
     if !videos.is_empty() {
         out["videos"] = Value::Array(videos);
@@ -779,6 +849,8 @@ fn project_video(
     content: &Value,
     video: &Value,
     context: &ProjectionContext,
+    dispatch: Option<Dispatch<'_>>,
+    retained_request: Option<&Value>,
 ) -> Option<Value> {
     let video = localized(video, context);
     let video = &video;
@@ -815,20 +887,44 @@ fn project_video(
         out["behavior"] = Value::Object(behavior);
     }
     if video["streams"].is_array() {
-        let request = json!({"content":content,"video":video_identity(content,id)});
-        let projected = project_streams(addon, &request, &json!({"streams":video["streams"]}), context);
+        let locator = retained_request
+            .and_then(|request| request.get("locator"))
+            .cloned()
+            .unwrap_or_else(|| json!({"addon":addon.authority,"type":content["type"],"id":content["id"]}));
+        let arguments = retained_request
+            .and_then(|request| request.get("arguments"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let request = json!({
+            "content":content,
+            "video":video_identity(content,id),
+            "locator":locator,
+            "arguments":arguments
+        });
+        let projected =
+            project_streams(addon, &request, &json!({"streams":video["streams"]}), context, dispatch);
         out["sources"] = projected["sources"].clone();
         out["externalActions"] = projected["externalActions"].clone();
+        if let Some(reference) = projected.get("contentRef") {
+            out["contentRef"] = reference.clone();
+        }
     }
     Some(out)
 }
 
-fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value, context: &ProjectionContext) -> Value {
+fn project_streams(
+    addon: &ReadAddon,
+    request: &Value,
+    answer: &Value,
+    context: &ProjectionContext,
+    dispatch: Option<Dispatch<'_>>,
+) -> Value {
     let content = request.get("content").cloned().unwrap_or(Value::Null);
     let mut sources = Vec::new();
     let mut external_actions = Vec::new();
-    for stream in answer["streams"].as_array().into_iter().flatten() {
-        let stream = localized(stream, context);
+    let mut dispatchable = false;
+    for raw_stream in answer["streams"].as_array().into_iter().flatten() {
+        let stream = localized(raw_stream, context);
         let stream = &stream;
         if let Some(url) = stream.get("externalUrl").and_then(Value::as_str) {
             let label =
@@ -844,18 +940,29 @@ fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value, context: 
             }
             continue;
         }
-        if !invocable(stream) && stream.get("denSource").is_none() {
+        if source_family(stream).is_none() && stream.get("denSource").is_none() {
             continue;
         }
-        let id = stream["denSource"]["sourceOptionId"]
+        let id = raw_stream["denSource"]["sourceOptionId"]
             .as_str()
             .map(str::to_owned)
-            .unwrap_or_else(|| source_id(addon, request, stream, sources.len()));
-        let (readiness, actions) = if stream.get("denSource").is_some() {
+            .unwrap_or_else(|| source_id(addon, request, raw_stream, sources.len()));
+        let executable = source_executable(raw_stream, dispatch);
+        dispatchable |= executable;
+        let (readiness, actions) = if executable && stream.get("denSource").is_some() {
             (
                 stream["denSource"]["readiness"].as_str().unwrap_or("unknown"),
                 stream["denSource"]["actions"].as_array().cloned().unwrap_or_default(),
             )
+        } else if stream.get("denSource").is_some()
+            && stream["denSource"].get("contentRef").is_none()
+            && !stream["denSource"]["actions"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|action| action == "play"))
+        {
+            (stream["denSource"]["readiness"].as_str().unwrap_or("unknown"), Vec::new())
+        } else if !executable {
+            ("unavailable", Vec::new())
         } else {
             ("ready", vec![json!("play")])
         };
@@ -873,6 +980,9 @@ fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value, context: 
             if let Some(value) = stream.get("title") {
                 source["legacyTitle"] = value.clone();
             }
+        }
+        if !executable && source.get("description").is_none() {
+            source["description"] = json!("This source type is recognized but cannot be played here.");
         }
         let mut media = stream["denSource"]["media"].as_object().cloned().unwrap_or_default();
         if let Some(size) = stream["behaviorHints"].get("videoSize") {
@@ -901,7 +1011,24 @@ fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value, context: 
         }
         sources.push(source);
     }
-    json!({"sources":sources,"externalActions":external_actions})
+    let mut out = json!({"sources":sources,"externalActions":external_actions});
+    if let Some(dispatch) = dispatch.filter(|_| dispatchable) {
+        out["contentRef"] = json!(neutral::addon_content_ref(
+            dispatch.playback,
+            AddonContent {
+                owner: dispatch.owner.to_owned(),
+                config: dispatch.config.to_owned(),
+                scope: dispatch.scope.to_owned(),
+                authority: addon.authority.clone(),
+                content: request["content"].clone(),
+                video: request["video"].clone(),
+                locator: request["locator"].clone(),
+                arguments: request["arguments"].clone(),
+                origin: dispatch.origin.to_owned(),
+            },
+        ));
+    }
+    out
 }
 
 fn project_subtitles(answer: &Value, context: &ProjectionContext) -> Value {
@@ -969,10 +1096,122 @@ fn decode(value: &str) -> Option<String> {
     url::form_urlencoded::parse(format!("v={value}").as_bytes()).next().map(|(_, value)| value.into_owned())
 }
 
-fn invocable(stream: &Value) -> bool {
-    ["url", "ytId", "infoHash", "nzbUrl", "rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"]
-        .iter()
-        .any(|key| stream.get(key).is_some_and(|value| !value.is_null()))
+fn source_family(stream: &Value) -> Option<&'static str> {
+    if stream["denSource"]["contentRef"].as_str().is_some() {
+        return Some("denSource");
+    }
+    [
+        ("url", "url"),
+        ("ytId", "ytId"),
+        ("infoHash", "infoHash"),
+        ("nzbUrl", "nzbUrl"),
+        ("rarUrls", "rarUrls"),
+        ("zipUrls", "zipUrls"),
+        ("7zipUrls", "7zipUrls"),
+        ("tgzUrls", "tgzUrls"),
+        ("tarUrls", "tarUrls"),
+        ("futureLocator", "futureLocator"),
+    ]
+    .into_iter()
+    .find_map(|(key, family)| stream.get(key).is_some_and(|value| !value.is_null()).then_some(family))
+}
+
+fn source_executable(stream: &Value, dispatch: Option<Dispatch<'_>>) -> bool {
+    match source_family(stream) {
+        Some("denSource") => dispatch.is_some_and(|dispatch| {
+            dispatch.enabled
+                && stream["denSource"]["contentRef"].as_str().is_some_and(|reference| {
+                    dispatch
+                        .scout
+                        .and_then(|scout| scout.open_content_ref(dispatch.config, reference))
+                        .is_some()
+                })
+        }),
+        Some("url") => {
+            dispatch.is_none_or(|dispatch| dispatch.enabled)
+                && stream["url"].as_str().is_some_and(|url| url.starts_with("https://"))
+                && stream["behaviorHints"].get("proxyHeaders").is_none()
+        }
+        Some("ytId") => {
+            dispatch.is_some_and(|dispatch| dispatch.enabled && dispatch.youtube)
+                && stream["ytId"].as_str().is_some_and(|id| {
+                    id.len() == 11
+                        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) async fn resolve_playback_source(
+    hearth: &Hearth,
+    config: &str,
+    content: &AddonContent,
+    source_option_id: Option<&str>,
+    #[cfg(test)] fixture: Option<&TestReader>,
+) -> Option<Value> {
+    let install = hearth.den.open(config).ok()?;
+    let addon = install.addons.iter().find(|addon| addon.authority == content.authority)?;
+    if content.content["namespace"] != addon.authority
+        || content.video["content"] != content.content
+        || content.locator["addon"] != addon.authority
+    {
+        return None;
+    }
+    #[cfg(test)]
+    let reader: &dyn Reader = fixture.map_or(&Network, |reader| reader.0.as_ref());
+    #[cfg(not(test))]
+    let reader: &dyn Reader = &Network;
+    let manifest = reader.get(addon, &["manifest.json"], &[]).await?;
+    let ty = content.locator["type"].as_str()?;
+    let id = content.locator["id"].as_str()?;
+    let arguments = content.arguments.as_object()?.clone();
+    let streams = match content.origin.as_str() {
+        "stream" => {
+            resource_allowed(&manifest, "stream", ty, Some(id)).ok()?;
+            reader.get(addon, &["stream", ty, id], &encode_arguments(&arguments, &[])).await?["streams"]
+                .as_array()?
+                .clone()
+        }
+        "metadata" => {
+            resource_allowed(&manifest, "meta", ty, Some(id)).ok()?;
+            let answer = reader.get(addon, &["meta", ty, id], &encode_arguments(&arguments, &[])).await?;
+            let video_id = content.video["id"].as_str()?;
+            answer["meta"]["videos"].as_array()?.iter().find(|video| video["id"] == video_id)?["streams"]
+                .as_array()?
+                .clone()
+        }
+        _ => return None,
+    };
+    let request = json!({
+        "content":content.content,
+        "video":content.video,
+        "locator":content.locator,
+        "arguments":content.arguments,
+    });
+    let mut occurrence = 0;
+    streams.into_iter().find_map(|stream| {
+        if stream.get("externalUrl").is_some() {
+            return None;
+        }
+        let id = stream["denSource"]["sourceOptionId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| source_id(addon, &request, &stream, occurrence));
+        occurrence += 1;
+        let dispatch = Dispatch {
+            playback: &hearth.playback,
+            scout: hearth.scout.as_ref(),
+            enabled: hearth.playback.enabled(),
+            owner: "",
+            config,
+            scope: "",
+            origin: "",
+            youtube: neutral::youtube_available(hearth),
+        };
+        (source_option_id.is_none_or(|wanted| wanted == id) && source_executable(&stream, Some(dispatch)))
+            .then_some(stream)
+    })
 }
 
 fn content_identity(addon: &ReadAddon, ty: &str, id: &str) -> Value {
@@ -1083,12 +1322,25 @@ fn bad_request() -> Response<Body> {
     response_json(StatusCode::BAD_REQUEST, &json!({"error":"bad_request"}))
 }
 
-fn compatibility() -> Value {
+fn compatibility(enabled: bool, managed: bool, youtube: bool) -> Value {
     json!([
         {"feature":"catalog, pagination and search","support":"tested"},
         {"feature":"metadata, episode videos and inline streams","support":"tested"},
         {"feature":"stream and subtitle projection with binge continuity","support":"tested"},
-        {"feature":"neutral playback dispatch for ordinary addon source locators","support":"recognized"},
+        {"feature":"source.url","recognized":true,"executable":enabled,"tested":true},
+        {"feature":"source.url-with-den-extension","recognized":true,"executable":enabled,"tested":true},
+        {"feature":"source.url.proxyHeaders","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.denSource","recognized":true,"executable":enabled && managed,"tested":true},
+        {"feature":"source.ytId","recognized":true,"executable":enabled && youtube,"tested":true},
+        {"feature":"source.externalUrl","recognized":true,"executable":true,"tested":true},
+        {"feature":"source.infoHash","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.nzbUrl","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.rarUrls","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.zipUrls","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.7zipUrls","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.tgzUrls","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.tarUrls","recognized":true,"executable":false,"tested":false},
+        {"feature":"source.futureLocator","recognized":true,"executable":false,"tested":false},
         {"feature":"live channels and scheduled-video hints","support":"tested"},
         {"feature":"addon catalogs, player/library callbacks and EPG activity","support":"declared"}
     ])
@@ -1196,7 +1448,7 @@ mod tests {
             "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true,"streams":[{"title":"Live channel","url":"https://media.invalid/live.m3u8"}]},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
         });
         let context = owner_context("en-US");
-        let projected = project_meta(&addon(), &meta, true, &context).unwrap();
+        let projected = project_meta(&addon(), &meta, true, &context, None, None).unwrap();
         assert_eq!(projected["identity"], json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"}));
         assert_eq!(projected["external"], json!([]), "missing TMDB mapping keeps the item");
         assert_eq!(projected["videos"][0]["identity"]["id"], "stock:shared:live");
@@ -1213,6 +1465,7 @@ mod tests {
             "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200,"countryWhitelist":["ury"]}
         },{"title":"Legacy","url":"https://media.invalid/episode.m3u8"},{"name":"Watch","externalUrl":"https://watch.invalid/title/7"}]}),
             &context,
+            None,
         );
         assert_eq!(streams["sources"][0]["readiness"], "preparing");
         assert_eq!(streams["sources"][0]["media"]["sizeBytes"], 734003200);
@@ -1222,10 +1475,11 @@ mod tests {
         assert_eq!(streams["sources"][1]["readiness"], "ready");
         assert_eq!(streams["sources"][1]["actions"], json!(["play"]));
         assert_eq!(streams["externalActions"][0]["kind"], "external");
-        assert!(compatibility().as_array().unwrap().iter().any(|feature| {
-            feature["feature"] == "neutral playback dispatch for ordinary addon source locators"
-                && feature["support"] == "recognized"
-        }));
+        assert!(compatibility(true, false, false)
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|feature| { feature["feature"] == "source.url" && feature["tested"] == true }));
 
         let tracks = project_subtitles(
             &json!({"subtitles":[{"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}]}),
@@ -1276,6 +1530,7 @@ mod tests {
                 "denSource":{"sourceOptionId":"src_pending"}
             }]}),
             &owner_context("en-US"),
+            None,
         );
         assert_eq!(projected["sources"][0]["readiness"], "unknown");
         assert_eq!(projected["sources"][0]["actions"], json!([]));
@@ -1297,8 +1552,8 @@ mod tests {
             }]})
         };
         let context = owner_context("en-US");
-        let first = project_streams(&addon(), &request, &answer("first"), &context);
-        let refreshed = project_streams(&addon(), &request, &answer("second"), &context);
+        let first = project_streams(&addon(), &request, &answer("first"), &context, None);
+        let refreshed = project_streams(&addon(), &request, &answer("second"), &context, None);
         assert_eq!(first["sources"][0]["sourceOptionId"], refreshed["sources"][0]["sourceOptionId"]);
     }
 
@@ -1349,6 +1604,48 @@ mod tests {
 
     type Calls = Vec<(String, Vec<(String, String)>)>;
 
+    fn fixture_segment() -> String {
+        let config = json!({
+            "iid":"s6fLT-p0FJKZgbkp3iEs2w","ep":0,
+            "addons":[{"authority":"11111111111111111111111111111111","url":"https://stock.invalid/config"}]
+        });
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&config).unwrap())
+    }
+
+    fn fixture_managed_segment() -> String {
+        let config = json!({
+            "iid":"s6fLT-p0FJKZgbkp3iEs2w","ep":0,
+            "scout":{"debrid":[{"service":"torbox","token":"tb"}]},
+            "addons":[{"authority":"11111111111111111111111111111111","url":"https://stock.invalid/config"}]
+        });
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&config).unwrap())
+    }
+
+    fn fixture_managed_content_ref() -> String {
+        let body = json!({
+            "v":1,
+            "c":den_scout::util::key_hash(&fixture_managed_segment()),
+            "k":"movie",
+            "i":"tt0000999"
+        });
+        format!(
+            "content_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+        )
+    }
+
+    fn fixture_managed_stream() -> Value {
+        json!({
+            "name":"Managed source",
+            "denSource":{
+                "sourceOptionId":"src_exact",
+                "contentRef":fixture_managed_content_ref(),
+                "readiness":"ready",
+                "actions":["play"]
+            }
+        })
+    }
+
     struct Fixture {
         manifest: Mutex<Value>,
         calls: Mutex<Calls>,
@@ -1364,6 +1661,7 @@ mod tests {
         ) -> Option<Value> {
             let path = path.join("/");
             self.calls.lock().unwrap().push((path.clone(), arguments.to_vec()));
+            let occurrence = self.calls.lock().unwrap().iter().filter(|(called, _)| called == &path).count();
             match path.as_str() {
                 "manifest.json" => Some(self.manifest.lock().unwrap().clone()),
                 "catalog/series/originals" => Some(json!({"metas":[{
@@ -1376,13 +1674,33 @@ mod tests {
                     "behaviorHints":{"defaultVideoId":"stock:shared:live","isLive":true,"hasScheduledVideos":true},
                     "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
                 }})),
+                "meta/series/stock:retained-locator"
+                    if arguments.iter().any(|pair| pair == &("edition".into(), "director".into())) =>
+                {
+                    Some(json!({"meta":{
+                        "id":"stock:retained","type":"series","name":"Retained request",
+                        "videos":[{"id":"stock:retained:director","title":"Director cut","streams":[{
+                            "name":"Director cut","url":"https://media.invalid/director-cut.mp4"
+                        }]}]
+                    }}))
+                }
                 "stream/series/stock:shared:live" => Some(json!({"streams":[{
                     "name":"1080p","url":"https://media.invalid/live.m3u8",
-                    "subtitles":[{"id":"embedded-es","lang":"spa","url":"https://media.invalid/es.vtt"}],
-                    "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200}
+                    "localized":{"en-US":{"name":"Localized 1080p"}},
+                    "subtitles":[{"id":"embedded-es","lang":"spa","label":"Español [CC]","url":"https://media.invalid/es.srt"}],
+                    "behaviorHints":{"bingeGroup":"Stock | 1080p","filename":"Harbor.Live.mp4","videoSize":734003200}
                 },{
                     "name":"Open guide","externalUrl":"https://watch.invalid/harbor"
+                },{
+                    "name":"Trailer","ytId":"dQw4w9WgXcQ",
+                    "localized":{"en-US":{"name":"Localized trailer"}}
                 }]})),
+                "stream/series/stock:managed" => Some(json!({"streams":[fixture_managed_stream()]})),
+                "stream/series/stock:recovering" if occurrence == 2 => None,
+                "stream/series/stock:recovering" => Some(json!({"streams":[fixture_managed_stream()]})),
+                "stream/series/stock:transition" => Some(json!({"streams":[{
+                    "name":"Direct source","url":"https://media.invalid/transition.mp4"
+                },fixture_managed_stream()]})),
                 "subtitles/series/stock:shared:live" => Some(json!({"subtitles":[
                     {"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}
                 ]})),
@@ -1392,14 +1710,17 @@ mod tests {
     }
 
     fn fixture_hearth() -> (std::sync::Arc<Hearth>, String) {
-        let config = json!({
-            "iid":"s6fLT-p0FJKZgbkp3iEs2w","ep":0,
-            "addons":[{"authority":"11111111111111111111111111111111","url":"https://stock.invalid/config"}]
-        });
-        let segment =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&config).unwrap());
+        let segment = fixture_segment();
         let den = Den::new(None, false, Default::default(), None, "none");
-        let hearth = Hearth::new(None, None, None, None, den, Limits::default(), Options::default());
+        let hearth = Hearth::new(
+            None,
+            None,
+            None,
+            None,
+            den,
+            Limits::default(),
+            Options { managed_playback: true, ..Default::default() },
+        );
         (hearth, segment)
     }
 
@@ -1447,8 +1768,7 @@ mod tests {
         );
     }
 
-    fn routed_fixture_hearth() -> (Arc<Hearth>, String) {
-        let (_, segment) = fixture_hearth();
+    fn routed_fixture_hearth_for(segment: String) -> (Arc<Hearth>, String) {
         let den = Den::new(None, false, Default::default(), None, "none");
         let settings = || {
             let mut settings = den_scout::deps::settings_from_env(|_| String::new());
@@ -1462,13 +1782,17 @@ mod tests {
             Some(crate::scout::Scout::new(settings(), settings(), &den.scout)),
             den,
             Limits::default(),
-            Options::default(),
+            Options { managed_playback: true, ..Default::default() },
         );
         let state = Arc::get_mut(&mut hearth).unwrap();
         let remux = Arc::get_mut(state.remux.as_mut().unwrap()).unwrap();
         remux.cfg.public_session_proxy = Some("10.0.0.2".parse().unwrap());
         remux.cfg.edge_secret = Some("edge-secret".into());
         (hearth, segment)
+    }
+
+    fn routed_fixture_hearth() -> (Arc<Hearth>, String) {
+        routed_fixture_hearth_for(fixture_segment())
     }
 
     fn projection(locale: &str, maximum_age: Option<u8>, unknown_ratings: &str, approvals: Value) -> Value {
@@ -1498,7 +1822,7 @@ mod tests {
             "projectionContext":projection_context,
             "request":{"method":"POST","path":format!("/read/{operation}"),"body":operation_body}
         });
-        let reader: Arc<dyn Reader> = fixture;
+        let reader: Arc<dyn Reader> = fixture.clone();
         let request = Request::post("/den/_guest")
             .header("content-type", "application/json")
             .header("x-den-edge-secret", "edge-secret")
@@ -1514,6 +1838,85 @@ mod tests {
             .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
             .unwrap();
         let response = crate::handle(hearth.clone(), None, false, request).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn routed_playback(
+        hearth: &Arc<Hearth>,
+        segment: &str,
+        fixture: Arc<Fixture>,
+        content_ref: &str,
+        source_option_id: &str,
+    ) -> (StatusCode, Value) {
+        routed_playback_operation(
+            hearth,
+            segment,
+            fixture,
+            "/playback/sessions",
+            json!({
+                "v":1,"contentRef":content_ref,"delivery":"lan","requestId":"guest-addon-start-1",
+                "selection":{"mode":"explicit","sourceOptionId":source_option_id}
+            }),
+        )
+        .await
+    }
+
+    async fn routed_playback_operation(
+        hearth: &Arc<Hearth>,
+        segment: &str,
+        fixture: Arc<Fixture>,
+        path: &str,
+        operation_body: Value,
+    ) -> (StatusCode, Value) {
+        let body = json!({
+            "personal":segment,
+            "host":{},
+            "projectionContext":projection("en-US", None, "allow", json!([])),
+            "request":{
+                "method":"POST","path":path,"body":operation_body
+            }
+        });
+        let reader: Arc<dyn Reader> = fixture;
+        let request = Request::post("/den/_guest")
+            .header("content-type", "application/json")
+            .header("x-den-edge-secret", "edge-secret")
+            .header("x-den-owner", "grant:deadbeef")
+            .header("x-den-playback-sessions", "1")
+            .header("x-den-playback-grants", "close,deliver_lan,replace,retry,start")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-interface-locale", "en-US")
+            .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::handle(hearth.clone(), None, false, request).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn local_playback_operation(
+        hearth: &Arc<Hearth>,
+        segment: &str,
+        fixture: Arc<Fixture>,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let reader: Arc<dyn Reader> = fixture;
+        let request = Request::post(path)
+            .header("content-type", "application/json")
+            .header("x-den-playback-sessions", "1")
+            .header("x-den-playback-grants", "close,deliver_lan,replace,start")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-interface-locale", "en-US")
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::playback::neutral::handle(hearth, segment, path, request).await;
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
@@ -1688,7 +2091,7 @@ mod tests {
         let sources = call(&fixture, &hearth, &segment, "sources", json!({
             "authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{"quality":["1080p","720p"]}
         })).await;
-        assert_eq!(sources["sources"][0]["behavior"]["bingeGroup"], "stock-1080p");
+        assert_eq!(sources["sources"][0]["behavior"]["bingeGroup"], "Stock | 1080p");
         assert_eq!(sources["sources"][0]["subtitles"][0]["language"], "spa");
         let subtitles = call(&fixture, &hearth, &segment, "subtitles", json!({
             "authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{"videoHash":"0123456789abcdef","videoSize":"734003200","filename":"Harbor.Live.mkv"}
@@ -1709,5 +2112,588 @@ mod tests {
         assert!(calls.iter().any(|(path, arguments)| {
             path == "subtitles/series/stock:shared:live" && arguments.len() == 3
         }));
+    }
+
+    #[tokio::test]
+    async fn direct_addon_source_dispatches_end_to_end_through_neutral_playback() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = fixture_hearth();
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"stock:shared:live"});
+        let answer = call(
+            fixture.as_ref(),
+            &hearth,
+            &segment,
+            "sources",
+            json!({"authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{}}),
+        )
+        .await;
+        let content_ref = answer["contentRef"].as_str().unwrap();
+        assert!(content_ref.starts_with("content_addon_"));
+        assert!(!content_ref.contains(AUTHORITY), "the neutral locator stays opaque");
+        assert_eq!(answer["externalActions"][0]["kind"], "external");
+        assert_eq!(answer["externalActions"][0]["url"], "https://watch.invalid/harbor");
+        assert_eq!(answer["sources"][0]["name"], "Localized 1080p");
+        let refreshed = call(
+            fixture.as_ref(),
+            &hearth,
+            &segment,
+            "sources",
+            json!({"authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{}}),
+        )
+        .await;
+        assert_eq!(refreshed["contentRef"], content_ref, "source refresh keeps opaque continuity");
+        let body = json!({
+            "v":1,"contentRef":content_ref,"delivery":"lan","requestId":"addon-start-1",
+            "selection":{"mode":"explicit","sourceOptionId":answer["sources"][0]["sourceOptionId"]}
+        });
+        let reader: Arc<dyn Reader> = fixture.clone();
+        let request = Request::post("/sessions")
+            .header("content-type", "application/json")
+            .header("x-den-playback-sessions", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-interface-locale", "en-US")
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::playback::neutral::handle(&hearth, &segment, "/sessions", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let session: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(session["delivery"]["url"], "https://media.invalid/live.m3u8");
+        assert!(session["delivery"]["expiresAt"].as_u64().is_some());
+        let continuity = session["continuityId"].as_str().unwrap();
+        assert!(continuity.starts_with("continuity_addon_"));
+        assert!(continuity.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')));
+        assert_eq!(session["tracks"]["subtitles"][0]["language"], "spa");
+        assert_eq!(session["tracks"]["subtitles"][0]["label"], "Español [CC]");
+        assert_eq!(session["tracks"]["subtitles"][0]["delivery"]["format"], "srt");
+        assert!(session["tracks"]["subtitles"][0]["delivery"]["expiresAt"].as_u64().is_some());
+        assert!(session.get("authority").is_none());
+        assert!(session.get("locator").is_none());
+
+        let (status, next) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture,
+            "/sessions",
+            json!({
+                "v":1,"contentRef":content_ref,"continuityId":continuity,"delivery":"lan",
+                "requestId":"addon-next-start-1",
+                "selection":{"mode":"explicit","sourceOptionId":answer["sources"][0]["sourceOptionId"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        assert_eq!(next["continuityId"], continuity);
+    }
+
+    #[tokio::test]
+    async fn addon_only_guest_redeems_the_source_ref_issued_by_routed_read() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = routed_fixture_hearth();
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"stock:shared:live"});
+        let (status, sources) = routed_read(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            projection("en-US", None, "allow", json!([])),
+            "sources",
+            json!({
+                "authority":AUTHORITY,"content":content,"video":video,
+                "locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, session) = routed_playback(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            sources["contentRef"].as_str().unwrap(),
+            sources["sources"][0]["sourceOptionId"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["delivery"]["url"], "https://media.invalid/live.m3u8");
+        assert_eq!(
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, _)| path == "stream/series/stock:shared:live")
+                .count(),
+            2,
+            "playback re-resolves through the personal addon install"
+        );
+    }
+
+    #[tokio::test]
+    async fn guest_addon_opens_managed_source_with_the_personal_install_config() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = routed_fixture_hearth_for(fixture_managed_segment());
+        hearth.jobs.set_phase_for_test("active");
+        let job_id = hearth.jobs.enqueue_for_test(
+            &segment,
+            serde_json::from_value(json!({
+                "key":"movie:999:-1:-1","imdb":"tt0000999","since":1
+            }))
+            .unwrap(),
+            1,
+        );
+        assert_eq!(
+            hearth.scout.as_ref().unwrap().open_content_ref(&segment, &fixture_managed_content_ref()),
+            Some(("tt0000999".into(), None, None))
+        );
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"stock:managed"});
+        let (status, sources) = routed_read(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            projection("en-US", None, "allow", json!([])),
+            "sources",
+            json!({
+                "authority":AUTHORITY,"content":content,"video":video,
+                "locator":{"addon":AUTHORITY,"type":"series","id":"stock:managed"},"arguments":{}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(sources["sources"][0]["readiness"], "ready", "{sources}");
+
+        let (status, session) = routed_playback(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            sources["contentRef"].as_str().unwrap(),
+            sources["sources"][0]["sourceOptionId"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["failure"]["code"], "service_unavailable", "{session}");
+        assert_eq!(session["jobId"], job_id, "managed playback must claim the durable content job");
+        assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("failed"));
+
+        hearth.jobs.cancel_for_test(&job_id, 2);
+        assert_eq!(
+            hearth.jobs.state_for_test(&job_id).as_deref(),
+            Some("failed"),
+            "cancelling the durable request must retain work owned by the live managed session"
+        );
+        assert!(hearth.jobs.has_execution_for_test(&job_id));
+
+        let session_id = session["sessionId"].as_str().unwrap();
+        let (status, closed) = routed_playback_operation(
+            &hearth,
+            &segment,
+            fixture,
+            &format!("/playback/sessions/{session_id}/close"),
+            json!({"v":1,"requestId":"guest-addon-close-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn recovered_guest_managed_source_claims_durable_ownership_before_retry_execution() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = routed_fixture_hearth_for(fixture_managed_segment());
+        hearth.jobs.set_phase_for_test("active");
+        let durable_job = hearth.jobs.enqueue_for_test(
+            &segment,
+            serde_json::from_value(json!({
+                "key":"movie:999:-1:-1","imdb":"tt0000999","since":1
+            }))
+            .unwrap(),
+            1,
+        );
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"stock:recovering"});
+        let (status, sources) = routed_read(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            projection("en-US", None, "allow", json!([])),
+            "sources",
+            json!({
+                "authority":AUTHORITY,"content":content,"video":video,
+                "locator":{"addon":AUTHORITY,"type":"series","id":"stock:recovering"},"arguments":{}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, initial) = routed_playback(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            sources["contentRef"].as_str().unwrap(),
+            sources["sources"][0]["sourceOptionId"].as_str().unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{initial}");
+        assert_ne!(initial["jobId"], durable_job);
+        assert_eq!(initial["failure"]["displayText"], "This managed source is no longer available.");
+
+        let session_id = initial["sessionId"].as_str().unwrap();
+        let (status, retried) = routed_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            &format!("/playback/sessions/{session_id}/retry"),
+            json!({"v":1,"requestId":"guest-addon-retry-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{retried}");
+        assert_eq!(retried["jobId"], durable_job, "retry must settle the retained durable job");
+        assert_eq!(retried["failure"]["code"], "service_unavailable", "{retried}");
+
+        hearth.jobs.cancel_for_test(&durable_job, 2);
+        assert_eq!(hearth.jobs.state_for_test(&durable_job).as_deref(), Some("failed"));
+        assert!(hearth.jobs.has_execution_for_test(&durable_job));
+
+        let (status, closed) = routed_playback_operation(
+            &hearth,
+            &segment,
+            fixture,
+            &format!("/playback/sessions/{session_id}/close"),
+            json!({"v":1,"requestId":"guest-addon-retry-close-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert_eq!(hearth.jobs.state_for_test(&durable_job).as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn direct_addon_replacement_claims_and_settles_the_managed_durable_job() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let segment = fixture_managed_segment();
+        let (hearth, _scratch) = crate::tests::den_addon::facade_early_answer_hearth(
+            &segment,
+            Arc::new(crate::tests::den_addon::FacadeScoutCalls::default()),
+        )
+        .await;
+        hearth.jobs.set_phase_for_test("active");
+        let durable_job = hearth.jobs.enqueue_for_test(
+            &segment,
+            serde_json::from_value(json!({
+                "key":"movie:999:-1:-1","imdb":"tt0000999","since":1
+            }))
+            .unwrap(),
+            1,
+        );
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"stock:transition"});
+        let sources = call(
+            fixture.as_ref(),
+            &hearth,
+            &segment,
+            "sources",
+            json!({
+                "authority":AUTHORITY,"content":content,"video":video,
+                "locator":{"addon":AUTHORITY,"type":"series","id":"stock:transition"},"arguments":{}
+            }),
+        )
+        .await;
+
+        let (status, direct) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "/sessions",
+            json!({
+                "v":1,"contentRef":sources["contentRef"],"delivery":"lan","requestId":"transition-start-1",
+                "selection":{"mode":"explicit","sourceOptionId":sources["sources"][0]["sourceOptionId"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{direct}");
+        assert_eq!(direct["availability"], "ready", "{direct}");
+        assert_ne!(direct["jobId"], durable_job);
+
+        let session_id = direct["sessionId"].as_str().unwrap();
+        let (status, replaced) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            &format!("/sessions/{session_id}/replace"),
+            json!({
+                "v":1,"delivery":"lan","requestId":"transition-replace-1",
+                "selection":{"mode":"explicit","sourceOptionId":"src_exact"}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replaced}");
+        assert_eq!(replaced["availability"], "ready", "{replaced}");
+        assert_eq!(replaced["jobId"], durable_job, "replacement must settle the managed durable job");
+        assert_eq!(hearth.jobs.state_for_test(&durable_job).as_deref(), Some("completed"));
+        assert_eq!(hearth.jobs.playback_owners_for_test(&durable_job), [format!("session:{session_id}")]);
+        assert_eq!(hearth.remux.as_ref().unwrap().sessions().len(), 1);
+
+        let (status, shared) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "/sessions",
+            json!({
+                "v":1,"preparationHandle":replaced["preparationHandle"],"delivery":"lan",
+                "requestId":"transition-shared-start-1"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{shared}");
+        let shared_session = shared["sessionId"].as_str().unwrap();
+
+        let (status, returned_direct) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            &format!("/sessions/{session_id}/replace"),
+            json!({
+                "v":1,"delivery":"lan","requestId":"transition-replace-direct-1",
+                "selection":{"mode":"explicit","sourceOptionId":sources["sources"][0]["sourceOptionId"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{returned_direct}");
+        assert_eq!(returned_direct["delivery"]["url"], "https://media.invalid/transition.mp4");
+        tokio::task::yield_now().await;
+        assert_eq!(
+            hearth.remux.as_ref().unwrap().sessions().len(),
+            1,
+            "the shared managed preparation must keep its backend session"
+        );
+
+        hearth.jobs.cancel_for_test(&durable_job, 2);
+        assert_eq!(hearth.jobs.state_for_test(&durable_job).as_deref(), Some("completed"));
+        let (status, shared_closed) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            &format!("/sessions/{shared_session}/close"),
+            json!({"v":1,"requestId":"transition-shared-close-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{shared_closed}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !hearth.remux.as_ref().unwrap().sessions().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the last managed owner closes its backend session");
+
+        let (status, closed) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture,
+            &format!("/sessions/{session_id}/close"),
+            json!({"v":1,"requestId":"transition-close-1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{closed}");
+        assert!(hearth.jobs.playback_owners_for_test(&durable_job).is_empty());
+    }
+
+    #[tokio::test]
+    async fn inline_metadata_playback_retains_the_original_locator_and_arguments() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = fixture_hearth();
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:retained"});
+        let metadata = call(
+            fixture.as_ref(),
+            &hearth,
+            &segment,
+            "metadata",
+            json!({
+                "authority":AUTHORITY,"content":content,
+                "locator":{"addon":AUTHORITY,"type":"series","id":"stock:retained-locator"},
+                "arguments":{"edition":"director"}
+            }),
+        )
+        .await;
+        let source = &metadata["videos"][0]["sources"][0];
+        let body = json!({
+            "v":1,"contentRef":metadata["videos"][0]["contentRef"],"delivery":"lan",
+            "requestId":"metadata-start-1",
+            "selection":{"mode":"explicit","sourceOptionId":source["sourceOptionId"]}
+        });
+        let reader: Arc<dyn Reader> = fixture.clone();
+        let request = Request::post("/sessions")
+            .header("content-type", "application/json")
+            .header("x-den-playback-sessions", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-interface-locale", "en-US")
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::playback::neutral::handle(&hearth, &segment, "/sessions", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(session["delivery"]["url"], "https://media.invalid/director-cut.mp4");
+        assert_eq!(
+            fixture
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(path, arguments)| {
+                    path == "meta/series/stock:retained-locator"
+                        && arguments.iter().any(|pair| pair == &("edition".into(), "director".into()))
+                })
+                .count(),
+            2,
+            "playback repeats the exact metadata locator and arguments"
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_addon_source_reaches_reels_real_cached_media_backend() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let temp = tempfile::tempdir().unwrap();
+        let mut reel_config = den_reel::Config::from_env();
+        reel_config.cache_dir = temp.path().to_path_buf();
+        reel_config.play_secret = None;
+        reel_config.public_base_url = Some("https://reel.invalid".into());
+        let media = b"fixture mp4 bytes";
+        std::fs::write(temp.path().join("dQw4w9WgXcQ.mp4"), media).unwrap();
+        let reel = den_reel::AppState::new(reel_config);
+        let (_, segment) = fixture_hearth();
+        let den = Den::new(None, false, Default::default(), None, "none");
+        let hearth = Hearth::new(
+            Some(reel.clone()),
+            None,
+            None,
+            None,
+            den,
+            Limits::default(),
+            Options { managed_playback: true, ..Default::default() },
+        );
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"stock:shared:live"});
+        let answer = call(
+            fixture.as_ref(),
+            &hearth,
+            &segment,
+            "sources",
+            json!({"authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{}}),
+        )
+        .await;
+        assert_eq!(answer["sources"][1]["actions"], json!(["play"]));
+        assert_eq!(answer["sources"][1]["name"], "Localized trailer");
+        let body = json!({
+            "v":1,"contentRef":answer["contentRef"],"delivery":"lan","requestId":"youtube-start-1",
+            "selection":{"mode":"explicit","sourceOptionId":answer["sources"][1]["sourceOptionId"]}
+        });
+        let reader: Arc<dyn Reader> = fixture;
+        let request = Request::post("/sessions")
+            .header("content-type", "application/json")
+            .header("x-den-playback-sessions", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-interface-locale", "en-US")
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::playback::neutral::handle(&hearth, &segment, "/sessions", request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let session: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(session["delivery"]["url"], "https://reel.invalid/play/dQw4w9WgXcQ.mp4");
+        assert!(session["delivery"]["expiresAt"].as_u64().is_some());
+
+        let response = den_reel::handle_request(
+            reel,
+            Request::get("/play/dQw4w9WgXcQ.mp4").body(http_body_util::Empty::<Bytes>::new()).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), media.as_slice());
+    }
+
+    #[test]
+    fn pinned_unsupported_source_families_stay_visible_and_non_playable() {
+        let streams = project_streams(
+            &addon(),
+            &json!({"content":{"namespace":AUTHORITY,"type":"series","id":"stock:shared"},"video":{"content":{"namespace":AUTHORITY,"type":"series","id":"stock:shared"},"id":"episode"}}),
+            &json!({"streams":[
+                {"name":"Torrent","infoHash":"0123456789abcdef0123456789abcdef01234567","fileIdx":7},
+                {"name":"NZB","nzbUrl":"https://media.invalid/a.nzb","fileMustInclude":"/.mkv$/i"},
+                {"name":"RAR","rarUrls":[{"url":"https://media.invalid/a.rar"}]},
+                {"name":"ZIP","zipUrls":[{"url":"https://media.invalid/a.zip"}]},
+                {"name":"7ZIP","7zipUrls":[{"url":"https://media.invalid/a.7z"}]},
+                {"name":"TGZ","tgzUrls":[{"url":"https://media.invalid/a.tgz"}]},
+                {"name":"TAR","tarUrls":[{"url":"https://media.invalid/a.tar"}]},
+                {"name":"Future","futureLocator":"opaque"},
+                {"name":"Headers","url":"https://media.invalid/a.mp4","behaviorHints":{"notWebReady":true,"proxyHeaders":{"request":{"User-Agent":"Fixture"}}}}
+            ]}),
+            &owner_context("en-US"),
+            None,
+        );
+        assert_eq!(streams["sources"].as_array().unwrap().len(), 9);
+        for source in streams["sources"].as_array().unwrap() {
+            assert_eq!(source["readiness"], "unavailable");
+            assert_eq!(source["actions"], json!([]));
+            assert!(source["description"].as_str().is_some_and(|text| text.contains("cannot be played")));
+        }
+        let neutral = streams.to_string();
+        for transport_detail in ["infoHash", "fileIdx", "fileMustInclude", "User-Agent"] {
+            assert!(!neutral.contains(transport_detail), "neutral payload leaked {transport_detail}");
+        }
+
+        let matrix = compatibility(true, true, true);
+        for feature in [
+            "source.infoHash",
+            "source.nzbUrl",
+            "source.rarUrls",
+            "source.zipUrls",
+            "source.7zipUrls",
+            "source.tgzUrls",
+            "source.tarUrls",
+            "source.futureLocator",
+            "source.url.proxyHeaders",
+        ] {
+            let row = matrix
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["feature"] == feature)
+                .unwrap_or_else(|| panic!("missing compatibility row for {feature}"));
+            assert_eq!(row["recognized"], true, "{feature}");
+            assert_eq!(row["executable"], false, "{feature}");
+            assert_eq!(row["tested"], false, "{feature}");
+        }
+        for feature in [
+            "source.url",
+            "source.url-with-den-extension",
+            "source.denSource",
+            "source.ytId",
+            "source.externalUrl",
+        ] {
+            let row = matrix
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["feature"] == feature)
+                .unwrap_or_else(|| panic!("missing compatibility row for {feature}"));
+            assert_eq!(row["recognized"], true, "{feature}");
+            assert_eq!(row["executable"], true, "{feature}");
+            assert_eq!(row["tested"], true, "{feature}");
+        }
     }
 }
