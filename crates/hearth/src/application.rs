@@ -13,7 +13,7 @@ use crate::media::Guarded;
 use crate::route::{Service, Target};
 
 use crate::Body;
-use crate::{admit, den, guest, media, playback, read, route, wake, wanted};
+use crate::{admit, den, guest, jobs, media, playback, read, route, wake, wanted};
 
 pub(crate) struct Hearth {
     pub(crate) reel: Option<Arc<den_reel::AppState>>,
@@ -32,6 +32,8 @@ pub(crate) struct Hearth {
     pub(crate) playback: playback::Playback,
     /// The downloads each install asked Hearth to keep looking for (`/den/<config>/wanted`).
     pub(crate) wanted: wanted::Wanted,
+    /// Durable neutral preparation jobs and their one-way legacy cutover marker.
+    pub(crate) jobs: jobs::Jobs,
     /// Permissioned local controller socket. It carries target registration only, never queue credentials.
     pub(crate) controller_socket: std::path::PathBuf,
 }
@@ -49,6 +51,7 @@ pub(crate) struct Options {
     pub(crate) managed_playback: bool,
     /// Where the wanted lists are kept across a restart; None keeps them in RAM only.
     pub(crate) wanted_file: Option<std::path::PathBuf>,
+    pub(crate) jobs_file: Option<std::path::PathBuf>,
     pub(crate) controller_socket: Option<std::path::PathBuf>,
 }
 
@@ -81,6 +84,7 @@ impl Hearth {
             metrics_token: options.metrics_token,
             playback: playback::Playback::new(options.managed_playback),
             wanted: wanted::Wanted::new(Box::new(wanted::InProcess), options.wanted_file),
+            jobs: jobs::Jobs::new(options.jobs_file),
             controller_socket: options
                 .controller_socket
                 .unwrap_or_else(|| "/run/den-controller/controller.sock".into()),
@@ -172,10 +176,17 @@ where
         Target::ReadCapabilities => read::capabilities(req.method(), req.headers()),
         Target::Health => json(StatusCode::OK, &health(hearth).await),
         Target::Scout(path) => match with_path(req, &path) {
-            Some(req) => match &hearth.scout {
-                Some(scout) => scout.serve(own == Some(Service::Scout), req).await,
-                None => den_http::not_found(),
-            },
+            Some(req) => {
+                if jobs::legacy_provider_mutation(req.method(), req.uri()) {
+                    if let Some(response) = jobs::legacy_retired(hearth.jobs.phase()) {
+                        return response;
+                    }
+                }
+                match &hearth.scout {
+                    Some(scout) => scout.serve(own == Some(Service::Scout), req).await,
+                    None => den_http::not_found(),
+                }
+            }
             None => bad_path(),
         },
         Target::Reel(path) => match with_path(req, &path) {
@@ -222,7 +233,14 @@ where
     };
     match route {
         den::Route::Scout(path) => match with_path(req, &path) {
-            Some(req) => hearth.scout.as_ref().expect("Den requires Scout").serve_den(req).await,
+            Some(req) => {
+                if jobs::legacy_provider_mutation(req.method(), req.uri()) {
+                    if let Some(response) = jobs::legacy_retired(hearth.jobs.phase()) {
+                        return response;
+                    }
+                }
+                hearth.scout.as_ref().expect("Den requires Scout").serve_den(req).await
+            }
             None => bad_path(),
         },
         den::Route::Subs(path) => match with_terms(req, &path, &hearth.den.subs) {
@@ -240,6 +258,9 @@ where
             playback::neutral::handle(hearth, &config, &path, req).await
         }
         den::Route::Wanted(config) => wanted::handle(hearth, &config, req).await,
+        den::Route::Jobs(config, path) => jobs::handle(hearth, &config, &path, req).await,
+        den::Route::JobsCutover => jobs::cutover(hearth, req).await,
+        den::Route::JobsSeasonCatalog => jobs::season_catalog(hearth, req).await,
         den::Route::WakeTarget(config) => wake::handle(hearth, &config, req).await,
         den::Route::Read(config, operation) => read::handle(hearth, &config, &operation, req).await,
         den::Route::Guest => guest::handle(hearth, req).await,

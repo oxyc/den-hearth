@@ -99,6 +99,47 @@ fn neutral_content_ref(segment: &str, imdb: &str) -> String {
     )
 }
 
+fn neutral_episode_ref(segment: &str, imdb: &str, season: i64, episode: i64) -> String {
+    let body = serde_json::json!({
+        "v": 1,
+        "c": den_scout::util::key_hash(segment),
+        "k": "series",
+        "i": imdb,
+        "s": season,
+        "e": episode,
+    });
+    format!(
+        "content_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+    )
+}
+
+fn sealed_content_ref(
+    segment: &str,
+    imdb: &str,
+    kind: &str,
+    season: Option<i64>,
+    episode: Option<i64>,
+) -> String {
+    let mut body = serde_json::json!({
+        "v": 1,
+        "c": den_scout::util::key_hash(segment),
+        "k": kind,
+        "i": imdb,
+    });
+    if let Some(season) = season {
+        body["s"] = serde_json::json!(season);
+    }
+    if let Some(episode) = episode {
+        body["e"] = serde_json::json!(episode);
+    }
+    let mut framed = vec![den_seal::SEALED_VERSION];
+    framed.extend(
+        den_seal::seal(&keyring(VEC_PRIV).keys[0].pub_key, &serde_json::to_vec(&body).unwrap()).unwrap(),
+    );
+    format!("content_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed))
+}
+
 async fn neutral_request(
     hearth: &Arc<Hearth>,
     method: Method,
@@ -585,6 +626,10 @@ async fn revoked_install_admission_wins_over_a_saved_playback_answer() {
 /// The managed-playback Hearth as Den Edge reaches it (the trusted relay and its secret), whose Scout reaches no real
 /// indexer or Cinemeta: every upstream URL is a closed local port, so a title has no releases and asks nothing more.
 fn trusted_offline_playback_hearth() -> Arc<Hearth> {
+    trusted_offline_playback_hearth_with_key(None)
+}
+
+fn trusted_offline_playback_hearth_with_key(key: Option<&str>) -> Arc<Hearth> {
     let settings = || {
         let mut s = den_scout::deps::settings_from_env(|name| {
             if name.ends_with("_URL") && name != "PUBLIC_BASE_URL" {
@@ -596,7 +641,7 @@ fn trusted_offline_playback_hearth() -> Arc<Hearth> {
         s.cache_dir = String::new();
         s
     };
-    let den = den_with(None, "", "0", false);
+    let den = den_with(key, "", "0", false);
     let mut hearth = Hearth::new(
         Some(den_reel::AppState::new(den_reel::Config::from_env())),
         Some(den_subtitles::AppState::new(den_subtitles::Config::from_env())),
@@ -611,6 +656,576 @@ fn trusted_offline_playback_hearth() -> Arc<Hearth> {
     remux.cfg.public_session_proxy = Some("10.0.0.2".parse().unwrap());
     remux.cfg.edge_secret = Some("edge-secret".into());
     hearth
+}
+
+async fn cutover_request(hearth: &Arc<Hearth>, value: Value) -> Response<Body> {
+    let request = Request::post("/den/_internal/jobs/cutover")
+        .header("content-type", "application/json")
+        .header("x-den-edge-secret", "edge-secret")
+        .header("x-den-owner", "grant:deadbeef")
+        .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&value).unwrap())))
+        .unwrap();
+    handle(hearth.clone(), None, false, request).await
+}
+
+async fn season_catalog_request(hearth: &Arc<Hearth>, value: Value) -> Response<Body> {
+    let request = Request::post("/den/_internal/jobs/season-catalog")
+        .header("content-type", "application/json")
+        .header("x-den-edge-secret", "edge-secret")
+        .header("x-den-owner", "grant:deadbeef")
+        .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&value).unwrap())))
+        .unwrap();
+    handle(hearth.clone(), None, false, request).await
+}
+
+async fn job_command(hearth: &Arc<Hearth>, segment: &str, value: Value) -> Response<Body> {
+    let request = Request::post(format!("/den/{segment}/jobs"))
+        .header("content-type", "application/json")
+        .header("x-den-client", "native")
+        .header("x-den-client-generation", "1")
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&value).unwrap())))
+        .unwrap();
+    handle(hearth.clone(), None, false, request).await
+}
+
+async fn job_graph(hearth: &Arc<Hearth>, segment: &str) -> Value {
+    let request = Request::get(format!("/den/{segment}/jobs"))
+        .header("x-den-client", "native")
+        .header("x-den-client-generation", "1")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    json_of(handle(hearth.clone(), None, false, request).await).await
+}
+
+#[tokio::test]
+async fn production_sealed_content_refs_start_films_and_seasons() {
+    let hearth = trusted_offline_playback_hearth_with_key(Some(VEC_PRIV));
+    hearth.jobs.set_phase_for_test("active");
+    let segment = sealed(VEC_PRIV, &config(0, &[SCOUT]));
+    let film_ref = sealed_content_ref(&segment, "tt0000300", "movie", None, None);
+    let season_ref = sealed_content_ref(&segment, "tt0000400", "series", Some(4), Some(1));
+    let episode_ref = sealed_content_ref(&segment, "tt0000400", "series", Some(4), Some(2));
+    for target in [&film_ref, &season_ref, &episode_ref] {
+        assert!(target.len() > 128, "the regression must exercise a production-sized sealed ref");
+    }
+
+    let film = job_command(
+        &hearth,
+        &segment,
+        serde_json::json!({
+            "commandId":"cmd-sealed-film","cutoverId":"test-cutover","type":"start",
+            "arguments":{"kind":"film","target":{"kind":"film","ref":film_ref},"requestedAt":1}
+        }),
+    )
+    .await;
+    let status = film.status();
+    let film = json_of(film).await;
+    assert_eq!(status, StatusCode::OK, "{film}");
+
+    let catalog = season_catalog_request(
+        &hearth,
+        serde_json::json!({
+            "target":{"kind":"season","ref":season_ref},"revision":"sealed-catalog-1",
+            "previousRevision":null,"config":segment,"at":2,
+            "episodes":[{"target":{"kind":"episode","ref":episode_ref},"availability":"executable"}]
+        }),
+    )
+    .await;
+    let status = catalog.status();
+    let catalog = json_of(catalog).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+
+    let season = job_command(
+        &hearth,
+        &segment,
+        serde_json::json!({
+            "commandId":"cmd-sealed-season","cutoverId":"test-cutover","type":"start",
+            "arguments":{"kind":"season","target":{"kind":"season","ref":season_ref},"requestedAt":3}
+        }),
+    )
+    .await;
+    let status = season.status();
+    let season = json_of(season).await;
+    assert_eq!(status, StatusCode::OK, "{season}");
+    assert_eq!(season["jobIds"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn resealed_completed_season_episode_is_not_duplicated_or_reopened() {
+    let hearth = trusted_offline_playback_hearth_with_key(Some(VEC_PRIV));
+    hearth.jobs.set_phase_for_test("active");
+    let segment = sealed(VEC_PRIV, &config(0, &[SCOUT]));
+    let season_ref = sealed_content_ref(&segment, "tt0000450", "series", Some(4), Some(1));
+    let first_episode = sealed_content_ref(&segment, "tt0000450", "series", Some(4), Some(2));
+    let resealed_episode = sealed_content_ref(&segment, "tt0000450", "series", Some(4), Some(2));
+    assert_ne!(first_episode, resealed_episode, "the regression needs a freshly sealed content ref");
+
+    let first_catalog = season_catalog_request(
+        &hearth,
+        serde_json::json!({
+            "target":{"kind":"season","ref":season_ref.clone()},"revision":"resealed-1",
+            "previousRevision":null,"config":segment.clone(),"at":1,
+            "episodes":[{
+                "target":{"kind":"episode","ref":first_episode},"availability":"executable"
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(first_catalog.status(), StatusCode::OK, "{}", json_of(first_catalog).await);
+    let started = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"resealed-start","cutoverId":"test-cutover","type":"start",
+                "arguments":{
+                    "kind":"season","target":{"kind":"season","ref":season_ref.clone()},"requestedAt":2
+                }
+            }),
+        )
+        .await,
+    )
+    .await;
+    let request_id = started["requestId"].clone();
+    let reference_id = started["referenceIds"][0].clone();
+    let job_id = started["jobIds"][0].as_str().unwrap().to_owned();
+    hearth.jobs.settle_playback(&job_id, "completed", 3);
+
+    let refreshed = json_of(
+        season_catalog_request(
+            &hearth,
+            serde_json::json!({
+                "target":{"kind":"season","ref":season_ref},"revision":"resealed-2",
+                "previousRevision":"resealed-1","config":segment.clone(),"at":4,
+                "episodes":[{
+                    "target":{"kind":"episode","ref":resealed_episode},"availability":"executable"
+                }]
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(refreshed["appendedJobIds"], serde_json::json!([]), "{refreshed}");
+    assert_eq!(refreshed["appendedReferenceIds"], serde_json::json!([]), "{refreshed}");
+
+    let graph = job_graph(&hearth, &segment).await;
+    assert_eq!(graph["records"]["jobs"].as_array().unwrap().len(), 1, "{graph}");
+    assert_eq!(graph["records"]["references"].as_array().unwrap().len(), 1, "{graph}");
+    assert!(graph["records"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|request| { request["requestId"] == request_id && request["status"] == "completed" }));
+    assert!(graph["records"]["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reference| { reference["referenceId"] == reference_id && reference["status"] == "completed" }));
+}
+
+#[tokio::test]
+async fn resealed_catalog_refresh_does_not_recreate_a_cancelled_season_child() {
+    let hearth = trusted_offline_playback_hearth_with_key(Some(VEC_PRIV));
+    hearth.jobs.set_phase_for_test("active");
+    let segment = sealed(VEC_PRIV, &config(0, &[SCOUT]));
+    let season_ref = sealed_content_ref(&segment, "tt0000451", "series", Some(4), Some(1));
+    let first_refs = [
+        sealed_content_ref(&segment, "tt0000451", "series", Some(4), Some(2)),
+        sealed_content_ref(&segment, "tt0000451", "series", Some(4), Some(3)),
+    ];
+    let refreshed_refs = [
+        sealed_content_ref(&segment, "tt0000451", "series", Some(4), Some(2)),
+        sealed_content_ref(&segment, "tt0000451", "series", Some(4), Some(3)),
+    ];
+    for (first, refreshed) in first_refs.iter().zip(&refreshed_refs) {
+        assert!(first.len() > 128);
+        assert_ne!(first, refreshed, "the regression needs freshly sealed episode refs");
+    }
+
+    let catalog = |revision: &str, previous: Value, refs: &[String; 2], at: i64| {
+        serde_json::json!({
+            "target":{"kind":"season","ref":season_ref},"revision":revision,
+            "previousRevision":previous,"config":segment,"at":at,
+            "episodes":refs.iter().map(|target| serde_json::json!({
+                "target":{"kind":"episode","ref":target},"availability":"executable"
+            })).collect::<Vec<_>>()
+        })
+    };
+    let registered =
+        season_catalog_request(&hearth, catalog("cancelled-child-1", Value::Null, &first_refs, 1)).await;
+    assert_eq!(registered.status(), StatusCode::OK, "{}", json_of(registered).await);
+    let started = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"cancelled-child-start","cutoverId":"test-cutover","type":"start",
+                "arguments":{
+                    "kind":"season","target":{"kind":"season","ref":season_ref},"requestedAt":2
+                }
+            }),
+        )
+        .await,
+    )
+    .await;
+    let request_id = started["requestId"].clone();
+    let cancelled_reference = started["referenceIds"][0].clone();
+    let active_reference = started["referenceIds"][1].clone();
+    let cancelled_job = started["jobIds"][0].as_str().unwrap().to_owned();
+    let active_job = started["jobIds"][1].clone();
+    let cancelled = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"cancelled-child-cancel","cutoverId":"test-cutover","type":"cancel",
+                "arguments":{"referenceId":cancelled_reference,"at":3}
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancelled["cancelledJobIds"], serde_json::json!([cancelled_job]));
+
+    crate::jobs::tick(&hearth, 4).await;
+    assert!(
+        !hearth.jobs.has_execution_for_test(&cancelled_job),
+        "the regression must refresh after scheduler cancellation cleanup removed execution"
+    );
+
+    let refreshed = json_of(
+        season_catalog_request(
+            &hearth,
+            catalog("cancelled-child-2", serde_json::json!("cancelled-child-1"), &refreshed_refs, 5),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(refreshed["appendedJobIds"], serde_json::json!([]), "{refreshed}");
+    assert_eq!(refreshed["appendedReferenceIds"], serde_json::json!([]), "{refreshed}");
+
+    let graph = job_graph(&hearth, &segment).await;
+    assert_eq!(graph["records"]["jobs"].as_array().unwrap().len(), 2, "{graph}");
+    assert_eq!(graph["records"]["references"].as_array().unwrap().len(), 2, "{graph}");
+    assert!(graph["records"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| { job["jobId"] == cancelled_job && job["state"] == "cancelled" }));
+    assert!(graph["records"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| { job["jobId"] == active_job && job["state"] == "queued" }));
+    assert!(graph["records"]["references"].as_array().unwrap().iter().any(|reference| {
+        reference["referenceId"] == cancelled_reference && reference["status"] == "cancelled"
+    }));
+    assert!(graph["records"]["references"].as_array().unwrap().iter().any(|reference| {
+        reference["referenceId"] == active_reference && reference["status"] == "active"
+    }));
+    assert!(graph["records"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|request| { request["requestId"] == request_id && request["status"] == "active" }));
+}
+
+#[tokio::test]
+async fn completed_film_and_season_jobs_settle_reused_starts_and_expansion() {
+    let hearth = trusted_offline_playback_hearth();
+    hearth.jobs.set_phase_for_test("active");
+    let segment = plain(&config(0, &[SCOUT]));
+    let film_ref = neutral_content_ref(&segment, "tt0000500");
+    let start = |command_id: &str, kind: &str, target: &str, at: i64| {
+        serde_json::json!({
+            "commandId":command_id,"cutoverId":"test-cutover","type":"start",
+            "arguments":{"kind":kind,"target":{"kind":kind,"ref":target},"requestedAt":at}
+        })
+    };
+
+    let first_film =
+        json_of(job_command(&hearth, &segment, start("film-one", "film", &film_ref, 1)).await).await;
+    let film_job = first_film["jobIds"][0].as_str().unwrap();
+    hearth.jobs.settle_playback(film_job, "completed", 2);
+    let reused_film =
+        json_of(job_command(&hearth, &segment, start("film-two", "film", &film_ref, 3)).await).await;
+    assert_eq!(reused_film["jobIds"][0], film_job);
+
+    let season_ref = "content_completed_season";
+    let first_episode = neutral_episode_ref(&segment, "tt0000600", 6, 1);
+    let second_episode = neutral_episode_ref(&segment, "tt0000600", 6, 2);
+    let catalog = |revision: &str, previous: Value, episodes: &[&String], at: i64| {
+        serde_json::json!({
+            "target":{"kind":"season","ref":season_ref},"revision":revision,
+            "previousRevision":previous,"config":segment,"at":at,
+            "episodes":episodes.iter().map(|target| serde_json::json!({
+                "target":{"kind":"episode","ref":target},"availability":"executable"
+            })).collect::<Vec<_>>()
+        })
+    };
+    let registered =
+        season_catalog_request(&hearth, catalog("completed-1", Value::Null, &[&first_episode], 4)).await;
+    assert_eq!(registered.status(), StatusCode::OK, "{}", json_of(registered).await);
+    let first_season =
+        json_of(job_command(&hearth, &segment, start("season-one", "season", season_ref, 5)).await).await;
+    let season_job = first_season["jobIds"][0].as_str().unwrap();
+    hearth.jobs.settle_playback(season_job, "completed", 6);
+
+    let direct =
+        json_of(job_command(&hearth, &segment, start("episode-two", "episode", &second_episode, 7)).await)
+            .await;
+    let second_job = direct["jobIds"][0].as_str().unwrap();
+    hearth.jobs.settle_playback(second_job, "completed", 8);
+    let expanded = json_of(
+        season_catalog_request(
+            &hearth,
+            catalog("completed-2", serde_json::json!("completed-1"), &[&first_episode, &second_episode], 9),
+        )
+        .await,
+    )
+    .await;
+    let expanded_reference = expanded["appendedReferenceIds"][0].as_str().unwrap();
+
+    let reused_season =
+        json_of(job_command(&hearth, &segment, start("season-two", "season", season_ref, 10)).await).await;
+    assert_eq!(reused_season["jobIds"].as_array().unwrap().len(), 2);
+    let graph = job_graph(&hearth, &segment).await;
+    let requests = graph["records"]["requests"].as_array().unwrap();
+    let references = graph["records"]["references"].as_array().unwrap();
+    for request_id in [
+        reused_film["requestId"].as_str().unwrap(),
+        first_season["requestId"].as_str().unwrap(),
+        reused_season["requestId"].as_str().unwrap(),
+    ] {
+        assert!(requests
+            .iter()
+            .any(|request| { request["requestId"] == request_id && request["status"] == "completed" }));
+    }
+    assert!(references.iter().any(|reference| {
+        reference["referenceId"] == reused_film["referenceIds"][0] && reference["status"] == "completed"
+    }));
+    assert!(references.iter().any(|reference| {
+        reference["referenceId"] == expanded_reference && reference["status"] == "completed"
+    }));
+    for reference_id in reused_season["referenceIds"].as_array().unwrap() {
+        assert!(references.iter().any(|reference| {
+            reference["referenceId"] == *reference_id && reference["status"] == "completed"
+        }));
+    }
+}
+
+#[tokio::test]
+async fn durable_job_cutover_fences_converts_and_exposes_only_the_neutral_graph() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut hearth = trusted_offline_playback_hearth();
+    Arc::get_mut(&mut hearth).unwrap().jobs =
+        crate::jobs::Jobs::new(Some(directory.path().join("hearth-jobs.json")));
+    let segment = plain(&config(0, &[SCOUT]));
+
+    let begin =
+        cutover_request(&hearth, serde_json::json!({"action":"begin","minimumClientGeneration":1})).await;
+    let status = begin.status();
+    let begin = json_of(begin).await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let cutover_id = begin["marker"]["cutoverId"].as_str().unwrap().to_owned();
+    for command in [
+        serde_json::json!({"action":"acknowledge","cutoverId":cutover_id.clone(),"fence":"edge","at":150}),
+        serde_json::json!({"action":"acknowledge","cutoverId":cutover_id.clone(),"fence":"legacyScheduler","at":160}),
+    ] {
+        let response = cutover_request(&hearth, command).await;
+        let status = response.status();
+        let body = json_of(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let row = serde_json::json!({
+        "kind":"set","schema":2,"name":"download:tv:1399:2:2","values":{
+            "title":{"value":{"string":"{\"episode\":2,\"mediaId\":1399,\"mediaType\":\"tv\",\"season\":2}"},"at":[100,0,"device"]},
+            "queuedAt":{"value":{"int":100},"at":[100,0,"device"]},
+            "exhausted":{"value":{"bool":true},"at":[100,0,"device"]}
+        }
+    });
+    let response = cutover_request(
+        &hearth,
+        serde_json::json!({
+            "action":"commit","cutoverId":cutover_id.clone(),"legacySnapshotRevision":"revision-e2e",
+            "legacyLeaseRow":{"kind":"set","schema":2,"name":"download-lease","values":{
+                "lease":{"value":{"strings":["apple-tv","8"]},"at":[100,0,"device"]}
+            }},
+            "legacyRows":[row],"probeReceipts":[],"discardedStoredFields":["lease","retries"],
+            "activatedAt":200,
+            "providerHandoffs":[{
+                "sourceName":"download:tv:1399:2:2","config":segment.clone(),
+                "item":{"key":"tv:1399:2:2","imdb":"tt0001399","season":2,"episode":2,"since":0}
+            }]
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = json_of(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let request = |generation: u64| {
+        Request::get(format!("/den/{segment}/jobs"))
+            .header("x-den-client", "native")
+            .header("x-den-client-generation", generation)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let outdated = handle(hearth.clone(), None, false, request(0)).await;
+    assert_eq!(outdated.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(json_of(outdated).await["error"], "client_update_required");
+
+    let current = handle(hearth.clone(), None, false, request(1)).await;
+    assert_eq!(current.status(), StatusCode::OK);
+    let current = json_of(current).await;
+    assert_eq!(current["denJobs"]["phase"], "active");
+    assert_eq!(current["records"]["jobs"][0]["state"], "wanted");
+    let encoded = current.to_string();
+    for forbidden in ["release", "identity", "url", "retries", "lease"] {
+        assert!(!encoded.contains(forbidden), "leaked {forbidden}: {current}");
+    }
+
+    let content_ref = neutral_content_ref(&segment, "tt0000099");
+    let start = serde_json::json!({
+        "commandId":"cmd-start","cutoverId":cutover_id.clone(),"type":"start",
+        "arguments":{"kind":"film","target":{"kind":"film","ref":content_ref},"requestedAt":300}
+    });
+    let first = job_command(&hearth, &segment, start.clone()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = json_of(first).await;
+    let replay = job_command(&hearth, &segment, start).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay = json_of(replay).await;
+    assert_eq!(replay["requestId"], first["requestId"]);
+    assert_eq!(replay["referenceIds"], first["referenceIds"]);
+    assert_eq!(replay["jobIds"], first["jobIds"]);
+
+    let conflict = job_command(
+        &hearth,
+        &segment,
+        serde_json::json!({
+            "commandId":"cmd-start","cutoverId":cutover_id.clone(),"type":"start",
+            "arguments":{"kind":"film","target":{"kind":"film","ref":neutral_content_ref(&segment, "tt0000100")},"requestedAt":300}
+        }),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(json_of(conflict).await["error"], "command_id_conflict");
+
+    let season_target = "content-season-four";
+    let season_start = serde_json::json!({
+        "commandId":"cmd-season","cutoverId":cutover_id.clone(),"type":"start",
+        "arguments":{"kind":"season","target":{"kind":"season","ref":season_target},"requestedAt":400}
+    });
+    let unavailable = job_command(&hearth, &segment, season_start.clone()).await;
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(unavailable).await["error"], "season_catalog_unavailable");
+
+    let episode_refs: Vec<String> =
+        (1..=4).map(|episode| neutral_episode_ref(&segment, "tt0000400", 4, episode)).collect();
+    let catalog = |revision: &str, previous: Value, count: usize| {
+        serde_json::json!({
+            "target":{"kind":"season","ref":season_target},"revision":revision,
+            "previousRevision":previous,"config":segment.clone(),"at":450,
+            "episodes":episode_refs[..count].iter().enumerate().map(|(index, target)| serde_json::json!({
+                "target":{"kind":"episode","ref":target},
+                "availability":if index == 1 || index == 3 { "wanted" } else { "executable" },
+            })).collect::<Vec<_>>()
+        })
+    };
+    let first_catalog = catalog("catalog-1", Value::Null, 3);
+    let registered = season_catalog_request(&hearth, first_catalog.clone()).await;
+    assert_eq!(registered.status(), StatusCode::OK, "{}", json_of(registered).await);
+
+    let started = job_command(&hearth, &segment, season_start.clone()).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let started = json_of(started).await;
+    assert_eq!(started["referenceIds"].as_array().unwrap().len(), 3);
+    assert_eq!(started["jobIds"].as_array().unwrap().len(), 3);
+    let replay = json_of(job_command(&hearth, &segment, season_start).await).await;
+    assert_eq!(replay["referenceIds"], started["referenceIds"]);
+    assert_eq!(replay["jobIds"], started["jobIds"]);
+
+    let graph = json_of(handle(hearth.clone(), None, false, request(1)).await).await;
+    let season_jobs = started["jobIds"].as_array().unwrap();
+    let states: Vec<&str> = season_jobs
+        .iter()
+        .map(|id| {
+            graph["records"]["jobs"].as_array().unwrap().iter().find(|job| job["jobId"] == *id).unwrap()
+                ["state"]
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(states, ["queued", "wanted", "queued"]);
+
+    let direct = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"cmd-direct","cutoverId":cutover_id.clone(),"type":"start",
+                "arguments":{"kind":"episode","target":{"kind":"episode","ref":episode_refs[0]},"requestedAt":425}
+            }),
+        )
+        .await,
+    )
+    .await;
+    let second_catalog = catalog("catalog-2", serde_json::json!("catalog-1"), 4);
+    let expanded = json_of(season_catalog_request(&hearth, second_catalog.clone()).await).await;
+    assert_eq!(expanded["appendedReferenceIds"].as_array().unwrap().len(), 1);
+    assert_eq!(expanded["appendedJobIds"].as_array().unwrap().len(), 1);
+    assert_eq!(json_of(season_catalog_request(&hearth, second_catalog).await).await, expanded);
+
+    let graph = json_of(handle(hearth.clone(), None, false, request(1)).await).await;
+    let references = graph["records"]["references"].as_array().unwrap();
+    assert_eq!(
+        references.iter().filter(|reference| reference["requestId"] == started["requestId"]).count(),
+        4
+    );
+    assert_eq!(
+        references.iter().filter(|reference| reference["requestId"] == direct["requestId"]).count(),
+        1,
+        "a direct episode request must not expand with its season"
+    );
+
+    let shared_reference = direct["referenceIds"][0].clone();
+    let shared_job = direct["jobIds"][0].clone();
+    let cancelled = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"cmd-cancel-direct","cutoverId":cutover_id.clone(),"type":"cancel",
+                "arguments":{"referenceId":shared_reference,"at":500}
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(cancelled["cancelledReferenceIds"], serde_json::json!([shared_reference]));
+    assert_eq!(cancelled["cancelledJobIds"], serde_json::json!([]));
+    assert_ne!(hearth.jobs.state_for_test(shared_job.as_str().unwrap()).as_deref(), Some("cancelled"));
+
+    let retry_job = started["jobIds"][2].as_str().unwrap();
+    let retry_reference = started["referenceIds"][2].as_str().unwrap();
+    hearth.jobs.settle_playback(retry_job, "failed", 510);
+    let retried = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"cmd-retry-child","cutoverId":cutover_id,"type":"retry",
+                "arguments":{"jobId":retry_job,"referenceId":retry_reference,"at":520}
+            }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(retried["jobId"], retry_job);
+    assert_eq!(retried["attempt"], 2);
 }
 
 /// `trusted_offline_playback_hearth` with Remux reaching Scout in process, as bootstrap wires it, so a play gets as
@@ -1029,6 +1644,148 @@ async fn neutral_explicit_source_miss_is_not_replaced_by_automatic_ranking() {
     let response = json_of(response).await;
     assert_ne!(response["availability"], "ready", "{response}");
     assert_eq!(response["failure"]["scope"], "source", "{response}");
+}
+
+#[tokio::test]
+async fn failed_playback_does_not_downgrade_completed_durable_history() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&segment, calls).await;
+    hearth.jobs.set_phase_for_test("active");
+    let content_ref = neutral_content_ref(&segment, "tt0000077");
+    let scheduled = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"completed-playback-job","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"film","target":{"kind":"film","ref":content_ref},"requestedAt":1}
+            }),
+        )
+        .await,
+    )
+    .await;
+    let job_id = scheduled["jobIds"][0].clone();
+    let reference_id = scheduled["referenceIds"][0].clone();
+    let request_id = scheduled["requestId"].clone();
+    hearth.jobs.settle_playback(job_id.as_str().unwrap(), "completed", 2);
+
+    let failed = json_of(
+        neutral_request(
+            &hearth,
+            Method::POST,
+            &segment,
+            "/sessions",
+            411,
+            Some(serde_json::json!({
+                "contentRef":content_ref,"delivery":"lan","requestId":"completed-playback-failure",
+                "selection":{"mode":"explicit","sourceOptionId":"src_missing"},"v":1
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(failed["failure"]["scope"], "source", "{failed}");
+    assert_eq!(failed["jobId"], job_id);
+
+    let graph = job_graph(&hearth, &segment).await;
+    assert!(graph["records"]["jobs"].as_array().unwrap().iter().any(|job| {
+        job["jobId"] == job_id && job["state"] == "completed" && job["actions"] == serde_json::json!([])
+    }));
+    assert!(graph["records"]["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reference| { reference["referenceId"] == reference_id && reference["status"] == "completed" }));
+    assert!(graph["records"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|request| { request["requestId"] == request_id && request["status"] == "completed" }));
+}
+
+#[tokio::test]
+async fn successful_replacement_completes_the_retained_job_reference_and_request() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&segment, calls).await;
+    hearth.jobs.set_phase_for_test("active");
+    let content_ref = neutral_content_ref(&segment, "tt0000076");
+    let scheduled = json_of(
+        job_command(
+            &hearth,
+            &segment,
+            serde_json::json!({
+                "commandId":"replace-lifecycle-job","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"film","target":{"kind":"film","ref":content_ref},"requestedAt":1}
+            }),
+        )
+        .await,
+    )
+    .await;
+    let job_id = scheduled["jobIds"][0].clone();
+    let reference_id = scheduled["referenceIds"][0].clone();
+    let request_id = scheduled["requestId"].clone();
+
+    let started = json_of(
+        neutral_request(
+            &hearth,
+            Method::POST,
+            &segment,
+            "/sessions",
+            411,
+            Some(serde_json::json!({
+                "contentRef":content_ref,"delivery":"lan","requestId":"replace-lifecycle-start",
+                "selection":{"mode":"explicit","sourceOptionId":"src_missing"},"v":1
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(started["failure"]["scope"], "source", "{started}");
+    assert_eq!(started["jobId"], job_id);
+    let session_id = started["sessionId"].as_str().unwrap();
+    let failed = job_graph(&hearth, &segment).await;
+    assert!(failed["records"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| job["jobId"] == job_id && job["state"] == "failed"));
+
+    let replaced = json_of(
+        neutral_request(
+            &hearth,
+            Method::POST,
+            &segment,
+            &format!("/sessions/{session_id}/replace"),
+            411,
+            Some(serde_json::json!({
+                "delivery":"lan","requestId":"replace-lifecycle-success",
+                "selection":{"mode":"explicit","sourceOptionId":"src_exact"},"v":1
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(replaced["availability"], "ready", "{replaced}");
+    assert_eq!(replaced["jobId"], job_id);
+
+    let completed = job_graph(&hearth, &segment).await;
+    assert!(completed["records"]["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|job| job["jobId"] == job_id && job["state"] == "completed"));
+    assert!(completed["records"]["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reference| reference["referenceId"] == reference_id && reference["status"] == "completed"));
+    assert!(completed["records"]["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|request| request["requestId"] == request_id && request["status"] == "completed"));
 }
 
 #[tokio::test]

@@ -49,6 +49,10 @@ pub enum Route {
     ConfigKey,
     /// `POST /den/_guest`: Edge's authenticated guest overlay RPC.
     Guest,
+    /// Edge-authenticated one-way queue cutover control.
+    JobsCutover,
+    /// Edge-authenticated ordered season knowledge for contract-only job starts.
+    JobsSeasonCatalog,
     /// A short-lived, unguessable indexed subtitle capability.
     Sidecar(String, usize),
     /// A short-lived end capability that seals terminal player evidence to the household.
@@ -61,6 +65,8 @@ pub enum Route {
     PlaybackSession(String, String),
     /// `/den/<config>/wanted`, with the config segment: the downloads Hearth keeps looking for (`wanted`).
     Wanted(String),
+    /// Hearth-owned durable preparation jobs beneath `/den/<config>/jobs`.
+    Jobs(String, String),
     /// `PUT /den/<config>/wake/target`: register this installed TV with the local wake controller.
     WakeTarget(String),
     /// `/den/<config>/read/<operation>`: provider-neutral configured-addon resources.
@@ -82,6 +88,8 @@ pub fn route(path: &str) -> Route {
         "/manifest.json" => return Route::Manifest,
         "/config-key" => return Route::ConfigKey,
         "/_guest" => return Route::Guest,
+        "/_internal/jobs/cutover" => return Route::JobsCutover,
+        "/_internal/jobs/season-catalog" => return Route::JobsSeasonCatalog,
         // The page's "Test token" button: a pasted token, no config.
         "/validate" => return Route::Scout(path.to_string()),
         _ => {}
@@ -131,6 +139,17 @@ pub fn route(path: &str) -> Route {
         (config, Some("wanted")) if third.is_none() => Route::Wanted(config.to_string()),
         (config, Some("read")) if third.is_some() && segments.next().is_none() => {
             Route::Read(config.to_string(), third.unwrap().to_string())
+        }
+        (config, Some("jobs")) => {
+            let mut rest = String::from("/");
+            if let Some(third) = third {
+                rest.push_str(third);
+                for segment in segments {
+                    rest.push('/');
+                    rest.push_str(segment);
+                }
+            }
+            Route::Jobs(config.to_string(), rest)
         }
         (config, Some("wake")) if third == Some("target") && segments.next().is_none() => {
             Route::WakeTarget(config.to_string())
@@ -330,11 +349,14 @@ impl Den {
                 }
             }
             Route::Guest
+            | Route::JobsCutover
+            | Route::JobsSeasonCatalog
             | Route::Sidecar(_, _)
             | Route::Receipt(_)
             | Route::Playback(_)
             | Route::PlaybackSession(_, _)
             | Route::Wanted(_)
+            | Route::Jobs(_, _)
             | Route::WakeTarget(_)
             | Route::Read(_, _)
             | Route::Scout(_)

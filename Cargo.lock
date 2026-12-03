@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "den-assistant"
 version = "0.1.0"
-source = "git+https://github.com/oxyc/den-core.git?rev=de2d9615b53f2105566c1191ca098fc4d9fb8acd#de2d9615b53f2105566c1191ca098fc4d9fb8acd"
+source = "git+https://github.com/oxyc/den-core.git?rev=04e35a89af6a9f96db115617030111647f20ceca#04e35a89af6a9f96db115617030111647f20ceca"
 dependencies = [
  "aes-gcm",
  "ed25519-dalek",
@@ -748,7 +748,7 @@ dependencies = [
 [[package]]
 name = "den-sync"
 version = "0.1.0"
-source = "git+https://github.com/oxyc/den-core.git?rev=de2d9615b53f2105566c1191ca098fc4d9fb8acd#de2d9615b53f2105566c1191ca098fc4d9fb8acd"
+source = "git+https://github.com/oxyc/den-core.git?rev=04e35a89af6a9f96db115617030111647f20ceca#04e35a89af6a9f96db115617030111647f20ceca"
 dependencies = [
  "argon2",
  "den-assistant",

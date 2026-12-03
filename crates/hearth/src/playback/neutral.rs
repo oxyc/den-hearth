@@ -578,6 +578,18 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
     Some(Content { imdb: None, season: None, episode: None, addon: Some(addon) })
 }
 
+fn claim_playback_job(
+    hearth: &Hearth,
+    sources: Sources<'_>,
+    content_ref: &str,
+    content: &Content,
+    owner: &str,
+) -> Option<String> {
+    let config = sources.direct_config?;
+    let durable_content = (content.imdb.clone()?, content.season, content.episode);
+    hearth.jobs.claim_playback(config, content_ref, &durable_content, owner, now_ms() as i64)
+}
+
 fn valid_locale(locale: &str) -> bool {
     let mut parts = locale.split('-');
     let Some(language) = parts.next() else { return false };
@@ -613,10 +625,14 @@ async fn prepare(
         return response;
     }
     let selection = input.selection;
+    let handle = id("prep");
+    let job_id =
+        claim_playback_job(hearth, sources, &input.content_ref, &content, &format!("preparation:{handle}"))
+            .unwrap_or_else(|| id("job"));
     let preparation = Preparation {
         owner: auth.owner.clone(),
-        handle: id("prep"),
-        job_id: id("job"),
+        handle: handle.clone(),
+        job_id: job_id.clone(),
         content: content.clone(),
         selection: selection.clone(),
         degraded: false,
@@ -628,7 +644,6 @@ async fn prepare(
         session_owners: 0,
         closed: false,
     };
-    let handle = preparation.handle.clone();
     let mut state = hearth.playback.neutral.lock().await;
     state.preparations.insert(handle.clone(), preparation);
     complete(&mut state, auth, "prepare", &input.request_id, Outcome::Preparation(handle.clone()));
@@ -642,6 +657,7 @@ async fn prepare(
     tokio::spawn(async move {
         let result =
             run(&hearth, sources.borrowed(), &context, &request_id, &content, &selection, None).await;
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         let degraded = result_degraded(&result);
         let mut state = hearth.playback.neutral.lock().await;
         let Some(preparation) = state.preparations.get_mut(&handle) else { return };
@@ -679,6 +695,13 @@ async fn recheck_accepted_preparation(
         run(hearth, sources, &RunContext::new(parts), request_id, &recheck.content, &recheck.selection, None)
             .await,
     );
+    let job_id = {
+        let state = hearth.playback.neutral.lock().await;
+        state.preparations.get(&recheck.handle).map(|preparation| preparation.job_id.clone())
+    };
+    if let Some(job_id) = job_id {
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+    }
     let degraded = result_degraded(&result);
     let mut state = hearth.playback.neutral.lock().await;
     let preparation = state.preparations.get_mut(&recheck.handle)?;
@@ -773,7 +796,10 @@ async fn start(
         return response;
     }
 
-    let prep_handle = if let Some(handle) = input.preparation_handle.as_deref() {
+    let session_id = id("session");
+    let (prep_handle, prep_job_id, owner_already_added) = if let Some(handle) =
+        input.preparation_handle.as_deref()
+    {
         let mut state = hearth.playback.neutral.lock().await;
         let Some(prep) = state.preparations.get_mut(handle) else {
             return error(StatusCode::NOT_FOUND, "not_found");
@@ -782,7 +808,7 @@ async fn start(
             return error(StatusCode::GONE, "preparation_closed");
         }
         prep.session_owners += 1;
-        handle.to_string()
+        (handle.to_string(), prep.job_id.clone(), false)
     } else {
         let (Some(content_ref), Some(selection)) = (input.content_ref.as_deref(), input.selection.as_ref())
         else {
@@ -798,10 +824,15 @@ async fn start(
         let result =
             run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
                 .await;
+        let handle = id("prep");
+        let job_id =
+            claim_playback_job(hearth, sources, content_ref, &content, &format!("session:{session_id}"))
+                .unwrap_or_else(|| id("job"));
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         let prep = Preparation {
             owner: auth.owner.clone(),
-            handle: id("prep"),
-            job_id: id("job"),
+            handle: handle.clone(),
+            job_id: job_id.clone(),
             content,
             selection: selection.clone(),
             degraded: result_degraded(&result),
@@ -813,10 +844,13 @@ async fn start(
             session_owners: 1,
             closed: false,
         };
-        let handle = prep.handle.clone();
         hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
-        handle
+        (handle, job_id, true)
     };
+
+    if !owner_already_added {
+        hearth.jobs.add_playback_owner(&prep_job_id, &format!("session:{session_id}"));
+    }
 
     let source_continuity = {
         let state = hearth.playback.neutral.lock().await;
@@ -827,7 +861,7 @@ async fn start(
     };
     let session = Session {
         owner: auth.owner.clone(),
-        id: id("session"),
+        id: session_id.clone(),
         preparation: prep_handle.clone(),
         continuity_id: input.continuity_id.or(source_continuity).unwrap_or_else(|| id("continuity")),
         receipt_id: parts
@@ -842,7 +876,6 @@ async fn start(
         requested_subtitle: "off".into(),
         closed: false,
     };
-    let session_id = session.id.clone();
     let mut state = hearth.playback.neutral.lock().await;
     state.sessions.insert(session_id.clone(), session);
     complete(&mut state, auth, "start", &input.request_id, Outcome::Session(session_id.clone()));
@@ -908,6 +941,7 @@ async fn retry_preparation(
         None,
     )
     .await;
+    hearth.jobs.settle_playback(&prep.job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
     prep.degraded = result_degraded(&result);
@@ -968,6 +1002,7 @@ async fn retry_session(
         underlying_sid(&prep.result).as_deref(),
     )
     .await;
+    hearth.jobs.settle_playback(&prep.job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
     current.degraded = result_degraded(&result);
@@ -1071,10 +1106,11 @@ async fn replace(
         complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
         return session_response(&state, auth, session_id);
     }
+    hearth.jobs.settle_playback(&old.job_id, durable_job_outcome(&result), now_ms() as i64);
     let new = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
-        job_id: id("job"),
+        job_id: old.job_id,
         content: old.content,
         selection: input.selection,
         degraded: result_degraded(&result),
@@ -1204,6 +1240,7 @@ async fn close_preparation(
         end_underlying(hearth, &prep.result);
     }
     let value = json!({"closed":true,"preparationHandle":handle,"v":1});
+    let job_id = prep.job_id.clone();
     complete(
         &mut state,
         auth,
@@ -1211,6 +1248,8 @@ async fn close_preparation(
         &input.request_id,
         Outcome::Value(StatusCode::OK, value.clone()),
     );
+    drop(state);
+    hearth.jobs.release_playback_owner(&job_id, &format!("preparation:{handle}"), now_ms() as i64);
     reply(StatusCode::OK, value)
 }
 
@@ -1242,8 +1281,9 @@ async fn close_session(
     if session.closed {
         return error(StatusCode::GONE, "session_closed");
     }
-    session.closed = true;
     let prep_handle = session.preparation.clone();
+    session.closed = true;
+    let job_id = state.preparations.get(&prep_handle).map(|preparation| preparation.job_id.clone());
     if let Some(prep) = state.preparations.get_mut(&prep_handle) {
         prep.session_owners = prep.session_owners.saturating_sub(1);
         if !prep.standalone_owner && prep.session_owners == 0 {
@@ -1258,6 +1298,10 @@ async fn close_session(
         &input.request_id,
         Outcome::Value(StatusCode::OK, value.clone()),
     );
+    drop(state);
+    if let Some(job_id) = job_id {
+        hearth.jobs.release_playback_owner(&job_id, &format!("session:{session_id}"), now_ms() as i64);
+    }
     reply(StatusCode::OK, value)
 }
 
@@ -1930,6 +1974,14 @@ fn failure_of(result: &Prepared) -> Option<&Failure> {
     match result {
         Prepared::Failed(failure) | Prepared::Unavailable(failure) => Some(failure),
         _ => None,
+    }
+}
+
+fn durable_job_outcome(result: &Prepared) -> &'static str {
+    match result {
+        Prepared::Ready(_) | Prepared::External(_) => "completed",
+        Prepared::Failed(_) | Prepared::Unavailable(_) => "failed",
+        Prepared::Preparing { .. } => "active",
     }
 }
 
