@@ -123,10 +123,14 @@ impl ProjectionContext {
             && !self.content_policy.revision.is_empty()
             && self.content_policy.revision.len() <= 128
             && self.kid_approvals.iter().all(|approval| {
-                approval.authority.strip_prefix("addon:").is_some_and(|authority| {
-                    authority.len() == 32
-                        && authority.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                }) && !approval.kind.is_empty()
+                (approval.authority == "tmdb"
+                    || approval.authority.strip_prefix("addon:").is_some_and(|authority| {
+                        authority.len() == 32
+                            && authority
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                    }))
+                    && !approval.kind.is_empty()
                     && approval.kind.len() <= 128
                     && !approval.id.is_empty()
                     && approval.id.len() <= 4096
@@ -170,6 +174,21 @@ pub(crate) struct TestReader(std::sync::Arc<dyn Reader>);
 
 #[derive(Clone)]
 pub(crate) struct PlaybackScope(pub(crate) String);
+
+/// The provider-neutral facts jobs persists for one resolved video. Any source locator stays private and is
+/// reduced to Scout's opaque managed content reference before it crosses this module boundary.
+pub(crate) struct JobVideo {
+    pub(crate) video: Value,
+    pub(crate) presentation: Value,
+    pub(crate) content_ref: Option<String>,
+}
+
+/// Metadata and the authoritative ordered catalog learned while resolving a jobs target.
+pub(crate) struct JobTarget {
+    pub(crate) presentation: Value,
+    pub(crate) videos: Vec<JobVideo>,
+    pub(crate) revision: String,
+}
 
 pub(crate) fn capabilities(method: &Method, headers: &hyper::HeaderMap) -> Response<Body> {
     if *method == Method::OPTIONS {
@@ -1143,6 +1162,238 @@ fn source_executable(stream: &Value, dispatch: Option<Dispatch<'_>>) -> bool {
     }
 }
 
+/// Resolve display facts and, for a group, its authoritative ordered videos without requiring a playable source.
+/// The request has already been shape-checked by the jobs boundary; this repeats the identity checks at the addon
+/// boundary and applies the same profile policy and localization as ordinary read resources.
+pub(crate) async fn resolve_job_target(
+    hearth: &Hearth,
+    config: &str,
+    request: &Value,
+    context: &ProjectionContext,
+    #[cfg(test)] fixture: Option<&TestReader>,
+) -> Result<JobTarget, (StatusCode, &'static str)> {
+    let install = hearth.den.open(config).map_err(|_| (StatusCode::BAD_REQUEST, "bad_config"))?;
+    let content = request
+        .get("content")
+        .and_then(Value::as_object)
+        .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
+    let namespace = content
+        .get("namespace")
+        .and_then(Value::as_str)
+        .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
+    #[cfg(test)]
+    let reader: &dyn Reader = fixture.map_or(&Network, |reader| reader.0.as_ref());
+    #[cfg(not(test))]
+    let reader: &dyn Reader = &Network;
+    let ty = content
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
+    let id = content
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
+    let neutral_tmdb = namespace == "tmdb";
+    let (addon_ty, addon_id) = if neutral_tmdb {
+        let addon_ty = match ty {
+            "movie" => "movie",
+            "tv" => "series",
+            _ => return Err((StatusCode::BAD_REQUEST, "bad_target_resolution")),
+        };
+        if id.is_empty() || id.len() > 9 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err((StatusCode::BAD_REQUEST, "bad_target_resolution"));
+        }
+        (addon_ty, format!("tmdb:{id}"))
+    } else {
+        (ty, id.to_owned())
+    };
+    let candidates = install
+        .addons
+        .iter()
+        .filter(|addon| neutral_tmdb || addon.authority == namespace)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "content_not_available"));
+    }
+    let mut selected = None;
+    for addon in candidates {
+        let Some(manifest) = reader.get(addon, &["manifest.json"], &[]).await else { continue };
+        if resource_allowed(&manifest, "meta", addon_ty, Some(&addon_id)).is_err() {
+            continue;
+        }
+        let Some(answer) = reader.get(addon, &["meta", addon_ty, &addon_id], &[]).await else {
+            continue;
+        };
+        let Some(raw_meta) = answer.get("meta").filter(|meta| meta.is_object()) else { continue };
+        if raw_meta.get("type").and_then(Value::as_str) != Some(addon_ty)
+            || raw_meta.get("id").and_then(Value::as_str) != Some(addon_id.as_str())
+        {
+            continue;
+        }
+        let approved = if neutral_tmdb {
+            context.kid_approvals.contains(&ApprovedContent {
+                authority: namespace.to_owned(),
+                kind: ty.to_owned(),
+                id: id.to_owned(),
+            })
+        } else {
+            context.approves(addon, ty, id)
+        };
+        if context.allows_with_approval(raw_meta, approved) {
+            selected = Some((addon, manifest, raw_meta.clone()));
+            break;
+        }
+    }
+    let Some((addon, manifest, raw_meta)) = selected else {
+        return Err((StatusCode::NOT_FOUND, "content_not_available"));
+    };
+    let meta = localized(&raw_meta, context);
+    let mut presentation = job_presentation(&meta, None, context)?;
+    let kind = request["kind"].as_str().unwrap_or_default();
+    let videos = meta["videos"].as_array().cloned().unwrap_or_default();
+    let selected = if kind == "season" {
+        let group = &request["group"];
+        let selected = videos.into_iter().filter(|video| video_in_group(video, group)).collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Err((StatusCode::NOT_FOUND, "content_not_available"));
+        }
+        if let Some(season) = selected.first().and_then(|video| video.get("season")).cloned() {
+            presentation["season"] = season;
+        }
+        selected
+    } else {
+        let video_id =
+            request["video"]["id"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
+        let default_video = meta["behaviorHints"]["defaultVideoId"].as_str();
+        match videos.into_iter().find(|video| {
+            video["id"] == video_id
+                || (neutral_tmdb
+                    && if ty == "movie" {
+                        video_id == "movie" && default_video == video["id"].as_str()
+                    } else {
+                        neutral_episode_matches(video, video_id)
+                    })
+        }) {
+            Some(video) => vec![video],
+            None if default_video == Some(video_id) => vec![json!({"id":video_id})],
+            None if kind == "film" && (video_id == id || (neutral_tmdb && video_id == "movie")) => {
+                vec![json!({"id":default_video.unwrap_or(&addon_id)})]
+            }
+            None => return Err((StatusCode::NOT_FOUND, "content_not_available")),
+        }
+    };
+    let content = Value::Object(content.clone());
+    let mut resolved = Vec::with_capacity(selected.len());
+    for raw_video in selected {
+        let video = localized(&raw_video, context);
+        let video_id = video["id"].as_str().ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
+        let identity = if kind != "season" {
+            request["video"].clone()
+        } else if neutral_tmdb {
+            let season = video["season"].as_u64().ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
+            let episode = video["episode"].as_u64().ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
+            video_identity(&content, &format!("episode:{season}:{episode}"))
+        } else {
+            video_identity(&content, video_id)
+        };
+        let item_presentation = job_presentation(&meta, Some(&video), context)?;
+        let content_ref = if video.get("available").and_then(Value::as_bool) == Some(false) {
+            None
+        } else {
+            job_content_ref(reader, hearth, config, addon, &manifest, (addon_ty, video_id), &raw_video).await
+        };
+        resolved.push(JobVideo { video: identity, presentation: item_presentation, content_ref });
+    }
+    let revision_input = json!({
+        "content":content,
+        "group":request.get("group"),
+        "videos":resolved.iter().map(|video| &video.video).collect::<Vec<_>>(),
+    });
+    let revision = format!(
+        "catalog_{:016x}",
+        den_http::stable_hash(
+            serde_json::to_string(&revision_input).expect("job catalog serializes").as_bytes()
+        )
+    );
+    Ok(JobTarget { presentation, videos: resolved, revision })
+}
+
+fn neutral_episode_matches(video: &Value, id: &str) -> bool {
+    let mut parts = id.split(':');
+    matches!(parts.next(), Some("episode"))
+        && parts.next().and_then(|part| part.parse::<u64>().ok()) == video["season"].as_u64()
+        && parts.next().and_then(|part| part.parse::<u64>().ok()) == video["episode"].as_u64()
+        && parts.next().is_none()
+}
+
+fn job_presentation(
+    meta: &Value,
+    video: Option<&Value>,
+    context: &ProjectionContext,
+) -> Result<Value, (StatusCode, &'static str)> {
+    let name = meta
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
+    let mut out = json!({"name":name,"displayLocale":context.interface_locale});
+    let artwork = fields(
+        meta,
+        &[("poster", "poster"), ("background", "background"), ("logo", "logo"), ("banner", "banner")],
+    );
+    if !artwork.is_empty() {
+        out["artwork"] = Value::Object(artwork);
+    }
+    if let Some(video) = video {
+        if let Some(title) = video.get("title").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+            out["videoTitle"] = json!(title);
+        }
+        for key in ["season", "episode"] {
+            if let Some(value) = video.get(key).and_then(Value::as_u64) {
+                out[key] = json!(value);
+            }
+        }
+        if out.get("artwork").is_none() {
+            if let Some(thumbnail) = video.get("thumbnail").and_then(Value::as_str) {
+                out["artwork"] = json!({"poster":thumbnail});
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn video_in_group(video: &Value, group: &Value) -> bool {
+    if video.get("group") == Some(group) || video.get("groupIdentity") == Some(group) {
+        return true;
+    }
+    let Some(group_id) = group.get("id").and_then(Value::as_str) else { return false };
+    if video.get("groupId").and_then(Value::as_str) == Some(group_id) {
+        return true;
+    }
+    let Some(season) = video.get("season").and_then(Value::as_u64) else { return false };
+    group_id == format!("season:{season}") || group_id.ends_with(&format!(":season:{season}"))
+}
+
+async fn job_content_ref(
+    reader: &dyn Reader,
+    hearth: &Hearth,
+    config: &str,
+    addon: &ReadAddon,
+    manifest: &Value,
+    resource: (&str, &str),
+    video: &Value,
+) -> Option<String> {
+    let (ty, video_id) = resource;
+    let mut streams = video["streams"].as_array().cloned().unwrap_or_default();
+    if streams.is_empty() && resource_allowed(manifest, "stream", ty, Some(video_id)).is_ok() {
+        streams = reader.get(addon, &["stream", ty, video_id], &[]).await?["streams"].as_array()?.clone();
+    }
+    streams.into_iter().find_map(|stream| {
+        let reference = stream["denSource"]["contentRef"].as_str()?;
+        hearth.scout.as_ref()?.open_content_ref(config, reference).is_some().then(|| reference.to_owned())
+    })
+}
+
 pub(crate) async fn resolve_playback_source(
     hearth: &Hearth,
     config: &str,
@@ -1421,11 +1672,15 @@ mod tests {
     fn fixture_manifest() -> Value {
         json!({
             "id":"org.example.stock","version":"2.4.0","name":"Stock Addon","description":"Original",
-            "types":["series"],"idPrefixes":["stock:"],
-            "resources":["catalog",{"name":"meta","types":["series"],"idPrefixes":["stock:"]},{"name":"stream","types":["series"]},"subtitles",{"name":"calendar-sync","types":["series"]}],
+            "types":["series","movie"],"idPrefixes":["stock:","tmdb:"],
+            "resources":["catalog",{"name":"meta","types":["series","movie"],"idPrefixes":["stock:","tmdb:"]},{"name":"stream","types":["series","movie"]},"subtitles",{"name":"calendar-sync","types":["series"]}],
             "catalogs":[{"type":"series","id":"originals","name":"Original series","extra":[{"name":"search"},{"name":"skip"},{"name":"country","isRequired":true}]}],
             "behaviorHints":{"configurable":true,"configurationRequired":true},
-            "config":[{"key":"token","type":"password","title":"Token","required":true}]
+            "config":[{"key":"token","type":"password","title":"Token","required":true}],
+            "jobVideos":[
+                {"id":"stock:jobs:s1e1","title":"Pilot","season":1,"episode":1,"groupId":"stock:jobs:season:1"},
+                {"id":"stock:jobs:s1e2","title":"Still Water","season":1,"episode":2,"groupId":"stock:jobs:season:1","available":false}
+            ]
         })
     }
 
@@ -1434,7 +1689,7 @@ mod tests {
         let manifest = fixture_manifest();
         let projected = project_manifest(&addon(), &manifest, &owner_context("en-US"));
         assert_eq!(projected["authority"], AUTHORITY);
-        assert_eq!(projected["resources"][0]["idPrefixes"], json!(["stock:"]));
+        assert_eq!(projected["resources"][0]["idPrefixes"], json!(["stock:", "tmdb:"]));
         assert_eq!(projected["resources"][4]["support"], "declared");
         assert_eq!(projected["catalogs"][0]["extras"][2], json!({"name":"country","required":true}));
         assert!(projected["configuration"]["fields"][0].get("choices").is_none());
@@ -1634,6 +1889,25 @@ mod tests {
         )
     }
 
+    fn fixture_managed_episode_ref(episode: i64) -> String {
+        fixture_managed_episode_ref_at(1, episode)
+    }
+
+    fn fixture_managed_episode_ref_at(season: i64, episode: i64) -> String {
+        let body = json!({
+            "v":1,
+            "c":den_scout::util::key_hash(&fixture_managed_segment()),
+            "k":"series",
+            "i":"tt0000999",
+            "s":season,
+            "e":episode
+        });
+        format!(
+            "content_{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+        )
+    }
+
     fn fixture_managed_stream() -> Value {
         json!({
             "name":"Managed source",
@@ -1674,6 +1948,23 @@ mod tests {
                     "behaviorHints":{"defaultVideoId":"stock:shared:live","isLive":true,"hasScheduledVideos":true},
                     "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
                 }})),
+                "meta/series/stock:jobs" => Some(json!({"meta":{
+                    "id":"stock:jobs","type":"series","name":"Harbor Lights","minimumAge":16,
+                    "poster":"https://images.invalid/harbor.jpg",
+                    "localized":{"es-UY":{"name":"Luces del puerto"}},
+                    "videos":self.manifest.lock().unwrap()["jobVideos"].clone()
+                }})),
+                "meta/series/tmdb:1399" => Some(json!({"meta":{
+                    "id":"tmdb:1399","type":"series","name":"Rebecka Martinsson","minimumAge":12,
+                    "videos":[
+                        {"id":"tmdb:1399:2:1","title":"Episode 1","season":2,"episode":1},
+                        {"id":"tmdb:1399:2:2","title":"Episode 2","season":2,"episode":2,"available":false}
+                    ]
+                }})),
+                "meta/series/stock:default" => Some(json!({"meta":{
+                    "id":"stock:default","type":"series","name":"One-off special",
+                    "behaviorHints":{"defaultVideoId":"stock:default:only"}
+                }})),
                 "meta/series/stock:retained-locator"
                     if arguments.iter().any(|pair| pair == &("edition".into(), "director".into())) =>
                 {
@@ -1696,6 +1987,45 @@ mod tests {
                     "localized":{"en-US":{"name":"Localized trailer"}}
                 }]})),
                 "stream/series/stock:managed" => Some(json!({"streams":[fixture_managed_stream()]})),
+                "stream/series/stock:jobs:s1e1" => Some(json!({"streams":[{
+                    "name":"Managed episode","denSource":{
+                        "sourceOptionId":"src_jobs_s1e1","contentRef":fixture_managed_episode_ref(1),
+                        "readiness":"ready","actions":["play"]
+                    }
+                }]})),
+                "stream/series/stock:jobs:s1e2" | "stream/series/stock:jobs:s1e3" => {
+                    let episode =
+                        path.rsplit_once("s1e").and_then(|(_, episode)| episode.parse::<i64>().ok())?;
+                    let available = self.manifest.lock().unwrap()["jobVideos"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|video| video["id"] == format!("stock:jobs:s1e{episode}"))
+                        .and_then(|video| video["available"].as_bool())
+                        .unwrap_or(false);
+                    Some(if available {
+                        json!({"streams":[{"name":"Managed episode","denSource":{
+                            "sourceOptionId":format!("src_jobs_s1e{episode}"),
+                            "contentRef":fixture_managed_episode_ref(episode),
+                            "readiness":"ready","actions":["play"]
+                        }}]})
+                    } else {
+                        json!({"streams":[]})
+                    })
+                }
+                "stream/series/tmdb:1399:2:1" => Some(json!({"streams":[{
+                    "name":"Managed episode","denSource":{
+                        "sourceOptionId":"src_tmdb_s2e1","contentRef":fixture_managed_episode_ref_at(2, 1),
+                        "readiness":"ready","actions":["play"]
+                    }
+                }]})),
+                "stream/series/tmdb:1399:2:2" => Some(json!({"streams":[]})),
+                "stream/series/stock:default:only" => Some(json!({"streams":[{
+                    "name":"Managed special","denSource":{
+                        "sourceOptionId":"src_default","contentRef":fixture_managed_episode_ref(1),
+                        "readiness":"ready","actions":["play"]
+                    }
+                }]})),
                 "stream/series/stock:recovering" if occurrence == 2 => None,
                 "stream/series/stock:recovering" => Some(json!({"streams":[fixture_managed_stream()]})),
                 "stream/series/stock:transition" => Some(json!({"streams":[{
@@ -1841,6 +2171,412 @@ mod tests {
         let status = response.status();
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn routed_jobs(
+        hearth: &Arc<Hearth>,
+        segment: &str,
+        fixture: Arc<Fixture>,
+        locale: &str,
+        method: &str,
+        path: &str,
+        operation_body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut operation = json!({"method":method,"path":path});
+        if let Some(body) = operation_body {
+            operation["body"] = body;
+        }
+        let body = json!({
+            "personal":segment,
+            "host":{},
+            "projectionContext":projection(locale, None, "allow", json!([])),
+            "request":operation
+        });
+        let reader: Arc<dyn Reader> = fixture;
+        let request = Request::post("/den/_guest")
+            .header("content-type", "application/json")
+            .header("x-den-edge-secret", "edge-secret")
+            .header("x-den-owner", "grant:deadbeef")
+            .header("x-den-client", "native")
+            .header("x-den-client-generation", "1")
+            .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::handle(hearth.clone(), None, false, request).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn jobs_resolve_neutral_tmdb_season_without_client_identity_translation() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":"tmdb","type":"tv","id":"1399"});
+        let group = json!({"content":content,"id":"season:2"});
+        let (status, resolved) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"season","content":content,"group":group})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resolved}");
+        assert_eq!(resolved["descriptor"]["content"], content);
+        assert_eq!(resolved["descriptor"]["group"], group);
+
+        let (status, started) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-tmdb-season","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"season","target":resolved["target"],"requestedAt":1}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(started["jobIds"].as_array().unwrap().len(), 2);
+        let (_, request) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture,
+            "en-US",
+            "GET",
+            &format!("/jobs/requests/{}", started["requestId"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        let video_ids = request["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["video"]["id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(video_ids, vec!["episode:2:1", "episode:2:2"]);
+        assert!(request["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|target| { target["content"]["namespace"] == "tmdb" }));
+    }
+
+    #[tokio::test]
+    async fn jobs_resolve_exact_default_video_when_metadata_has_no_videos_array() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:default"});
+        let video = json!({"content":content,"id":"stock:default:only"});
+        let (status, resolved) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":video})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resolved}");
+        assert_eq!(resolved["descriptor"]["video"], video);
+        assert!(fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "stream/series/stock:default:only"));
+    }
+
+    #[tokio::test]
+    async fn jobs_repeat_resolution_reconciles_existing_wanted_job_without_second_start() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:jobs"});
+        let video = json!({"content":content,"id":"stock:jobs:s1e2"});
+        let (_, first) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":video})),
+        )
+        .await;
+        let (_, started) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-later-source","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"episode","target":first["target"],"requestedAt":1}
+            })),
+        )
+        .await;
+        let job_id = started["jobIds"][0].as_str().unwrap().to_owned();
+        assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("wanted"));
+        fixture.manifest.lock().unwrap()["jobVideos"][1]["available"] = json!(true);
+
+        let (status, repeated) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture,
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":video})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{repeated}");
+        assert_eq!(repeated["target"], first["target"]);
+        assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+        assert!(hearth.jobs.has_execution_for_test(&job_id));
+    }
+
+    #[tokio::test]
+    async fn jobs_resolve_empty_sources_catalogs_and_read_neutral_durable_targets() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:jobs"});
+        let episode = json!({"content":content,"id":"stock:jobs:s1e2"});
+        let group = json!({"content":content,"id":"stock:jobs:season:1"});
+        let policy_reader: Arc<dyn Reader> = fixture.clone();
+        let denied = resolve_job_target(
+            &hearth,
+            &segment,
+            &json!({"kind":"episode","content":content,"video":episode}),
+            &kid_context(&[]),
+            Some(&TestReader(policy_reader)),
+        )
+        .await;
+        assert!(matches!(denied, Err((StatusCode::NOT_FOUND, "content_not_available"))));
+
+        let (status, first) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":episode})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["descriptor"]["videoTitle"], "Still Water");
+        let episode_target = first["target"].clone();
+
+        let (status, localized) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "es-UY",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":episode})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{localized}");
+        assert_eq!(localized["target"], episode_target, "locale cannot re-key the target");
+        assert_eq!(localized["descriptor"]["name"], "Luces del puerto");
+        assert_eq!(localized["descriptor"]["displayLocale"], "es-UY");
+
+        let (status, unregistered) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-unregistered","cutoverId":"test-cutover","type":"start",
+                "arguments":{
+                    "kind":"episode",
+                    "target":{"kind":"episode","ref":"target_unknown"},
+                    "requestedAt":1
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{unregistered}");
+        assert_eq!(unregistered["error"], "target_not_registered");
+
+        let (status, season) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"season","content":content,"group":group})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{season}");
+        let season_target = season["target"].clone();
+
+        let (status, empty_start) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-empty-episode","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"episode","target":episode_target,"requestedAt":1}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{empty_start}");
+        let empty_job = empty_start["jobIds"][0].clone();
+
+        let (status, season_start) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-season","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"season","target":season_target,"requestedAt":2}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{season_start}");
+        assert_eq!(season_start["jobIds"].as_array().unwrap().len(), 2);
+        let season_request = season_start["requestId"].as_str().unwrap().to_owned();
+
+        fixture.manifest.lock().unwrap()["jobVideos"].as_array_mut().unwrap().push(json!({
+            "id":"stock:jobs:s1e3","title":"Low Tide","season":1,"episode":3,
+            "groupId":"stock:jobs:season:1","available":false
+        }));
+        let (status, repeated_season) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"season","content":content,"group":group})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{repeated_season}");
+        assert_eq!(repeated_season["target"], season_target);
+
+        let (_, request_read) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "GET",
+            &format!("/jobs/requests/{season_request}"),
+            None,
+        )
+        .await;
+        assert_eq!(request_read["records"]["jobs"].as_array().unwrap().len(), 3, "{request_read}");
+        assert_eq!(request_read["targets"].as_array().unwrap().len(), 4, "{request_read}");
+
+        fixture.manifest.lock().unwrap()["jobVideos"][2]["available"] = json!(true);
+        let (status, reconciled_season) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"season","content":content,"group":group})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reconciled_season}");
+        let (_, reconciled_request) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "GET",
+            &format!("/jobs/requests/{season_request}"),
+            None,
+        )
+        .await;
+        let episode_three = reconciled_request["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["video"]["id"] == "stock:jobs:s1e3")
+            .unwrap()["target"]["ref"]
+            .as_str()
+            .unwrap();
+        assert!(reconciled_request["records"]["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| { job["target"]["ref"] == episode_three && job["state"] == "queued" }));
+        assert_eq!(reconciled_request["records"]["references"].as_array().unwrap().len(), 3);
+
+        let (_, job_read) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "GET",
+            &format!("/jobs/jobs/{}", empty_job.as_str().unwrap()),
+            None,
+        )
+        .await;
+        assert_eq!(job_read["records"]["jobs"][0]["state"], "wanted", "{job_read}");
+        assert_eq!(job_read["targets"].as_array().unwrap().len(), 2, "{job_read}");
+
+        let (_, command_read) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "GET",
+            "/jobs/commands/jobs-empty-episode",
+            None,
+        )
+        .await;
+        assert_eq!(command_read["targets"].as_array().unwrap().len(), 1, "{command_read}");
+        assert_eq!(command_read["requestId"], empty_start["requestId"]);
+
+        let (_, list) = routed_jobs(&hearth, &segment, fixture, "en-US", "GET", "/jobs", None).await;
+        assert_eq!(list["denJobs"]["targetResolution"], 1);
+        assert!(list["targets"].as_array().unwrap().len() >= 4, "{list}");
+        let public = serde_json::to_string(&list).unwrap();
+        for forbidden in [
+            "provider",
+            "release",
+            "cache",
+            "ticket",
+            "polling",
+            "ranking",
+            "migrationReceipts",
+            "providerHandoffs",
+        ] {
+            assert!(!public.contains(forbidden), "public jobs read leaked {forbidden}: {public}");
+        }
     }
 
     async fn routed_playback(

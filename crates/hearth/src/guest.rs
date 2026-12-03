@@ -155,7 +155,7 @@ where
         let Some((config, _)) = opened.personal.as_ref() else {
             return refused(StatusCode::BAD_REQUEST);
         };
-        let Some(context) = projection_context else {
+        let Some(context) = projection_context.clone() else {
             return refused(StatusCode::BAD_REQUEST);
         };
         request.headers_mut().insert(
@@ -179,6 +179,14 @@ where
             .or_else(|| opened.host.den.as_ref().filter(|(_, install)| install.members.contains(&"scout")))
             .map(|(segment, _)| segment.as_str());
         let Some(config) = config else { return refused(StatusCode::BAD_REQUEST) };
+        if let Some(context) = projection_context {
+            request.headers_mut().insert(
+                "x-den-interface-locale",
+                HeaderValue::from_str(&context.interface_locale)
+                    .expect("validated interface locale is a header value"),
+            );
+            request.extensions_mut().insert(context);
+        }
         let rest = path.strip_prefix("/jobs").filter(|rest| !rest.is_empty()).unwrap_or("/");
         jobs::handle(hearth, config, rest, request).await
     } else if let crate::den::Route::Sidecar(token, track) = crate::den::route(&path) {
@@ -308,6 +316,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
             matches!(method, Method::GET | Method::POST | Method::PUT | Method::OPTIONS)
         }
         "/jobs" => matches!(method, Method::GET | Method::POST | Method::OPTIONS),
+        "/jobs/targets/resolve" => matches!(method, Method::POST | Method::OPTIONS),
         path if path.starts_with("/jobs/") => matches!(method, Method::GET | Method::HEAD),
         "/availability" => method == Method::POST,
         path if path.starts_with("/stream/") => matches!(method, Method::GET | Method::HEAD),

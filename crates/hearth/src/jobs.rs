@@ -40,6 +40,8 @@ struct State {
     content_associations: HashMap<String, ContentAssociation>,
     scheduler_cursor: Option<String>,
     playback_owners: HashMap<String, Vec<String>>,
+    target_keys: HashMap<String, String>,
+    targets: HashMap<String, TargetRegistration>,
     season_catalogs: HashMap<String, SeasonCatalog>,
     season_catalog_replays: HashMap<String, StoredCatalogUpdate>,
 }
@@ -83,9 +85,25 @@ struct ContentAssociation {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct TargetRegistration {
+    authority: String,
+    config: String,
+    kind: String,
+    content: Value,
+    identity: Value,
+    presentations: HashMap<String, Value>,
+    presentation: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_ref: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SeasonCatalog {
     revision: String,
     config: String,
+    #[serde(default)]
+    authority: String,
     episodes: Vec<SeasonEpisode>,
 }
 
@@ -177,6 +195,36 @@ impl Jobs {
         self.lock().marker = Some(json!({
             "cutoverId":"test-cutover","phase":value,"minimumClientGeneration":1
         }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_target_for_test(
+        &self,
+        authority: &str,
+        config: &str,
+        kind: &str,
+        target_ref: &str,
+    ) {
+        let mut state = self.lock().clone();
+        let content = json!({"namespace":"test","type":kind,"id":target_ref});
+        let identity = json!({"content":content,"id":target_ref});
+        state.targets.entry(target_ref.to_owned()).or_insert(TargetRegistration {
+            authority: authority.to_owned(),
+            config: config.to_owned(),
+            kind: kind.to_owned(),
+            content,
+            identity,
+            presentations: HashMap::from([(
+                "und".to_owned(),
+                json!({"name":"Saved title","displayLocale":"und"}),
+            )]),
+            presentation: json!({"name":"Saved title","displayLocale":"und"}),
+            content_ref: (kind != "season").then(|| target_ref.to_owned()),
+        });
+        if let Some(catalog) = state.season_catalogs.get_mut(target_ref) {
+            catalog.authority = authority.to_owned();
+        }
+        *self.lock() = state;
     }
 
     #[cfg(test)]
@@ -333,6 +381,31 @@ impl Jobs {
         if !owners.iter().any(|known| known == owner) {
             owners.push(owner.to_owned());
         }
+        state.targets.entry(content_ref.to_owned()).or_insert_with(|| {
+            let kind = if content.1.is_some() { "episode" } else { "film" };
+            let content_identity = json!({
+                "namespace":"imdb",
+                "type":if content.1.is_some() { "series" } else { "movie" },
+                "id":content.0,
+            });
+            let video_id = match (content.1, content.2) {
+                (Some(season), Some(episode)) => format!("episode:{season}:{episode}"),
+                _ => "movie".to_owned(),
+            };
+            TargetRegistration {
+                authority: config.to_owned(),
+                config: config.to_owned(),
+                kind: kind.to_owned(),
+                content: content_identity.clone(),
+                identity: json!({"content":content_identity,"id":video_id}),
+                presentations: HashMap::from([(
+                    "und".to_owned(),
+                    json!({"name":"Saved title","displayLocale":"und"}),
+                )]),
+                presentation: json!({"name":"Saved title","displayLocale":"und"}),
+                content_ref: Some(content_ref.to_owned()),
+            }
+        });
         self.commit(state).ok()?;
         Some(job_id)
     }
@@ -388,10 +461,42 @@ fn advertisement(state: &State) -> Value {
     let marker = state.marker.as_ref();
     json!({
         "version":1,
+        "targetResolution":1,
         "minimumClientGeneration":marker.and_then(|m| m["minimumClientGeneration"].as_u64()).unwrap_or(MINIMUM_CLIENT_GENERATION),
         "cutoverId":marker.and_then(|m| m["cutoverId"].as_str()),
         "phase":phase(state),
     })
+}
+
+impl TargetRegistration {
+    fn descriptor(&self, locale: Option<&str>) -> Value {
+        let mut presentation =
+            locale.and_then(|locale| self.presentations.get(locale)).unwrap_or(&self.presentation).clone();
+        if let Some(locale) = locale {
+            presentation["displayLocale"] = json!(locale);
+        }
+        let mut descriptor = json!({
+            "target":{"kind":self.kind,"ref":Value::Null},
+            "content":self.content,
+        });
+        let identity_key = if self.kind == "season" { "group" } else { "video" };
+        descriptor[identity_key] = self.identity.clone();
+        if let Some(object) = presentation.as_object() {
+            descriptor.as_object_mut().expect("descriptor object").extend(object.clone());
+        }
+        descriptor
+    }
+}
+
+fn descriptor(state: &State, target_ref: &str, locale: Option<&str>) -> Option<Value> {
+    let registration = state.targets.get(target_ref)?;
+    let mut descriptor = registration.descriptor(locale);
+    descriptor["target"]["ref"] = json!(target_ref);
+    Some(descriptor)
+}
+
+fn target_key(authority: &str, request: &Value) -> String {
+    format!("{authority}\n{}", serde_json::to_string(request).expect("validated target request serializes"))
 }
 
 fn actions(state: &str) -> Value {
@@ -517,6 +622,75 @@ fn valid_target_ref(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TARGET_REF && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+fn valid_identity(value: &Value, content: Option<&Value>) -> bool {
+    let Some(object) = value.as_object() else { return false };
+    if let Some(content) = content {
+        object.len() == 2
+            && object.get("content") == Some(content)
+            && object.get("id").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && id.len() <= 512)
+    } else {
+        object.len() == 3
+            && object
+                .get("namespace")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty() && value.len() <= 64)
+            && object
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty() && value.len() <= 64)
+            && object
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty() && value.len() <= 512)
+    }
+}
+
+fn valid_resolution(value: &Value) -> bool {
+    let Some(object) = value.as_object() else { return false };
+    let Some(kind @ ("film" | "episode" | "season")) = object.get("kind").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(content) = object.get("content") else { return false };
+    let identity = if kind == "season" { "group" } else { "video" };
+    object.len() == 3
+        && object.contains_key(identity)
+        && valid_identity(content, None)
+        && valid_identity(&object[identity], Some(content))
+}
+
+fn valid_presentation(value: &Value) -> bool {
+    const FIELDS: [&str; 6] = ["name", "videoTitle", "season", "episode", "artwork", "displayLocale"];
+    let Some(object) = value.as_object() else { return false };
+    if !object.contains_key("name")
+        || !object.contains_key("displayLocale")
+        || object.keys().any(|key| !FIELDS.contains(&key.as_str()))
+    {
+        return false;
+    }
+    if ["name", "videoTitle", "displayLocale"].into_iter().any(|key| {
+        object
+            .get(key)
+            .is_some_and(|value| value.as_str().is_none_or(|text| text.is_empty() || text.len() > 4096))
+    }) {
+        return false;
+    }
+    if ["season", "episode"]
+        .into_iter()
+        .any(|key| object.get(key).is_some_and(|value| value.as_u64().is_none()))
+    {
+        return false;
+    }
+    object.get("artwork").is_none_or(|artwork| {
+        artwork.as_object().is_some_and(|artwork| {
+            !artwork.is_empty()
+                && artwork.iter().all(|(key, value)| {
+                    !key.is_empty()
+                        && value.as_str().is_some_and(|text| !text.is_empty() && text.len() <= 4096)
+                })
+        })
+    })
+}
+
 fn now_ms() -> i64 {
     wanted::now_ms()
 }
@@ -594,7 +768,9 @@ where
         );
         response.headers_mut().insert(
             "access-control-allow-headers",
-            hyper::header::HeaderValue::from_static("content-type, x-den-client, x-den-client-generation"),
+            hyper::header::HeaderValue::from_static(
+                "content-type, x-den-client, x-den-client-generation, x-den-interface-locale",
+            ),
         );
         return response;
     }
@@ -603,20 +779,51 @@ where
         _ => return error(StatusCode::BAD_REQUEST, "bad_config"),
     };
     let mutation = req.method() == Method::POST;
+    let route = if path == "/targets/resolve" { "target_resolve" } else { "jobs" };
     let snapshot = hearth.jobs.lock().clone();
-    if let Err(response) = gate(&snapshot, req.headers(), mutation, "jobs") {
+    if let Err(response) = gate(&snapshot, req.headers(), mutation, route) {
         return *response;
     }
     if phase(&snapshot) == "legacy" {
         return den_http::not_found();
     }
-    if phase(&snapshot) == "freezing" {
-        let mut graph = Jobs::graph(&snapshot);
-        graph["jobs"].as_array_mut().into_iter().flatten().for_each(|job| job["actions"] = json!([]));
-        return json_response(StatusCode::OK, json!({"denJobs":advertisement(&snapshot),"records":graph}));
-    }
+    let context = req.extensions().get::<crate::read::ProjectionContext>().cloned();
+    #[cfg(test)]
+    let reader = req.extensions().get::<crate::read::TestReader>().cloned();
     match *req.method() {
-        Method::GET | Method::HEAD => read(&snapshot, path),
+        Method::GET | Method::HEAD => read(
+            &snapshot,
+            path,
+            context.as_ref().map(|context| context.interface_locale.as_str()),
+            phase(&snapshot) == "freezing",
+        ),
+        Method::POST if path == "/targets/resolve" => {
+            let Some(context) = context else {
+                return error(StatusCode::BAD_REQUEST, "projection_context_required");
+            };
+            let Some(authority) = install.iid.as_deref() else {
+                return error(StatusCode::BAD_REQUEST, "bad_config");
+            };
+            if !json_content_type(req.headers()) {
+                return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+            }
+            let Some(bytes) = body(req.into_body(), MAX_COMMAND).await else {
+                return error(StatusCode::BAD_REQUEST, "bad_target_resolution");
+            };
+            let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+                return error(StatusCode::BAD_REQUEST, "bad_target_resolution");
+            };
+            resolve_target(
+                hearth,
+                config,
+                authority,
+                &context,
+                payload,
+                #[cfg(test)]
+                reader.as_ref(),
+            )
+            .await
+        }
         Method::POST if path == "/" => {
             if !json_content_type(req.headers()) {
                 return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
@@ -633,23 +840,32 @@ where
     }
 }
 
-fn read(state: &State, path: &str) -> Response<Body> {
+fn read(state: &State, path: &str, locale: Option<&str>, freezing: bool) -> Response<Body> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').filter(|part| !part.is_empty()).collect();
     let selected = match segments.as_slice() {
-        [] => Some(json!({"records":Jobs::graph(state)})),
-        ["commands", id] => state.commands.get(*id).map(|stored| stored.result.clone()),
-        ["requests", id] => state.requests.iter().find(|record| record["requestId"] == **id).cloned(),
-        ["jobs", id] => state.jobs.iter().find(|record| record["jobId"] == **id).cloned(),
+        [] => Some((json!({}), Jobs::graph(state))),
+        ["commands", id] => state.commands.get(*id).map(|stored| {
+            let records = command_records(state, &stored.result);
+            (stored.result.clone(), records)
+        }),
+        ["requests", id] => request_records(state, id).map(|records| (json!({}), records)),
+        ["jobs", id] => job_records(state, id).map(|records| (json!({}), records)),
         _ => return den_http::not_found(),
     };
     match selected {
-        Some(mut value) => {
-            if segments.is_empty() {
-                let Ok(projected) = den_sync::jobs_project(&value["records"]) else {
-                    return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid_job_store");
-                };
-                value["records"] = projected;
+        Some((mut value, records)) => {
+            let Ok(mut projected) = den_sync::jobs_project(&records) else {
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid_job_store");
+            };
+            if freezing {
+                projected["jobs"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .for_each(|job| job["actions"] = json!([]));
             }
+            value["records"] = projected;
+            value["targets"] = Value::Array(read_targets(state, &value["records"], locale));
             value["denJobs"] = advertisement(state);
             json_response(StatusCode::OK, value)
         }
@@ -657,10 +873,306 @@ fn read(state: &State, path: &str) -> Response<Body> {
     }
 }
 
+fn request_records(state: &State, request_id: &str) -> Option<Value> {
+    let request = state.requests.iter().find(|record| record["requestId"] == request_id)?.clone();
+    let references = state
+        .references
+        .iter()
+        .filter(|record| record["requestId"] == request_id)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut jobs = Vec::new();
+    for reference in &references {
+        if let Some(job) = (|| {
+            let id = reference["jobId"].as_str()?;
+            state.jobs.iter().find(|job| job["jobId"] == id).cloned()
+        })() {
+            if !jobs.iter().any(|known: &Value| known["jobId"] == job["jobId"]) {
+                jobs.push(job);
+            }
+        }
+    }
+    Some(json!({"requests":[request],"references":references,"jobs":jobs}))
+}
+
+fn job_records(state: &State, job_id: &str) -> Option<Value> {
+    let job = state.jobs.iter().find(|record| record["jobId"] == job_id)?.clone();
+    let references =
+        state.references.iter().filter(|record| record["jobId"] == job_id).cloned().collect::<Vec<_>>();
+    let mut requests = Vec::new();
+    for reference in &references {
+        if let Some(request) = (|| {
+            let id = reference["requestId"].as_str()?;
+            state.requests.iter().find(|request| request["requestId"] == id).cloned()
+        })() {
+            if !requests.iter().any(|known: &Value| known["requestId"] == request["requestId"]) {
+                requests.push(request);
+            }
+        }
+    }
+    Some(json!({"requests":requests,"references":references,"jobs":[job]}))
+}
+
+fn command_records(state: &State, result: &Value) -> Value {
+    if let Some(request_id) = result.get("requestId").and_then(Value::as_str) {
+        return request_records(state, request_id)
+            .unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
+    }
+    if let Some(job_id) = result.get("jobId").and_then(Value::as_str) {
+        return job_records(state, job_id)
+            .unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
+    }
+    if let Some(job_id) = result.get("job").and_then(|job| job.get("jobId")).and_then(Value::as_str) {
+        return job_records(state, job_id)
+            .unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
+    }
+    let mut reference_ids = Vec::new();
+    for key in ["referenceIds", "cancelledReferenceIds"] {
+        reference_ids.extend(result[key].as_array().into_iter().flatten().filter_map(Value::as_str));
+    }
+    let references = state
+        .references
+        .iter()
+        .filter(|reference| reference["referenceId"].as_str().is_some_and(|id| reference_ids.contains(&id)))
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut requests = Vec::new();
+    let mut jobs = Vec::new();
+    for reference in &references {
+        if let Some(id) = reference["requestId"].as_str() {
+            if !requests.iter().any(|request: &Value| request["requestId"] == id) {
+                if let Some(request) = state.requests.iter().find(|request| request["requestId"] == id) {
+                    requests.push(request.clone());
+                }
+            }
+        }
+        if let Some(id) = reference["jobId"].as_str() {
+            if !jobs.iter().any(|job: &Value| job["jobId"] == id) {
+                if let Some(job) = state.jobs.iter().find(|job| job["jobId"] == id) {
+                    jobs.push(job.clone());
+                }
+            }
+        }
+    }
+    json!({"requests":requests,"references":references,"jobs":jobs})
+}
+
+fn read_targets(state: &State, records: &Value, locale: Option<&str>) -> Vec<Value> {
+    let mut refs = Vec::new();
+    for key in ["requests", "jobs"] {
+        for record in records[key].as_array().into_iter().flatten() {
+            let Some(target_ref) = record["target"]["ref"].as_str() else { continue };
+            if !refs.iter().any(|known| known == target_ref) {
+                refs.push(target_ref.to_owned());
+            }
+        }
+    }
+    refs.into_iter().filter_map(|target_ref| descriptor(state, &target_ref, locale)).collect()
+}
+
+async fn resolve_target(
+    hearth: &Arc<Hearth>,
+    config: &str,
+    authority: &str,
+    context: &crate::read::ProjectionContext,
+    request: Value,
+    #[cfg(test)] reader: Option<&crate::read::TestReader>,
+) -> Response<Body> {
+    if !valid_resolution(&request) {
+        return error(StatusCode::BAD_REQUEST, "bad_target_resolution");
+    }
+    let discovery = match crate::read::resolve_job_target(
+        hearth,
+        config,
+        &request,
+        context,
+        #[cfg(test)]
+        reader,
+    )
+    .await
+    {
+        Ok(discovery) => discovery,
+        Err((status, code)) => return error(status, code),
+    };
+    let kind = request["kind"].as_str().expect("validated kind");
+    let locale = context.interface_locale.as_str();
+    let key = target_key(authority, &request);
+    let mut state = hearth.jobs.lock().clone();
+    let target_ref = state.target_keys.get(&key).cloned().unwrap_or_else(|| opaque_id("target"));
+    state.target_keys.insert(key, target_ref.clone());
+    let identity_key = if kind == "season" { "group" } else { "video" };
+    let presentation = if kind == "season" {
+        discovery.presentation.clone()
+    } else {
+        discovery
+            .videos
+            .first()
+            .map(|video| video.presentation.clone())
+            .unwrap_or_else(|| discovery.presentation.clone())
+    };
+    if !valid_presentation(&presentation) {
+        return error(StatusCode::BAD_GATEWAY, "bad_addon_response");
+    }
+    upsert_target(
+        &mut state,
+        &target_ref,
+        TargetRegistration {
+            authority: authority.to_owned(),
+            config: config.to_owned(),
+            kind: kind.to_owned(),
+            content: request["content"].clone(),
+            identity: request[identity_key].clone(),
+            presentations: HashMap::from([(locale.to_owned(), presentation.clone())]),
+            presentation,
+            content_ref: (kind != "season")
+                .then(|| discovery.videos.first().and_then(|video| video.content_ref.clone()))
+                .flatten(),
+        },
+    );
+    reconcile_registered_target(hearth, &mut state, &target_ref, now_ms());
+    if kind == "season" {
+        let mut episodes = Vec::with_capacity(discovery.videos.len());
+        for video in discovery.videos {
+            if !valid_presentation(&video.presentation) {
+                return error(StatusCode::BAD_GATEWAY, "bad_addon_response");
+            }
+            let child_request = json!({
+                "kind":"episode",
+                "content":request["content"],
+                "video":video.video,
+            });
+            let child_key = target_key(authority, &child_request);
+            let child_ref = state.target_keys.get(&child_key).cloned().unwrap_or_else(|| opaque_id("target"));
+            state.target_keys.insert(child_key, child_ref.clone());
+            let available = video.content_ref.is_some();
+            upsert_target(
+                &mut state,
+                &child_ref,
+                TargetRegistration {
+                    authority: authority.to_owned(),
+                    config: config.to_owned(),
+                    kind: "episode".to_owned(),
+                    content: request["content"].clone(),
+                    identity: video.video,
+                    presentations: HashMap::from([(locale.to_owned(), video.presentation.clone())]),
+                    presentation: video.presentation,
+                    content_ref: video.content_ref,
+                },
+            );
+            reconcile_registered_target(hearth, &mut state, &child_ref, now_ms());
+            episodes.push(SeasonEpisode {
+                target_ref: child_ref,
+                availability: if available { "executable" } else { "wanted" }.to_owned(),
+            });
+        }
+        install_resolved_catalog(
+            hearth,
+            &mut state,
+            &target_ref,
+            authority,
+            config,
+            discovery.revision,
+            episodes,
+        );
+    }
+    let response_descriptor = descriptor(&state, &target_ref, Some(locale)).expect("registered descriptor");
+    if hearth.jobs.commit(state).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "jobs_not_durable");
+    }
+    json_response(
+        StatusCode::OK,
+        json!({"target":{"kind":kind,"ref":target_ref},"descriptor":response_descriptor}),
+    )
+}
+
+fn upsert_target(state: &mut State, target_ref: &str, mut candidate: TargetRegistration) {
+    if let Some(current) = state.targets.get(target_ref) {
+        let mut presentations = current.presentations.clone();
+        presentations.extend(candidate.presentations.clone());
+        candidate.presentations = presentations;
+    }
+    state.targets.insert(target_ref.to_owned(), candidate);
+}
+
+/// A repeated authoritative resolve is also the durable reconciliation pass for prior wanted intent. When a
+/// managed source appears later, the existing job adopts it in place; the client does not allocate another request
+/// or start command and season references keep pointing at the same job.
+fn reconcile_registered_target(hearth: &Hearth, state: &mut State, target_ref: &str, at: i64) {
+    let Some(registration) = state.targets.get(target_ref).cloned() else { return };
+    let Some(content_ref) = registration.content_ref.as_deref() else { return };
+    let Some(content) =
+        hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(&registration.config, content_ref))
+    else {
+        return;
+    };
+    let jobs = state
+        .jobs
+        .iter_mut()
+        .filter(|job| job["target"]["ref"] == target_ref && job["state"] == "wanted")
+        .filter_map(|job| {
+            set_job_state(job, "queued", at);
+            Some((job["jobId"].as_str()?.to_owned(), job["attempt"].as_u64().unwrap_or(1)))
+        })
+        .collect::<Vec<_>>();
+    for (job_id, attempt) in jobs {
+        state.execution.entry(job_id.clone()).or_insert_with(|| {
+            let mut run = execution(&registration.config, &content, content_ref, at);
+            run.operation_id = Some(format!("job:{job_id}:attempt:{attempt}"));
+            run
+        });
+    }
+}
+
+fn install_resolved_catalog(
+    hearth: &Hearth,
+    state: &mut State,
+    target_ref: &str,
+    authority: &str,
+    config: &str,
+    revision: String,
+    episodes: Vec<SeasonEpisode>,
+) {
+    let unchanged = state.season_catalogs.get(target_ref).is_some_and(|catalog| {
+        catalog.revision == revision
+            && catalog.authority == authority
+            && catalog
+                .episodes
+                .iter()
+                .map(|episode| (&episode.target_ref, &episode.availability))
+                .eq(episodes.iter().map(|episode| (&episode.target_ref, &episode.availability)))
+    });
+    if unchanged {
+        return;
+    }
+    state.season_catalogs.insert(
+        target_ref.to_owned(),
+        SeasonCatalog {
+            revision,
+            config: config.to_owned(),
+            authority: authority.to_owned(),
+            episodes: episodes.clone(),
+        },
+    );
+    let request_ids = state
+        .requests
+        .iter()
+        .filter(|request| {
+            request["kind"] == "season"
+                && request["target"] == json!({"kind":"season","ref":target_ref})
+                && request["status"] != "cancelled"
+        })
+        .filter_map(|request| request["requestId"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let at = now_ms();
+    for request_id in request_ids {
+        expand_registered_season(hearth, state, &request_id, config, &episodes, at);
+    }
+}
+
 async fn command(
     hearth: &Arc<Hearth>,
     config: &str,
-    _install: Option<&str>,
+    install: Option<&str>,
     command: Value,
 ) -> Response<Body> {
     let Some(object) = command.as_object() else { return error(StatusCode::BAD_REQUEST, "bad_command") };
@@ -682,7 +1194,7 @@ async fn command(
         return error(StatusCode::CONFLICT, "cutover_changed");
     }
     let outcome = match object.get("type").and_then(Value::as_str) {
-        Some("start") => start_command(hearth, &mut state, config, object.get("arguments")),
+        Some("start") => start_command(hearth, &mut state, config, install, object.get("arguments")),
         Some("retry") => retry_command(&mut state, object.get("arguments")),
         Some("cancel") => cancel_command(&mut state, object.get("arguments")),
         _ => Err((StatusCode::BAD_REQUEST, json!({"error":"bad_command"}))),
@@ -712,6 +1224,7 @@ fn start_command(
     hearth: &Hearth,
     state: &mut State,
     config: &str,
+    authority: Option<&str>,
     arguments: Option<&Value>,
 ) -> CommandResult {
     let arguments = arguments.and_then(Value::as_object).ok_or_else(bad_command)?;
@@ -726,37 +1239,42 @@ fn start_command(
     if kind != target_kind || !matches!(kind, "film" | "episode" | "season") {
         return Err(bad_command());
     }
+    let registration = state.targets.get(target_ref).filter(|registration| {
+        registration.kind == kind
+            && registration.config == config
+            && authority.is_some_and(|authority| registration.authority == authority)
+    });
+    if registration.is_none() {
+        return Err((StatusCode::CONFLICT, json!({"error":"target_not_registered"})));
+    }
     let requested_at = command_time(arguments.get("requestedAt"))?;
-    let children: Vec<(String, String, String)> = if kind == "season" {
-        let catalog =
-            state.season_catalogs.get(target_ref).filter(|catalog| catalog.config == config).ok_or_else(
-                || {
-                    (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        json!({"error":"season_catalog_unavailable","retryable":true}),
-                    )
-                },
-            )?;
+    let children: Vec<(String, String)> = if kind == "season" {
+        let catalog = state
+            .season_catalogs
+            .get(target_ref)
+            .filter(|catalog| {
+                catalog.config == config && authority.is_some_and(|authority| catalog.authority == authority)
+            })
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error":"season_catalog_unavailable","retryable":true}),
+                )
+            })?;
         catalog
             .episodes
             .iter()
-            .map(|episode| ("episode".to_owned(), episode.target_ref.clone(), episode.availability.clone()))
+            .map(|episode| (episode.target_ref.clone(), episode.availability.clone()))
             .collect()
     } else {
-        vec![(kind.to_owned(), target_ref.to_owned(), "executable".to_owned())]
+        let availability =
+            if registration.and_then(|registration| registration.content_ref.as_ref()).is_some() {
+                "executable"
+            } else {
+                "wanted"
+            };
+        vec![(target_ref.to_owned(), availability.to_owned())]
     };
-    let mut opened = Vec::new();
-    for (child_kind, child_ref, _) in &children {
-        let content = hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, child_ref));
-        let valid_kind = content.as_ref().is_some_and(|(_, season, episode)| {
-            (*child_kind == "film" && season.is_none() && episode.is_none())
-                || (*child_kind == "episode" && season.is_some() && episode.is_some())
-        });
-        if !valid_kind {
-            return Err(bad_command());
-        }
-        opened.push(content.expect("validated content"));
-    }
     let request_id = opaque_id("req");
     state.requests.push(json!({
         "requestId":request_id,"kind":kind,"target":{"kind":kind,"ref":target_ref},
@@ -764,31 +1282,8 @@ fn start_command(
     }));
     let mut reference_ids = Vec::new();
     let mut job_ids = Vec::new();
-    for ((child_kind, child_ref, availability), content) in children.into_iter().zip(opened) {
-        let existing = reusable_job(state, &child_kind, &child_ref, config, &content);
-        let job_id = if let Some(index) = existing {
-            let job_id = state.jobs[index]["jobId"].as_str().expect("stored job id").to_owned();
-            if availability == "executable" && state.jobs[index]["state"] == "wanted" {
-                set_job_state(&mut state.jobs[index], "queued", requested_at);
-            }
-            state.execution.entry(job_id.clone()).or_insert_with(|| {
-                let mut execution = execution(config, &content, &child_ref, requested_at);
-                execution.operation_id = Some(format!(
-                    "job:{job_id}:attempt:{}",
-                    state.jobs[index]["attempt"].as_u64().unwrap_or(1)
-                ));
-                execution
-            });
-            job_id
-        } else {
-            let id = opaque_id("job");
-            let job_state = if availability == "wanted" { "wanted" } else { "queued" };
-            state.jobs.push(job_record(&id, &child_kind, &child_ref, job_state, 1, requested_at));
-            let mut execution = execution(config, &content, &child_ref, requested_at);
-            execution.operation_id = Some(format!("job:{id}:attempt:1"));
-            state.execution.insert(id.clone(), execution);
-            id
-        };
+    for (child_ref, availability) in children {
+        let job_id = create_registered_job(hearth, state, config, &child_ref, &availability, requested_at)?;
         let reference_id = opaque_id("ref");
         let reference_status =
             if state.jobs.iter().any(|job| job["jobId"] == job_id && job["state"] == "completed") {
@@ -804,6 +1299,99 @@ fn start_command(
     }
     refresh_request_status(state, &request_id);
     Ok(json!({"requestId":request_id,"referenceIds":reference_ids,"jobIds":job_ids}))
+}
+
+fn create_registered_job(
+    hearth: &Hearth,
+    state: &mut State,
+    config: &str,
+    target_ref: &str,
+    availability: &str,
+    at: i64,
+) -> Result<String, (StatusCode, Value)> {
+    let registration = state
+        .targets
+        .get(target_ref)
+        .filter(|registration| registration.kind != "season" && registration.config == config)
+        .cloned()
+        .ok_or_else(|| (StatusCode::CONFLICT, json!({"error":"target_not_registered"})))?;
+    let content = registration
+        .content_ref
+        .as_deref()
+        .and_then(|reference| hearth.scout.as_ref()?.open_content_ref(config, reference));
+    let executable = availability == "executable" && content.is_some();
+    let existing = state.jobs.iter().position(|job| {
+        job["target"] == json!({"kind":registration.kind,"ref":target_ref}) && job["state"] != "cancelled"
+    });
+    let job_id = if let Some(index) = existing {
+        let job_id = state.jobs[index]["jobId"].as_str().expect("stored job id").to_owned();
+        if executable && state.jobs[index]["state"] == "wanted" {
+            set_job_state(&mut state.jobs[index], "queued", at);
+        }
+        if let Some(content) = content {
+            state.execution.entry(job_id.clone()).or_insert_with(|| {
+                let mut execution =
+                    execution(config, &content, registration.content_ref.as_deref().unwrap(), at);
+                execution.operation_id = Some(format!(
+                    "job:{job_id}:attempt:{}",
+                    state.jobs[index]["attempt"].as_u64().unwrap_or(1)
+                ));
+                execution
+            });
+        }
+        job_id
+    } else {
+        let job_id = opaque_id("job");
+        let job_state = if executable { "queued" } else { "wanted" };
+        state.jobs.push(job_record(&job_id, &registration.kind, target_ref, job_state, 1, at));
+        if let Some(content) = content {
+            let mut execution = execution(config, &content, registration.content_ref.as_deref().unwrap(), at);
+            execution.operation_id = Some(format!("job:{job_id}:attempt:1"));
+            state.execution.insert(job_id.clone(), execution);
+        }
+        job_id
+    };
+    Ok(job_id)
+}
+
+fn expand_registered_season(
+    hearth: &Hearth,
+    state: &mut State,
+    request_id: &str,
+    config: &str,
+    episodes: &[SeasonEpisode],
+    at: i64,
+) {
+    for episode in episodes {
+        let already_referenced = state
+            .references
+            .iter()
+            .filter(|reference| reference["requestId"] == request_id)
+            .filter_map(|reference| {
+                let job_id = reference["jobId"].as_str()?;
+                state.jobs.iter().find(|job| job["jobId"] == job_id)
+            })
+            .any(|job| job["target"]["ref"] == episode.target_ref);
+        if already_referenced {
+            continue;
+        }
+        let Ok(job_id) =
+            create_registered_job(hearth, state, config, &episode.target_ref, &episode.availability, at)
+        else {
+            continue;
+        };
+        let reference_id = opaque_id("ref");
+        let reference_status =
+            if state.jobs.iter().any(|job| job["jobId"] == job_id && job["state"] == "completed") {
+                "completed"
+            } else {
+                "active"
+            };
+        state.references.push(json!({
+            "referenceId":reference_id,"requestId":request_id,"jobId":job_id,"status":reference_status,
+        }));
+    }
+    refresh_request_status(state, request_id);
 }
 
 fn retry_command(state: &mut State, arguments: Option<&Value>) -> CommandResult {
@@ -1184,6 +1772,7 @@ where
         SeasonCatalog {
             revision: revision.to_owned(),
             config: config.to_owned(),
+            authority: String::new(),
             episodes: catalog_episodes.clone(),
         },
     );
@@ -1366,6 +1955,7 @@ fn commit_cutover(
     candidate.work_references = array(&converted, "workReferences")?;
     candidate.adoptions = array(&converted, "adoptions")?;
     candidate.migration_receipts = array(&converted, "migrationReceipts")?;
+    install_migration_targets(&mut candidate, input)?;
     install_migration_execution(&mut candidate, input)?;
     *state = candidate;
     Ok(json!({"marker":state.marker,"migrationReceipts":state.migration_receipts}))
@@ -1373,6 +1963,172 @@ fn commit_cutover(
 
 fn array(value: &Value, key: &str) -> Result<Vec<Value>, (StatusCode, &'static str)> {
     value[key].as_array().cloned().ok_or((StatusCode::BAD_REQUEST, "bad_conversion"))
+}
+
+/// Install display companions for every frozen row in the same candidate state as the converted graph. Edge may
+/// fill presentation gaps, but only for the exact row and frozen revision; it never supplies identities or targets.
+fn install_migration_targets(state: &mut State, input: &Value) -> Result<(), (StatusCode, &'static str)> {
+    let revision = input["legacySnapshotRevision"]
+        .as_str()
+        .filter(|value| valid_id(value))
+        .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+    let rows =
+        input["legacyRows"].as_array().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+    let mut handoffs = HashMap::new();
+    let edge_presentation = input.get("edgePresentation").unwrap_or(&Value::Null);
+    if !edge_presentation.is_null() && !edge_presentation.is_array() {
+        return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
+    }
+    for handoff in edge_presentation.as_array().into_iter().flatten() {
+        let object = handoff.as_object().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        if object.len() != 3
+            || !object.contains_key("sourceName")
+            || !object.contains_key("sourceRevision")
+            || !object.contains_key("presentation")
+            || object["sourceRevision"] != revision
+            || !valid_presentation(&object["presentation"])
+        {
+            return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
+        }
+        let source = object["sourceName"]
+            .as_str()
+            .filter(|value| valid_id(value))
+            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        if handoffs.insert(source.to_owned(), object["presentation"].clone()).is_some() {
+            return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
+        }
+    }
+    for receipt in state.migration_receipts.clone() {
+        let source =
+            receipt["sourceName"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let row = rows
+            .iter()
+            .find(|row| row["name"] == source)
+            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let job_id =
+            receipt["jobId"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let target = state
+            .jobs
+            .iter()
+            .find(|job| job["jobId"] == job_id)
+            .and_then(|job| job.get("target"))
+            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let target_ref =
+            target["ref"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let (kind, content, video, season, episode) = legacy_target_identity(source)?;
+        let derived = legacy_row_presentation(row, source, season, episode)?;
+        let mut presentation = handoffs.remove(source).unwrap_or(derived);
+        if let Some(season) = season {
+            match presentation.get("season").and_then(Value::as_u64) {
+                Some(value) if value == u64::from(season) => {}
+                None => presentation["season"] = json!(season),
+                _ => return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation")),
+            }
+        }
+        if let Some(episode) = episode {
+            match presentation.get("episode").and_then(Value::as_u64) {
+                Some(value) if value == u64::from(episode) => {}
+                None => presentation["episode"] = json!(episode),
+                _ => return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation")),
+            }
+        }
+        if !valid_presentation(&presentation) {
+            return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
+        }
+        let locale = presentation["displayLocale"].as_str().expect("validated locale").to_owned();
+        state.targets.insert(
+            target_ref.to_owned(),
+            TargetRegistration {
+                authority: "legacy".to_owned(),
+                config: String::new(),
+                kind: kind.to_owned(),
+                content,
+                identity: video,
+                presentations: HashMap::from([(locale, presentation.clone())]),
+                presentation,
+                content_ref: None,
+            },
+        );
+    }
+    if !handoffs.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
+    }
+    Ok(())
+}
+
+type LegacyTargetIdentity = (&'static str, Value, Value, Option<u32>, Option<u32>);
+
+fn legacy_target_identity(source: &str) -> Result<LegacyTargetIdentity, (StatusCode, &'static str)> {
+    let parts = source.split(':').collect::<Vec<_>>();
+    match parts.as_slice() {
+        ["download", "movie", id, "-1", "-1"] if !id.is_empty() => {
+            let content = json!({"namespace":"tmdb","type":"movie","id":id});
+            Ok(("film", content.clone(), json!({"content":content,"id":"movie"}), None, None))
+        }
+        ["download", "tv", id, season, episode] if !id.is_empty() => {
+            let season = season
+                .parse::<u32>()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+            let episode = episode
+                .parse::<u32>()
+                .map_err(|_| (StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+            let content = json!({"namespace":"tmdb","type":"tv","id":id});
+            Ok((
+                "episode",
+                content.clone(),
+                json!({"content":content,"id":format!("episode:{season}:{episode}")}),
+                Some(season),
+                Some(episode),
+            ))
+        }
+        _ => Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation")),
+    }
+}
+
+fn legacy_row_presentation(
+    row: &Value,
+    source: &str,
+    season: Option<u32>,
+    episode: Option<u32>,
+) -> Result<Value, (StatusCode, &'static str)> {
+    let parts = source.split(':').collect::<Vec<_>>();
+    let title = match migration_stamped(row, "title") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(|title| serde_json::from_str::<Value>(title).ok())
+                .filter(Value::is_object)
+                .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?,
+        ),
+    };
+    if let Some(title) = &title {
+        let media_id = parts.get(2).and_then(|id| id.parse::<u64>().ok());
+        let valid = title["mediaId"].as_u64() == media_id
+            && if let (Some(season), Some(episode)) = (season, episode) {
+                title["mediaType"] == "tv"
+                    && title["season"].as_u64() == Some(u64::from(season))
+                    && title["episode"].as_u64() == Some(u64::from(episode))
+            } else {
+                title["mediaType"] == "movie"
+            };
+        if !valid {
+            return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
+        }
+    }
+    let name = title
+        .as_ref()
+        .and_then(|title| title["title"].as_str())
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Saved title");
+    let mut presentation = json!({"name":name,"displayLocale":"und"});
+    if let Some(season) = season {
+        presentation["season"] = json!(season);
+    }
+    if let Some(episode) = episode {
+        presentation["episode"] = json!(episode);
+    }
+    Ok(presentation)
 }
 
 /// The trusted handoff supplies the private install capability and the provider's stable search coordinates. Every
@@ -2022,10 +2778,54 @@ mod tests {
         let mut state = restarted.lock().clone();
         assert_eq!(phase(&state), "active");
         assert_eq!(state.jobs[0]["state"], "wanted");
+        assert_eq!(state.targets.len(), 1, "the converted descriptor survives the same restart");
+        let target_ref = state.jobs[0]["target"]["ref"].as_str().unwrap();
+        assert_eq!(descriptor(&state, target_ref, None).unwrap()["name"], "Saved title");
         assert_eq!(state.commands["cmd-lost"].result["jobId"], job_id);
         let replay = commit_cutover(&mut state, &cutover_id, &commit_input(&cutover_id)).unwrap();
         assert_eq!(replay, first);
         assert_eq!(state.jobs[0]["jobId"], job_id);
+    }
+
+    #[test]
+    fn conversion_atomically_describes_completed_and_cancelled_history() {
+        let mut state = frozen();
+        let cutover_id = state.marker.as_ref().unwrap()["cutoverId"].as_str().unwrap().to_owned();
+        let completed = json!({
+            "kind":"set","schema":2,"name":"download:movie:553:-1:-1","values":{
+                "title":{"value":{"string":"{\"mediaId\":553,\"mediaType\":\"movie\",\"title\":\"Film Done\"}"},"at":[100,0,"device"]},
+                "queuedAt":{"value":{"int":100},"at":[100,0,"device"]},
+                "release":{"value":{"string":"{\"identity\":\"done\"}"},"at":[100,0,"device"]},
+                "announced":{"value":{"bool":true},"at":[101,0,"device"]}
+            }
+        });
+        let cancelled = json!({
+            "kind":"set","schema":2,"name":"download:movie:552:-1:-1","values":{
+                "removed":{"value":{"bool":true},"at":[102,0,"device"]}
+            }
+        });
+        let input = json!({
+            "action":"commit","cutoverId":cutover_id,"legacySnapshotRevision":"revision-history",
+            "legacyLeaseRow":lease(),"legacyRows":[completed,cancelled],"probeReceipts":[],
+            "discardedStoredFields":[],"activatedAt":200,"providerHandoffs":[],
+            "edgePresentation":[{
+                "sourceName":"download:movie:553:-1:-1","sourceRevision":"revision-history",
+                "presentation":{"name":"Film Done","artwork":{"poster":"https://images.invalid/done.jpg"},"displayLocale":"en-US"}
+            }]
+        });
+        commit_cutover(&mut state, &cutover_id, &input).unwrap();
+        assert_eq!(state.targets.len(), 2);
+        let completed_target = state.jobs.iter().find(|job| job["state"] == "completed").unwrap()["target"]
+            ["ref"]
+            .as_str()
+            .unwrap();
+        let cancelled_target = state.jobs.iter().find(|job| job["state"] == "cancelled").unwrap()["target"]
+            ["ref"]
+            .as_str()
+            .unwrap();
+        assert_eq!(descriptor(&state, completed_target, None).unwrap()["name"], "Film Done");
+        assert_eq!(descriptor(&state, cancelled_target, None).unwrap()["name"], "Saved title");
+        assert_eq!(state.migration_receipts.len(), 2, "private receipts remain in durable state");
     }
 
     #[test]
@@ -2144,13 +2944,22 @@ mod tests {
             let mut headers = hyper::HeaderMap::new();
             headers.insert("x-den-client", hyper::header::HeaderValue::from_str(kind).unwrap());
             headers.insert("x-den-client-generation", hyper::header::HeaderValue::from_static("0"));
-            let response = gate(&state, &headers, true, "jobs").unwrap_err();
+            let response = gate(&state, &headers, true, "target_resolve").unwrap_err();
             assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["error"], error_code);
             assert_eq!(body["minimumClientGeneration"], 1);
         }
+        state.marker.as_mut().unwrap()["phase"] = json!("freezing");
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-den-client", hyper::header::HeaderValue::from_static("native"));
+        headers.insert("x-den-client-generation", hyper::header::HeaderValue::from_static("1"));
+        let response = gate(&state, &headers, true, "target_resolve").unwrap_err();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["error"], "jobs_cutover_in_progress");
     }
 
     #[tokio::test]
