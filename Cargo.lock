@@ -521,12 +521,11 @@ dependencies = [
 [[package]]
 name = "den-assistant"
 version = "0.1.0"
-source = "git+https://github.com/oxyc/den-core.git?rev=1c6d53b387268d352e53670a763d003da3687ba3#1c6d53b387268d352e53670a763d003da3687ba3"
+source = "git+https://github.com/oxyc/den-core.git?rev=de2d9615b53f2105566c1191ca098fc4d9fb8acd#de2d9615b53f2105566c1191ca098fc4d9fb8acd"
 dependencies = [
  "aes-gcm",
  "ed25519-dalek",
  "hkdf",
- "hmac",
  "hpke",
  "miniz_oxide",
  "rand_core 0.10.1",
@@ -551,6 +550,7 @@ dependencies = [
 name = "den-hearth"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "base64 0.23.1",
  "blake2 0.10.6",
  "bytes",
@@ -576,6 +576,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -747,7 +748,7 @@ dependencies = [
 [[package]]
 name = "den-sync"
 version = "0.1.0"
-source = "git+https://github.com/oxyc/den-core.git?rev=1c6d53b387268d352e53670a763d003da3687ba3#1c6d53b387268d352e53670a763d003da3687ba3"
+source = "git+https://github.com/oxyc/den-core.git?rev=de2d9615b53f2105566c1191ca098fc4d9fb8acd#de2d9615b53f2105566c1191ca098fc4d9fb8acd"
 dependencies = [
  "argon2",
  "den-assistant",

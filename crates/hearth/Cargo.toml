@@ -24,11 +24,13 @@ den-seal.workspace = true
 # (`wanted.rs`).
 den-sync.workspace = true
 den-assistant.workspace = true
+async-trait.workspace = true
 # The services were written for a current_thread runtime; one process serving all of them has more to
 # do, so hearth runs a small multi-thread pool instead (HEARTH_WORKER_THREADS).
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
 # Scout's outbound client: the one the Go service built in cmd/den-scout/main.go.
 reqwest = { workspace = true, features = ["rustls-tls"] }
+url = "2"
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "http1", "server-graceful"] }
 http-body-util.workspace = true
@@ -36,6 +38,7 @@ bytes.workspace = true
 serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
 base64.workspace = true
+blake2.workspace = true
 getrandom.workspace = true
 # The large embedded configure page is gzip-compressed once, then reused for every accepting request.
 flate2 = { workspace = true, default-features = false, features = ["rust_backend"] }
@@ -50,7 +53,6 @@ tikv-jemalloc-ctl = "0.7"
 # TorBox's health put into a state, for the playback facade's tests (`tests/den_addon.rs`).
 den-scout = { path = "../scout", features = ["test-support"] }
 # Config segments, and Reel's link tags, for the Den addon's tests (`tests/den_addon.rs`).
-blake2.workspace = true
 futures-util = { workspace = true, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["test-util", "io-util"] }
 # The wanted lists' file, in a directory of its own (`wanted.rs`).

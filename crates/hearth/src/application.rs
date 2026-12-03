@@ -13,7 +13,7 @@ use crate::media::Guarded;
 use crate::route::{Service, Target};
 
 use crate::Body;
-use crate::{admit, den, guest, media, playback, route, wake, wanted};
+use crate::{admit, den, guest, media, playback, read, route, wake, wanted};
 
 pub(crate) struct Hearth {
     pub(crate) reel: Option<Arc<den_reel::AppState>>,
@@ -169,6 +169,7 @@ where
 {
     match target {
         Target::Metrics => metrics(hearth, req.method(), req.headers()),
+        Target::ReadCapabilities => read::capabilities(req.method(), req.headers()),
         Target::Health => json(StatusCode::OK, &health(hearth).await),
         Target::Scout(path) => match with_path(req, &path) {
             Some(req) => match &hearth.scout {
@@ -240,6 +241,7 @@ where
         }
         den::Route::Wanted(config) => wanted::handle(hearth, &config, req).await,
         den::Route::WakeTarget(config) => wake::handle(hearth, &config, req).await,
+        den::Route::Read(config, operation) => read::handle(hearth, &config, &operation, req).await,
         den::Route::Guest => guest::handle(hearth, req).await,
         den::Route::Sidecar(token, track) => playback::sidecar(hearth, &token, track, req).await,
         den::Route::Receipt(token) => playback::receipt(hearth, &token, req).await,

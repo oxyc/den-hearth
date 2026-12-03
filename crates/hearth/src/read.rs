@@ -1,0 +1,1058 @@
+//! Provider-neutral projection of configured Stremio read resources (`den-spec` read-resources-v1).
+
+use async_trait::async_trait;
+use blake2::{Blake2s256, Digest};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Limited};
+use hyper::{Method, Request, Response, StatusCode};
+use serde_json::{json, Map, Value};
+
+use crate::application::{json as response_json, Hearth};
+use crate::den::ReadAddon;
+use crate::Body;
+
+const MAX_BODY: usize = 128 << 10;
+const MIN_LIBRARY_WIRE: i64 = 6;
+const CONTRACT: i64 = 1;
+
+pub(crate) fn capabilities(method: &Method, headers: &hyper::HeaderMap) -> Response<Body> {
+    if *method == Method::OPTIONS {
+        return stamped(preflight());
+    }
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return stamped(den_http::json(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({"error":"method_not_allowed"}),
+            &[("allow", "GET, HEAD"), ("cache-control", "no-store")],
+        ));
+    }
+    stamped(gate(headers))
+}
+
+pub(crate) async fn handle<B>(
+    hearth: &Hearth,
+    config: &str,
+    operation: &str,
+    req: Request<B>,
+) -> Response<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    stamped(handle_with(&Network, hearth, config, operation, req).await)
+}
+
+async fn handle_with<B>(
+    reader: &dyn Reader,
+    hearth: &Hearth,
+    config: &str,
+    operation: &str,
+    req: Request<B>,
+) -> Response<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if req.method() == Method::OPTIONS {
+        return preflight();
+    }
+    if operation == "capabilities" && matches!(*req.method(), Method::GET | Method::HEAD) {
+        return gate(req.headers());
+    }
+    if req.method() != Method::POST {
+        return den_http::json(
+            StatusCode::METHOD_NOT_ALLOWED,
+            &json!({"error":"method_not_allowed"}),
+            &[("allow", "POST, OPTIONS"), ("cache-control", "no-store")],
+        );
+    }
+    let gated = gate(req.headers());
+    if !gated.status().is_success() {
+        return gated;
+    }
+    let install = match hearth.den.open(config) {
+        Ok(install) => install,
+        Err(_) => return response_json(StatusCode::BAD_REQUEST, &json!({"error":"bad_config"})),
+    };
+    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(body) => body.to_bytes(),
+        Err(_) => return response_json(StatusCode::PAYLOAD_TOO_LARGE, &json!({"error":"body_too_large"})),
+    };
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return bad_request(),
+    };
+    if operation == "addons" {
+        let mut addons = Vec::new();
+        for addon in &install.addons {
+            let Some(manifest) = reader.get(addon, &["manifest.json"], &[]).await else {
+                continue;
+            };
+            addons.push(project_manifest(addon, &manifest));
+        }
+        return response_json(StatusCode::OK, &json!({"addons":addons,"compatibility":compatibility()}));
+    }
+    let Some(authority) = request.get("authority").and_then(Value::as_str) else {
+        return bad_request();
+    };
+    let Some(addon) = install.addons.iter().find(|addon| addon.authority == authority) else {
+        return response_json(StatusCode::NOT_FOUND, &json!({"error":"addon_not_found"}));
+    };
+    let Some(manifest) = reader.get(addon, &["manifest.json"], &[]).await else {
+        return response_json(StatusCode::BAD_GATEWAY, &json!({"error":"addon_unavailable"}));
+    };
+    let answer = match operation {
+        "catalog" => catalog(reader, addon, &manifest, &request).await,
+        "metadata" => item_resource(reader, addon, &manifest, &request, "meta").await,
+        "sources" => item_resource(reader, addon, &manifest, &request, "stream").await,
+        "subtitles" => item_resource(reader, addon, &manifest, &request, "subtitles").await,
+        _ => return response_json(StatusCode::NOT_FOUND, &json!({"error":"not_found"})),
+    };
+    match answer {
+        Ok(value) => response_json(StatusCode::OK, &value),
+        Err((status, error)) => response_json(status, &json!({"error":error})),
+    }
+}
+
+fn stamped(mut response: Response<Body>) -> Response<Body> {
+    den_http::cors_stamp(response.headers_mut(), "Content-Type, Retry-After");
+    response
+}
+
+fn preflight() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("access-control-allow-methods", "GET, HEAD, POST, OPTIONS")
+        .header(
+            "access-control-allow-headers",
+            "content-type, x-den-read-resources, x-den-client, x-den-client-version, x-den-library-wire, x-den-interface-locale",
+        )
+        .header("access-control-max-age", "86400")
+        .header("cache-control", "public, max-age=86400")
+        .body(den_http::full(""))
+        .expect("static read-resource preflight")
+}
+
+fn gate(headers: &hyper::HeaderMap) -> Response<Body> {
+    let product = header(headers, "x-den-client").unwrap_or("");
+    let minimum = match product {
+        "apple-tv" | "apple-mobile" => 1534,
+        "web" => 411,
+        _ => 0,
+    };
+    let body = json!({
+        "v":1,"readResources":1,"minimumClientVersion":minimum,"minimumLibraryWire":MIN_LIBRARY_WIRE
+    });
+    let accepted = minimum > 0
+        && integer_header(headers, "x-den-client-version").is_some_and(|value| value >= minimum)
+        && integer_header(headers, "x-den-read-resources") == Some(CONTRACT)
+        && integer_header(headers, "x-den-library-wire").is_some_and(|value| value >= MIN_LIBRARY_WIRE);
+    if accepted {
+        response_json(StatusCode::OK, &body)
+    } else {
+        let mut body = body;
+        body["error"] = json!("update_required");
+        response_json(StatusCode::UPGRADE_REQUIRED, &body)
+    }
+}
+
+fn header<'a>(headers: &'a hyper::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok()
+}
+
+fn integer_header(headers: &hyper::HeaderMap, name: &str) -> Option<i64> {
+    header(headers, name)?.parse::<i64>().ok().filter(|value| *value >= 0)
+}
+
+async fn catalog(
+    reader: &dyn Reader,
+    addon: &ReadAddon,
+    manifest: &Value,
+    request: &Value,
+) -> Result<Value, (StatusCode, &'static str)> {
+    let ty = string(request, "type")?;
+    let catalog_id = string(request, "catalogId")?;
+    let arguments = arguments(request)?;
+    let catalog = manifest["catalogs"]
+        .as_array()
+        .and_then(|catalogs| {
+            catalogs.iter().find(|catalog| catalog["type"] == ty && catalog["id"] == catalog_id)
+        })
+        .ok_or((StatusCode::NOT_FOUND, "catalog_not_found"))?;
+    let extras = catalog.get("extra").and_then(Value::as_array).cloned().unwrap_or_default();
+    validate_arguments(&arguments, &extras)?;
+    resource_allowed(manifest, "catalog", ty, None)?;
+    let encoded = encode_arguments(&arguments, &extras);
+    let answer = reader
+        .get(addon, &["catalog", ty, catalog_id], &encoded)
+        .await
+        .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
+    let items = answer["metas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|meta| project_meta(addon, meta, false))
+        .collect::<Vec<_>>();
+    Ok(json!({"items":items}))
+}
+
+async fn item_resource(
+    reader: &dyn Reader,
+    addon: &ReadAddon,
+    manifest: &Value,
+    request: &Value,
+    resource: &str,
+) -> Result<Value, (StatusCode, &'static str)> {
+    validate_identity(request, addon)?;
+    let locator =
+        request.get("locator").and_then(Value::as_object).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    if locator.get("addon").and_then(Value::as_str) != Some(addon.authority.as_str()) {
+        return Err((StatusCode::BAD_REQUEST, "bad_request"));
+    }
+    let ty = locator.get("type").and_then(Value::as_str).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    let id = locator.get("id").and_then(Value::as_str).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    let arguments = arguments(request)?;
+    resource_allowed(manifest, resource, ty, Some(id))?;
+    let answer = reader
+        .get(addon, &[resource, ty, id], &encode_arguments(&arguments, &[]))
+        .await
+        .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
+    match resource {
+        "meta" => answer["meta"]
+            .as_object()
+            .and_then(|_| project_meta(addon, &answer["meta"], true))
+            .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response")),
+        "stream" => Ok(project_streams(addon, request, &answer)),
+        _ => Ok(project_subtitles(&answer)),
+    }
+}
+
+fn validate_identity(request: &Value, addon: &ReadAddon) -> Result<(), (StatusCode, &'static str)> {
+    let content =
+        request.get("content").and_then(Value::as_object).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    if content.get("namespace").and_then(Value::as_str) != Some(addon.authority.as_str())
+        || content.get("type").and_then(Value::as_str).is_none()
+        || content.get("id").and_then(Value::as_str).is_none()
+    {
+        return Err((StatusCode::BAD_REQUEST, "bad_request"));
+    }
+    Ok(())
+}
+
+fn resource_allowed(
+    manifest: &Value,
+    name: &str,
+    ty: &str,
+    id: Option<&str>,
+) -> Result<(), (StatusCode, &'static str)> {
+    let top_types = strings(&manifest["types"]);
+    let top_prefixes = strings(&manifest["idPrefixes"]);
+    let declaration = manifest["resources"].as_array().into_iter().flatten().find(|resource| {
+        resource.as_str() == Some(name) || resource.get("name").and_then(Value::as_str) == Some(name)
+    });
+    let Some(declaration) = declaration else {
+        return Err((StatusCode::NOT_FOUND, "resource_not_found"));
+    };
+    let types = declaration.get("types").map(strings).unwrap_or(top_types);
+    let prefixes = declaration.get("idPrefixes").map(strings).unwrap_or(top_prefixes);
+    if !types.is_empty() && !types.iter().any(|value| value == ty) {
+        return Err((StatusCode::NOT_FOUND, "resource_not_found"));
+    }
+    if let Some(id) = id {
+        if !prefixes.is_empty() && !prefixes.iter().any(|prefix| id.starts_with(prefix)) {
+            return Err((StatusCode::NOT_FOUND, "resource_not_found"));
+        }
+    }
+    Ok(())
+}
+
+fn arguments(request: &Value) -> Result<Map<String, Value>, (StatusCode, &'static str)> {
+    let arguments = request
+        .get("arguments")
+        .and_then(Value::as_object)
+        .ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    if arguments.values().all(|value| {
+        value.is_string() || value.as_array().is_some_and(|values| values.iter().all(Value::is_string))
+    }) {
+        Ok(arguments.clone())
+    } else {
+        Err((StatusCode::BAD_REQUEST, "bad_request"))
+    }
+}
+
+fn validate_arguments(
+    arguments: &Map<String, Value>,
+    declarations: &[Value],
+) -> Result<(), (StatusCode, &'static str)> {
+    for declaration in declarations {
+        let Some(name) = declaration.get("name").and_then(Value::as_str) else { continue };
+        if declaration.get("isRequired").and_then(Value::as_bool) == Some(true)
+            && !arguments.contains_key(name)
+        {
+            return Err((StatusCode::BAD_REQUEST, "missing_required_extra"));
+        }
+    }
+    if arguments.keys().all(|key| {
+        declarations.iter().any(|declaration| declaration.get("name").and_then(Value::as_str) == Some(key))
+    }) {
+        Ok(())
+    } else {
+        Err((StatusCode::BAD_REQUEST, "unknown_extra"))
+    }
+}
+
+fn encode_arguments(arguments: &Map<String, Value>, declarations: &[Value]) -> Vec<(String, String)> {
+    let mut ordered = Vec::new();
+    for declaration in declarations {
+        if let Some(name) = declaration.get("name").and_then(Value::as_str) {
+            if let Some(value) = arguments.get(name) {
+                push_argument(&mut ordered, name, value);
+            }
+        }
+    }
+    for (name, value) in arguments {
+        if !ordered.iter().any(|(key, _)| key == name) {
+            push_argument(&mut ordered, name, value);
+        }
+    }
+    ordered
+}
+
+fn push_argument(out: &mut Vec<(String, String)>, name: &str, value: &Value) {
+    if let Some(value) = value.as_str() {
+        out.push((name.to_owned(), value.to_owned()));
+    } else if let Some(values) = value.as_array() {
+        for value in values.iter().filter_map(Value::as_str) {
+            out.push((name.to_owned(), value.to_owned()));
+        }
+    }
+}
+
+#[async_trait]
+trait Reader: Send + Sync {
+    async fn get(&self, addon: &ReadAddon, path: &[&str], arguments: &[(String, String)]) -> Option<Value>;
+}
+
+struct Network;
+
+#[async_trait]
+impl Reader for Network {
+    async fn get(&self, addon: &ReadAddon, path: &[&str], arguments: &[(String, String)]) -> Option<Value> {
+        fetch(addon, path, arguments).await
+    }
+}
+
+async fn fetch(addon: &ReadAddon, path: &[&str], arguments: &[(String, String)]) -> Option<Value> {
+    let url = resource_url(addon, path, arguments)?;
+    den_scout::sources::new_source_client().json(url).await.ok()
+}
+
+fn resource_url(addon: &ReadAddon, path: &[&str], arguments: &[(String, String)]) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&addon.url).ok()?;
+    {
+        let mut segments = url.path_segments_mut().ok()?;
+        if path == ["manifest.json"] {
+            segments.push("manifest.json");
+        } else {
+            for part in &path[..path.len().saturating_sub(1)] {
+                segments.push(part);
+            }
+            if arguments.is_empty() {
+                segments.push(&format!("{}.json", path.last()?));
+            } else {
+                segments.push(path.last()?);
+            }
+        }
+    }
+    if arguments.is_empty() || path == ["manifest.json"] {
+        Some(url)
+    } else {
+        let extra = arguments
+            .iter()
+            .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        reqwest::Url::parse(&format!("{}/{extra}.json", url.as_str().trim_end_matches('/'))).ok()
+    }
+}
+
+fn encode(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>().replace('+', "%20")
+}
+
+fn project_manifest(addon: &ReadAddon, manifest: &Value) -> Value {
+    let top_types = strings(&manifest["types"]);
+    let top_prefixes = strings(&manifest["idPrefixes"]);
+    let resources = manifest["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|resource| {
+            let name = resource.as_str().or_else(|| resource.get("name")?.as_str())?;
+            let support = if matches!(name, "catalog" | "meta" | "stream" | "subtitles") {
+                "tested"
+            } else {
+                "declared"
+            };
+            Some(json!({
+                "name":name,
+                "types":resource.get("types").map(strings).unwrap_or_else(|| top_types.clone()),
+                "idPrefixes":resource.get("idPrefixes").map(strings).unwrap_or_else(|| top_prefixes.clone()),
+                "support":support
+            }))
+        })
+        .collect::<Vec<_>>();
+    let catalogs = manifest["catalogs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|catalog| {
+            let extras = catalog["extra"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|extra| {
+                    let mut out = json!({
+                        "name":extra["name"],
+                        "required":extra["isRequired"].as_bool().unwrap_or(false)
+                    });
+                    if let Some(choices) = extra.get("options") {
+                        out["choices"] = choices.clone();
+                    }
+                    if let Some(limit) = extra.get("optionsLimit") {
+                        out["maximumSelections"] = limit.clone();
+                    }
+                    out
+                })
+                .collect::<Vec<_>>();
+            json!({"type":catalog["type"],"id":catalog["id"],"name":catalog["name"],"extras":extras})
+        })
+        .collect::<Vec<_>>();
+    let configuration = json!({
+        "configurable":manifest["behaviorHints"]["configurable"].as_bool().unwrap_or(false),
+        "required":manifest["behaviorHints"]["configurationRequired"].as_bool().unwrap_or(false),
+        "configured":true,
+        "fields":manifest["config"].as_array().into_iter().flatten().map(|field| {
+            let mut out = json!({
+                "key":field["key"],"kind":field["type"],"label":field["title"],
+                "required":field["required"].as_bool().unwrap_or(false)
+            });
+            if let Some(value) = field.get("default") { out["default"] = value.clone(); }
+            if field["type"] != "password" {
+                if let Some(value) = field.get("options") { out["choices"] = value.clone(); }
+            }
+            out
+        }).collect::<Vec<_>>()
+    });
+    json!({
+        "authority":addon.authority,"manifestId":manifest["id"],"manifestVersion":manifest["version"],
+        "name":manifest["name"],"description":manifest["description"],"configuration":configuration,
+        "resources":resources,"catalogs":catalogs
+    })
+}
+
+fn project_meta(addon: &ReadAddon, meta: &Value, details: bool) -> Option<Value> {
+    let ty = meta.get("type")?.as_str()?;
+    let id = meta.get("id")?.as_str()?;
+    let name = meta.get("name")?.as_str()?;
+    let identity = content_identity(addon, ty, id);
+    let mut out = json!({"identity":identity,"name":name,"external":external(meta, ty),"minimumAge":meta.get("minimumAge").cloned().unwrap_or(Value::Null)});
+    let artwork = fields(
+        meta,
+        &[("poster", "poster"), ("background", "background"), ("logo", "logo"), ("banner", "banner")],
+    );
+    if !artwork.is_empty() {
+        out["artwork"] = Value::Object(artwork);
+    }
+    let facts = fields(
+        meta,
+        &[
+            ("description", "description"),
+            ("releaseInfo", "releaseInfo"),
+            ("released", "released"),
+            ("runtime", "runtime"),
+            ("genres", "genres"),
+            ("language", "language"),
+            ("country", "country"),
+            ("imdbRating", "rating"),
+            ("director", "directors"),
+            ("cast", "cast"),
+            ("writer", "writers"),
+            ("awards", "awards"),
+        ],
+    );
+    if !facts.is_empty() {
+        out["facts"] = Value::Object(facts);
+    }
+    if !details {
+        return Some(out);
+    }
+    let mut links = Vec::new();
+    if let Some(website) =
+        meta.get("website").and_then(Value::as_str).filter(|url| url.starts_with("https://"))
+    {
+        links
+            .push(json!({"label":"Website","category":"website","action":{"kind":"external","url":website}}));
+    }
+    for link in meta["links"].as_array().into_iter().flatten() {
+        if let Some(action) = action(addon, link["url"].as_str()?, &identity) {
+            links.push(json!({"label":link["name"],"category":link["category"],"action":action}));
+        }
+    }
+    if !links.is_empty() {
+        out["links"] = Value::Array(links);
+    }
+    if let Some(trailers) = meta.get("trailers") {
+        out["trailers"] = trailers.clone();
+    }
+    let videos = meta["videos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|video| project_video(addon, &identity, video))
+        .collect::<Vec<_>>();
+    if !videos.is_empty() {
+        out["videos"] = Value::Array(videos);
+    }
+    let mut behavior = Map::new();
+    if let Some(id) = meta["behaviorHints"]["defaultVideoId"].as_str() {
+        behavior.insert("defaultVideo".into(), video_identity(&identity, id));
+    }
+    for key in ["isLive", "hasScheduledVideos"] {
+        if let Some(value) = meta["behaviorHints"].get(key) {
+            behavior.insert(key.into(), value.clone());
+        }
+    }
+    if !behavior.is_empty() {
+        out["behavior"] = Value::Object(behavior);
+    }
+    Some(out)
+}
+
+fn project_video(addon: &ReadAddon, content: &Value, video: &Value) -> Option<Value> {
+    let id = video.get("id")?.as_str()?;
+    let mut out = json!({"identity":video_identity(content,id)});
+    for key in [
+        "title",
+        "released",
+        "season",
+        "episode",
+        "thumbnail",
+        "overview",
+        "available",
+        "startTime",
+        "endTime",
+        "runtime",
+        "genres",
+        "director",
+        "cast",
+        "writer",
+        "imdbRating",
+    ] {
+        if let Some(value) = video.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    let mut behavior = Map::new();
+    for key in ["isLive", "hasScheduledVideos"] {
+        if let Some(value) = video.get(key).or_else(|| video.get("behaviorHints")?.get(key)) {
+            behavior.insert(key.into(), value.clone());
+        }
+    }
+    if !behavior.is_empty() {
+        out["behavior"] = Value::Object(behavior);
+    }
+    if video["streams"].is_array() {
+        let request = json!({"content":content,"video":video_identity(content,id)});
+        let projected = project_streams(addon, &request, &json!({"streams":video["streams"]}));
+        out["sources"] = projected["sources"].clone();
+        out["externalActions"] = projected["externalActions"].clone();
+    }
+    Some(out)
+}
+
+fn project_streams(addon: &ReadAddon, request: &Value, answer: &Value) -> Value {
+    let content = request.get("content").cloned().unwrap_or(Value::Null);
+    let mut sources = Vec::new();
+    let mut external_actions = Vec::new();
+    for stream in answer["streams"].as_array().into_iter().flatten() {
+        if let Some(url) = stream.get("externalUrl").and_then(Value::as_str) {
+            let label =
+                stream.get("name").or_else(|| stream.get("title")).and_then(Value::as_str).unwrap_or("Open");
+            if let Some(mut projected) = action(addon, url, &content) {
+                if projected["kind"] == "external" {
+                    projected["label"] = json!(label);
+                    external_actions.push(projected);
+                } else {
+                    projected.as_object_mut().unwrap().insert("label".into(), json!(label));
+                    external_actions.push(projected);
+                }
+            }
+            continue;
+        }
+        if !invocable(stream) && stream.get("denSource").is_none() {
+            continue;
+        }
+        let id = stream["denSource"]["sourceOptionId"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| source_id(addon, request, stream));
+        let mut source = json!({
+            "sourceOptionId":id,
+            "readiness":stream["denSource"]["readiness"].as_str().unwrap_or("ready"),
+            "actions":stream["denSource"]["actions"].as_array().cloned().unwrap_or_else(|| vec![json!("play")])
+        });
+        for key in ["name", "description"] {
+            if let Some(value) = stream.get(key) {
+                source[key] = value.clone();
+            }
+        }
+        if stream.get("name").is_none() && stream.get("description").is_none() {
+            if let Some(value) = stream.get("title") {
+                source["legacyTitle"] = value.clone();
+            }
+        }
+        let mut media = stream["denSource"]["media"].as_object().cloned().unwrap_or_default();
+        if let Some(size) = stream["behaviorHints"].get("videoSize") {
+            media.insert("sizeBytes".into(), size.clone());
+        }
+        if !media.is_empty() {
+            source["media"] = Value::Object(media);
+        }
+        if let Some(countries) = stream["behaviorHints"].get("countryWhitelist") {
+            source["countryRestrictions"] = json!({"allow":countries});
+        }
+        if let Some(countries) = stream["behaviorHints"].get("countryBlacklist") {
+            source["countryRestrictions"] = json!({"deny":countries});
+        }
+        let subtitles = stream["subtitles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(project_track)
+            .collect::<Vec<_>>();
+        if !subtitles.is_empty() {
+            source["subtitles"] = Value::Array(subtitles);
+        }
+        if let Some(group) = stream["behaviorHints"].get("bingeGroup") {
+            source["behavior"] = json!({"bingeGroup":group});
+        }
+        sources.push(source);
+    }
+    json!({"sources":sources,"externalActions":external_actions})
+}
+
+fn project_subtitles(answer: &Value) -> Value {
+    let tracks =
+        answer["subtitles"].as_array().into_iter().flatten().filter_map(project_track).collect::<Vec<_>>();
+    json!({"tracks":tracks})
+}
+
+fn project_track(track: &Value) -> Option<Value> {
+    let mut out = json!({
+        "id":track.get("id")?.as_str()?,"language":track.get("lang")?.as_str()?,
+        "delivery":{"url":track.get("url")?.as_str()?}
+    });
+    if let Some(label) = track.get("label") {
+        out["label"] = label.clone();
+    }
+    Some(out)
+}
+
+fn action(addon: &ReadAddon, url: &str, current: &Value) -> Option<Value> {
+    if let Some(rest) = url.strip_prefix("stremio:///detail/") {
+        let mut parts = rest.split('/');
+        let ty = decode(parts.next()?)?;
+        let id = decode(parts.next()?)?;
+        let identity = content_identity(addon, &ty, &id);
+        let mut out = json!({"kind":"content","identity":identity});
+        if let Some(video) = parts.next().and_then(decode) {
+            let content =
+                if current["type"] == ty && current["id"] == id { current.clone() } else { identity };
+            out["video"] = video_identity(&content, &video);
+        }
+        return Some(out);
+    }
+    if let Some(rest) = url.strip_prefix("stremio:///discover/") {
+        let mut parts = rest.splitn(3, '/');
+        let _transport = decode(parts.next()?)?;
+        let ty = decode(parts.next()?)?;
+        let catalog_and_query = parts.next()?;
+        let (catalog, query) = catalog_and_query
+            .split_once('?')
+            .map_or((catalog_and_query, None), |(catalog, query)| (catalog, Some(query)));
+        let catalog = decode(catalog)?;
+        let arguments = query
+            .map(|query| {
+                url::form_urlencoded::parse(query.as_bytes()).fold(Map::new(), |mut out, (key, value)| {
+                    out.insert(key.into_owned(), json!(value));
+                    out
+                })
+            })
+            .unwrap_or_default();
+        return Some(
+            json!({"kind":"catalog","authority":addon.authority,"type":ty,"catalogId":catalog,"arguments":arguments}),
+        );
+    }
+    url.starts_with("https://").then(|| json!({"kind":"external","url":url}))
+}
+
+fn decode(value: &str) -> Option<String> {
+    url::form_urlencoded::parse(format!("v={value}").as_bytes()).next().map(|(_, value)| value.into_owned())
+}
+
+fn invocable(stream: &Value) -> bool {
+    ["url", "ytId", "infoHash", "nzbUrl", "rarUrls", "zipUrls", "7zipUrls", "tgzUrls", "tarUrls"]
+        .iter()
+        .any(|key| stream.get(key).is_some_and(|value| !value.is_null()))
+}
+
+fn content_identity(addon: &ReadAddon, ty: &str, id: &str) -> Value {
+    json!({"namespace":addon.authority,"type":ty,"id":id})
+}
+
+fn video_identity(content: &Value, id: &str) -> Value {
+    json!({"content":content,"id":id})
+}
+
+fn external(meta: &Value, ty: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (field, namespace) in
+        [("imdb_id", "imdb"), ("imdbId", "imdb"), ("moviedb_id", "tmdb"), ("tmdbId", "tmdb")]
+    {
+        if let Some(id) = meta.get(field).and_then(|value| {
+            value.as_str().map(str::to_owned).or_else(|| value.as_u64().map(|id| id.to_string()))
+        }) {
+            let identity = json!({"namespace":namespace,"type":ty,"id":id});
+            if !out.contains(&identity) {
+                out.push(identity);
+            }
+        }
+    }
+    out
+}
+
+fn fields(value: &Value, names: &[(&str, &str)]) -> Map<String, Value> {
+    names
+        .iter()
+        .filter_map(|(from, to)| value.get(*from).cloned().map(|value| ((*to).into(), value)))
+        .collect()
+}
+
+fn source_id(addon: &ReadAddon, request: &Value, stream: &Value) -> String {
+    let bytes = serde_json::to_vec(&(addon.authority.as_str(), request, stream)).unwrap_or_default();
+    format!("src_{}", hex(&Blake2s256::digest(bytes)[..16]))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value.as_array().into_iter().flatten().filter_map(|value| value.as_str().map(str::to_owned)).collect()
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str, (StatusCode, &'static str)> {
+    value.get(key).and_then(Value::as_str).ok_or((StatusCode::BAD_REQUEST, "bad_request"))
+}
+
+fn bad_request() -> Response<Body> {
+    response_json(StatusCode::BAD_REQUEST, &json!({"error":"bad_request"}))
+}
+
+fn compatibility() -> Value {
+    json!([
+        {"feature":"catalog, pagination and search","support":"tested"},
+        {"feature":"metadata, episode videos and inline streams","support":"tested"},
+        {"feature":"streams, subtitles and binge continuity","support":"tested"},
+        {"feature":"live channels and scheduled-video hints","support":"tested"},
+        {"feature":"addon catalogs, player/library callbacks and EPG activity","support":"declared"}
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use base64::Engine;
+    use http_body_util::Full;
+
+    use crate::application::{Hearth, Limits, Options};
+    use crate::den::Den;
+
+    const AUTHORITY: &str = "addon:11111111111111111111111111111111";
+
+    fn addon() -> ReadAddon {
+        ReadAddon { authority: AUTHORITY.into(), url: "https://stock.invalid/config".into() }
+    }
+
+    fn gate_headers(product: &str, client: i64, contract: i64, wire: i64) -> hyper::HeaderMap {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-den-client", product.parse().unwrap());
+        headers.insert("x-den-client-version", client.into());
+        headers.insert("x-den-read-resources", contract.into());
+        headers.insert("x-den-library-wire", wire.into());
+        headers
+    }
+
+    #[test]
+    fn capability_cutover_and_cors_are_pinned() {
+        assert_eq!(capabilities(&Method::GET, &gate_headers("apple-tv", 1534, 1, 6)).status(), 200);
+        assert_eq!(capabilities(&Method::GET, &gate_headers("web", 411, 1, 6)).status(), 200);
+        assert_eq!(capabilities(&Method::GET, &gate_headers("apple-tv", 1533, 1, 6)).status(), 426);
+        assert_eq!(capabilities(&Method::GET, &gate_headers("apple-tv", 1534, 0, 6)).status(), 426);
+        assert_eq!(capabilities(&Method::GET, &gate_headers("apple-tv", 1534, 1, 5)).status(), 426);
+        let preflight = capabilities(&Method::OPTIONS, &hyper::HeaderMap::new());
+        assert_eq!(preflight.status(), 204);
+        assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+        assert!(preflight.headers()["access-control-allow-methods"].to_str().unwrap().contains("POST"));
+    }
+
+    fn fixture_manifest() -> Value {
+        json!({
+            "id":"org.example.stock","version":"2.4.0","name":"Stock Addon","description":"Original",
+            "types":["series"],"idPrefixes":["stock:"],
+            "resources":["catalog",{"name":"meta","types":["series"],"idPrefixes":["stock:"]},{"name":"stream","types":["series"]},"subtitles",{"name":"calendar-sync","types":["series"]}],
+            "catalogs":[{"type":"series","id":"originals","name":"Original series","extra":[{"name":"search"},{"name":"skip"},{"name":"country","isRequired":true}]}],
+            "behaviorHints":{"configurable":true,"configurationRequired":true},
+            "config":[{"key":"token","type":"password","title":"Token","required":true}]
+        })
+    }
+
+    #[test]
+    fn manifest_projection_keeps_dispatch_contract_and_unsupported_epg_visible() {
+        let manifest = fixture_manifest();
+        let projected = project_manifest(&addon(), &manifest);
+        assert_eq!(projected["authority"], AUTHORITY);
+        assert_eq!(projected["resources"][0]["idPrefixes"], json!(["stock:"]));
+        assert_eq!(projected["resources"][4]["support"], "declared");
+        assert_eq!(projected["catalogs"][0]["extras"][2], json!({"name":"country","required":true}));
+        assert!(projected["configuration"]["fields"][0].get("choices").is_none());
+    }
+
+    #[test]
+    fn addon_owned_metadata_live_videos_streams_and_subtitles_reach_neutral_boundary() {
+        let meta = json!({
+            "id":"stock:shared","type":"series","name":"Harbor Lights","background":"https://images.invalid/bg.jpg",
+            "behaviorHints":{"defaultVideoId":"stock:shared:live","isLive":true,"hasScheduledVideos":true},
+            "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true,"streams":[{"title":"Live channel","url":"https://media.invalid/live.m3u8"}]},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
+        });
+        let projected = project_meta(&addon(), &meta, true).unwrap();
+        assert_eq!(projected["identity"], json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"}));
+        assert_eq!(projected["external"], json!([]), "missing TMDB mapping keeps the item");
+        assert_eq!(projected["videos"][0]["identity"]["id"], "stock:shared:live");
+        assert_eq!(projected["videos"][0]["sources"][0]["readiness"], "ready");
+        assert_eq!(projected["behavior"]["hasScheduledVideos"], true);
+
+        let request = json!({"content":projected["identity"],"video":projected["videos"][0]["identity"]});
+        let streams = project_streams(
+            &addon(),
+            &request,
+            &json!({"streams":[{
+            "name":"1080p","description":"Preparing","denSource":{"sourceOptionId":"src_provider","readiness":"preparing","actions":[],"media":{"container":"mp4"}},
+            "subtitles":[{"id":"embedded-es","lang":"spa","url":"https://media.invalid/es.vtt"}],
+            "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200,"countryWhitelist":["ury"]}
+        },{"title":"Legacy","url":"https://media.invalid/episode.m3u8"},{"name":"Watch","externalUrl":"https://watch.invalid/title/7"}]}),
+        );
+        assert_eq!(streams["sources"][0]["readiness"], "preparing");
+        assert_eq!(streams["sources"][0]["media"]["sizeBytes"], 734003200);
+        assert_eq!(streams["sources"][0]["subtitles"][0]["language"], "spa");
+        assert_eq!(streams["sources"][0]["behavior"]["bingeGroup"], "stock-1080p");
+        assert_eq!(streams["sources"][1]["legacyTitle"], "Legacy");
+        assert_eq!(streams["externalActions"][0]["kind"], "external");
+
+        let tracks = project_subtitles(
+            &json!({"subtitles":[{"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}]}),
+        );
+        assert_eq!(tracks["tracks"][0]["delivery"]["url"], "https://subs.invalid/es.vtt");
+    }
+
+    #[test]
+    fn extras_preserve_search_skip_country_and_array_values_in_declaration_order() {
+        let declarations = vec![
+            json!({"name":"search"}),
+            json!({"name":"skip"}),
+            json!({"name":"country","isRequired":true}),
+            json!({"name":"quality"}),
+        ];
+        let arguments =
+            json!({"country":"UY","skip":"100","search":"harbor lights","quality":["1080p","720p"]})
+                .as_object()
+                .unwrap()
+                .clone();
+        validate_arguments(&arguments, &declarations).unwrap();
+        assert_eq!(
+            encode_arguments(&arguments, &declarations),
+            vec![
+                ("search".into(), "harbor lights".into()),
+                ("skip".into(), "100".into()),
+                ("country".into(), "UY".into()),
+                ("quality".into(), "1080p".into()),
+                ("quality".into(), "720p".into())
+            ]
+        );
+        assert_eq!(
+            resource_url(&addon(), &["catalog", "series", "originals"], &encode_arguments(&arguments, &declarations))
+                .unwrap()
+                .as_str(),
+            "https://stock.invalid/config/catalog/series/originals/search=harbor%20lights&skip=100&country=UY&quality=1080p&quality=720p.json"
+        );
+        assert_eq!(
+            resource_url(&addon(), &["stream", "series", "stock:shared:s1e2"], &[]).unwrap().as_str(),
+            "https://stock.invalid/config/stream/series/stock:shared:s1e2.json"
+        );
+        assert_eq!(
+            action(
+                &addon(),
+                "stremio:///discover/https%3A%2F%2Fstock.invalid%2Fmanifest.json/series/originals?genre=Drama",
+                &Value::Null,
+            )
+            .unwrap(),
+            json!({"kind":"catalog","authority":AUTHORITY,"type":"series","catalogId":"originals","arguments":{"genre":"Drama"}})
+        );
+    }
+
+    type Calls = Vec<(String, Vec<(String, String)>)>;
+
+    struct Fixture {
+        manifest: Mutex<Value>,
+        calls: Mutex<Calls>,
+    }
+
+    #[async_trait]
+    impl Reader for Fixture {
+        async fn get(
+            &self,
+            _addon: &ReadAddon,
+            path: &[&str],
+            arguments: &[(String, String)],
+        ) -> Option<Value> {
+            let path = path.join("/");
+            self.calls.lock().unwrap().push((path.clone(), arguments.to_vec()));
+            match path.as_str() {
+                "manifest.json" => Some(self.manifest.lock().unwrap().clone()),
+                "catalog/series/originals" => Some(json!({"metas":[{
+                    "id":if arguments.iter().any(|pair| pair == &("skip".into(),"100".into())) { "stock:page-2" } else { "stock:shared" },
+                    "type":"series","name":"Harbor Lights"
+                }]})),
+                "meta/series/stock:shared" => Some(json!({"meta":{
+                    "id":"stock:shared","type":"series","name":"Harbor Lights",
+                    "behaviorHints":{"defaultVideoId":"stock:shared:live","isLive":true,"hasScheduledVideos":true},
+                    "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
+                }})),
+                "stream/series/stock:shared:live" => Some(json!({"streams":[{
+                    "name":"1080p","url":"https://media.invalid/live.m3u8",
+                    "subtitles":[{"id":"embedded-es","lang":"spa","url":"https://media.invalid/es.vtt"}],
+                    "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200}
+                }]})),
+                "subtitles/series/stock:shared:live" => Some(json!({"subtitles":[
+                    {"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}
+                ]})),
+                _ => None,
+            }
+        }
+    }
+
+    fn fixture_hearth() -> (std::sync::Arc<Hearth>, String) {
+        let config = json!({
+            "iid":"s6fLT-p0FJKZgbkp3iEs2w","ep":0,
+            "addons":[{"authority":"11111111111111111111111111111111","url":"https://stock.invalid/config"}]
+        });
+        let segment =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&config).unwrap());
+        let den = Den::new(None, false, Default::default(), None, "none");
+        let hearth = Hearth::new(None, None, None, None, den, Limits::default(), Options::default());
+        (hearth, segment)
+    }
+
+    async fn call(
+        reader: &dyn Reader,
+        hearth: &Hearth,
+        segment: &str,
+        operation: &str,
+        body: Value,
+    ) -> Value {
+        let request = Request::post(format!("/den/{segment}/read/{operation}"))
+            .header("x-den-read-resources", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-library-wire", "6")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let answer = handle_with(reader, hearth, segment, operation, request).await;
+        assert_eq!(answer.status(), StatusCode::OK, "{operation}");
+        let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fixture_addon_runs_every_read_resource_through_the_route_and_refreshes_capabilities() {
+        let fixture = Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) };
+        let (hearth, segment) = fixture_hearth();
+
+        let addons = call(&fixture, &hearth, &segment, "addons", json!({})).await;
+        assert_eq!(addons["addons"][0]["authority"], AUTHORITY);
+        assert_eq!(addons["addons"][0]["resources"][4]["support"], "declared");
+
+        let catalog_request = |arguments| {
+            json!({
+                "authority":AUTHORITY,"catalogId":"originals","type":"series","arguments":arguments
+            })
+        };
+        let first =
+            call(&fixture, &hearth, &segment, "catalog", catalog_request(json!({"country":"UY"}))).await;
+        let page = call(
+            &fixture,
+            &hearth,
+            &segment,
+            "catalog",
+            catalog_request(json!({"country":"UY","skip":"100"})),
+        )
+        .await;
+        let search = call(
+            &fixture,
+            &hearth,
+            &segment,
+            "catalog",
+            catalog_request(json!({"country":"SE","search":"harbor lights"})),
+        )
+        .await;
+        assert_eq!(first["items"][0]["identity"]["id"], "stock:shared");
+        assert_eq!(first["items"][0]["external"], json!([]));
+        assert_eq!(page["items"][0]["identity"]["id"], "stock:page-2");
+        assert_eq!(search["items"][0]["identity"]["namespace"], AUTHORITY);
+
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let metadata = call(&fixture, &hearth, &segment, "metadata", json!({
+            "authority":AUTHORITY,"content":content,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared"},"arguments":{}
+        })).await;
+        let video = metadata["videos"][0]["identity"].clone();
+        assert_eq!(metadata["videos"][1]["season"], 1);
+        assert_eq!(metadata["behavior"]["isLive"], true);
+        let sources = call(&fixture, &hearth, &segment, "sources", json!({
+            "authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{"quality":["1080p","720p"]}
+        })).await;
+        assert_eq!(sources["sources"][0]["behavior"]["bingeGroup"], "stock-1080p");
+        assert_eq!(sources["sources"][0]["subtitles"][0]["language"], "spa");
+        let subtitles = call(&fixture, &hearth, &segment, "subtitles", json!({
+            "authority":AUTHORITY,"content":content,"video":video,"locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared:live"},"arguments":{"videoHash":"0123456789abcdef","videoSize":"734003200","filename":"Harbor.Live.mkv"}
+        })).await;
+        assert_eq!(subtitles["tracks"][0]["label"], "Español [CC]");
+
+        fixture.manifest.lock().unwrap()["name"] = json!("Stock Addon Reconfigured");
+        let refreshed = call(&fixture, &hearth, &segment, "addons", json!({})).await;
+        assert_eq!(refreshed["addons"][0]["name"], "Stock Addon Reconfigured");
+        assert_eq!(refreshed["addons"][0]["authority"], AUTHORITY);
+
+        let calls = fixture.calls.lock().unwrap();
+        assert!(calls.iter().any(|(path, arguments)| {
+            path == "catalog/series/originals"
+                && arguments
+                    == &vec![("search".into(), "harbor lights".into()), ("country".into(), "SE".into())]
+        }));
+        assert!(calls.iter().any(|(path, arguments)| {
+            path == "subtitles/series/stock:shared:live" && arguments.len() == 3
+        }));
+    }
+}

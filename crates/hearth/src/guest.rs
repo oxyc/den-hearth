@@ -329,7 +329,7 @@ fn manifest(opened: &Opened, method: &Method) -> Response<Body> {
     if members.is_empty() {
         return refused(StatusCode::BAD_REQUEST);
     }
-    let value = den::manifest(Some(&den::Install { iid: None, members }));
+    let value = den::manifest(Some(&den::Install { iid: None, members, addons: Vec::new() }));
     let body =
         if *method == Method::HEAD { Bytes::new() } else { Bytes::from(serde_json::to_vec(&value).unwrap()) };
     Response::builder()
@@ -479,7 +479,7 @@ mod tests {
 
     fn opened(members: Vec<&'static str>) -> Opened {
         Opened {
-            personal: Some(("personal".into(), den::Install { iid: None, members })),
+            personal: Some(("personal".into(), den::Install { iid: None, members, addons: Vec::new() })),
             host: OpenedHost {
                 den: None,
                 scout: Some("host-scout".into()),
@@ -510,8 +510,10 @@ mod tests {
     #[test]
     fn a_migrated_host_hearth_install_is_the_remux_and_subtitle_fallback() {
         let mut opened = opened(vec!["scout", "subs"]);
-        opened.host.den =
-            Some(("host-hearth".into(), den::Install { iid: None, members: vec!["scout", "subs", "reel"] }));
+        opened.host.den = Some((
+            "host-hearth".into(),
+            den::Install { iid: None, members: vec!["scout", "subs", "reel"], addons: Vec::new() },
+        ));
         let sources = playback_sources(&opened);
         assert_eq!(sources.direct, Some("personal"), "the guest's personal Scout stays preferred");
         assert_eq!(sources.remux_scout.as_deref(), Some("http://den-hearth.invalid/den/host-hearth"));

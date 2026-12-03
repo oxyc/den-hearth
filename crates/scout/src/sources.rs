@@ -20,6 +20,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use den_upstream::guard::{bare_host as host_str, is_refusal, literal_refused};
 use den_upstream::{ClientProfile, Guard, Redirect};
+use futures_util::StreamExt;
 
 use crate::hostlimit::{new_bounded_host_limiter, HostLimiter};
 use crate::scrape::{DoError, Doer};
@@ -56,7 +57,7 @@ pub(crate) fn normalize_sources(raw: &[String]) -> Vec<String> {
 /// it stands for. Anything but a plain https URL is refused — no credentials, query or fragment, which a
 /// stream path would not keep — and so is a host that is literally a non-public address. The dial guard
 /// is the real defence; this keeps a link that can never work out of the config.
-fn normalize_source(s: &str) -> Option<String> {
+pub fn normalize_source(s: &str) -> Option<String> {
     let s = s.trim();
     let s = match s.strip_prefix("stremio://") {
         Some(rest) => format!("https://{rest}"),
@@ -131,7 +132,7 @@ pub(crate) use den_net::is_public as public_addr;
 ///  - the same literal check runs on every redirect hop in [`redirect_verdict`], and a redirect to a name goes
 ///    through the resolver like any other.
 #[derive(Clone)]
-pub(crate) struct SourceClient {
+pub struct SourceClient {
     client: reqwest::Client,
 }
 
@@ -148,7 +149,7 @@ pub(crate) fn source_profile() -> ClientProfile {
         .guard(Guard::PublicDial)
 }
 
-pub(crate) fn new_source_client() -> SourceClient {
+pub fn new_source_client() -> SourceClient {
     // An error here can only come from the static configuration above, never from the network.
     let client = source_profile().build().expect("the household source client's static configuration builds");
     SourceClient { client }
@@ -168,6 +169,31 @@ impl Doer for SourceClient {
                 Box::new(e.without_url()) as DoError
             }
         })
+    }
+}
+
+impl SourceClient {
+    /// Fetch one configured addon's bounded JSON resource through the same public-address guard used by Scout.
+    pub async fn json(&self, url: url::Url) -> Result<serde_json::Value, ()> {
+        const MAX_JSON: usize = 4 * 1024 * 1024;
+        let request = self.client.get(url).build().map_err(|_| ())?;
+        let response = self.do_request(request).await.map_err(|_| ())?;
+        if !response.status().is_success() {
+            return Err(());
+        }
+        if response.content_length().is_some_and(|length| length > MAX_JSON as u64) {
+            return Err(());
+        }
+        let mut bytes = Vec::new();
+        let mut body = response.bytes_stream();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|_| ())?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_JSON {
+                return Err(());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| ())
     }
 }
 

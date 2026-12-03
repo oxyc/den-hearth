@@ -26,6 +26,7 @@
 use std::io::Write;
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use blake2::{Blake2s256, Digest};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use hyper::header::{HeaderValue, ACCEPT_ENCODING, CONTENT_ENCODING};
@@ -62,6 +63,8 @@ pub enum Route {
     Wanted(String),
     /// `PUT /den/<config>/wake/target`: register this installed TV with the local wake controller.
     WakeTarget(String),
+    /// `/den/<config>/read/<operation>`: provider-neutral configured-addon resources.
+    Read(String, String),
     /// A path as Scout, Subtitles or Reel routes it.
     Scout(String),
     Subs(String),
@@ -126,6 +129,9 @@ pub fn route(path: &str) -> Route {
             Route::PlaybackSession(config.to_string(), rest)
         }
         (config, Some("wanted")) if third.is_none() => Route::Wanted(config.to_string()),
+        (config, Some("read")) if third.is_some() && segments.next().is_none() => {
+            Route::Read(config.to_string(), third.unwrap().to_string())
+        }
         (config, Some("wake")) if third == Some("target") && segments.next().is_none() => {
             Route::WakeTarget(config.to_string())
         }
@@ -330,6 +336,7 @@ impl Den {
             | Route::PlaybackSession(_, _)
             | Route::Wanted(_)
             | Route::WakeTarget(_)
+            | Route::Read(_, _)
             | Route::Scout(_)
             | Route::Subs(_)
             | Route::Reel(_)
@@ -357,10 +364,17 @@ impl Den {
         };
         terms.revocation.check(iid.as_deref(), ep)?;
         let mut members = Vec::new();
+        let mut legacy_sources = Vec::new();
         for slice in SLICES.into_iter().filter(|slice| whole.contains_key(*slice)) {
             let json = den_seal::addon::slice_json(&opened.json, slice).ok_or(Rejected::Undecodable)?;
             let accepted = match slice {
-                "scout" => den_scout::config::validate_config(&json).is_some(),
+                "scout" => match den_scout::config::validate_config(&json) {
+                    Some(config) => {
+                        legacy_sources = config.sources;
+                        true
+                    }
+                    None => false,
+                },
                 "subs" => den_subtitles::is_valid_config(&json),
                 _ => den_reel::is_valid_config(&json),
             };
@@ -369,10 +383,44 @@ impl Den {
             }
             members.push(slice);
         }
-        if members.is_empty() {
+        let mut addons = Vec::new();
+        match whole.get("addons") {
+            None => {}
+            Some(Value::Array(entries)) => {
+                for entry in entries {
+                    let (Some(authority), Some(url)) = (entry["authority"].as_str(), entry["url"].as_str())
+                    else {
+                        return Err(Rejected::Undecodable);
+                    };
+                    if authority.len() != 32
+                        || !authority
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    {
+                        return Err(Rejected::Undecodable);
+                    }
+                    let url = den_scout::sources::normalize_source(url).ok_or(Rejected::Undecodable)?;
+                    if addons.iter().any(|addon: &ReadAddon| addon.authority == authority) {
+                        return Err(Rejected::Undecodable);
+                    }
+                    addons.push(ReadAddon { authority: format!("addon:{authority}"), url });
+                }
+            }
+            Some(_) => return Err(Rejected::Undecodable),
+        }
+        if addons.is_empty() {
+            let installation = iid.as_deref().unwrap_or(blob);
+            addons.extend(legacy_sources.into_iter().enumerate().map(|(index, url)| {
+                let digest =
+                    Blake2s256::digest(format!("den-read-addon-v1\0{installation}\0{index}").as_bytes());
+                let authority = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                ReadAddon { authority: format!("addon:{authority}"), url }
+            }));
+        }
+        if members.is_empty() && addons.is_empty() {
             return Err(Rejected::Undecodable);
         }
-        Ok(Install { iid, members })
+        Ok(Install { iid, members, addons })
     }
 }
 
@@ -382,6 +430,14 @@ pub struct Install {
     pub iid: Option<String>,
     /// The members it has, in `SLICES` order.
     pub members: Vec<&'static str>,
+    /// Configured generic addons. Their authority survives endpoint/configuration changes in the sealed record.
+    pub addons: Vec<ReadAddon>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadAddon {
+    pub authority: String,
+    pub url: String,
 }
 
 static LOG: den_http::log::LimitedLog = den_http::log::LimitedLog::new();
