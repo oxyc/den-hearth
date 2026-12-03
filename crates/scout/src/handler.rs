@@ -8,10 +8,14 @@
 
 mod discovery;
 mod playback;
-mod presentation;
+pub(crate) mod presentation;
 use discovery::{managed_audio_choice, managed_candidates};
 #[cfg(test)]
 pub(crate) use presentation::queued_body;
+use presentation::{
+    parse_source_presentation, source_option_id, source_presentation_advertisement,
+    source_presentation_fields, DenSource, SourcePresentationAdvertisement, SourcePresentationRequest,
+};
 pub(crate) use presentation::{write_queued, write_queued_body};
 
 use std::borrow::Cow;
@@ -669,11 +673,15 @@ fn cached_list_nonempty(body: &str) -> bool {
 #[derive(Serialize)]
 struct StreamOut {
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
     title: String,
     url: String,
     attributes: crate::attributes::StreamAttributes,
     #[serde(rename = "behaviorHints")]
     behavior_hints: StreamHints,
+    #[serde(rename = "denSource", skip_serializing_if = "Option::is_none")]
+    den_source: Option<DenSource>,
 }
 
 #[derive(Serialize)]
@@ -692,6 +700,8 @@ struct StreamHints {
 #[derive(Serialize)]
 struct StreamsResponse {
     streams: Vec<StreamOut>,
+    #[serde(rename = "denSourcePresentation", skip_serializing_if = "Option::is_none")]
+    source_presentation: Option<SourcePresentationAdvertisement>,
     /// Present only for ?debug=1. Omitted when absent, so a normal response is byte-identical to what it was
     /// before this existed — which matters, because the ETag is a hash of it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -700,7 +710,14 @@ struct StreamsResponse {
     den: AnswerEnvelope,
 }
 
-fn to_stremio_stream(s: &RawStream, sid: &StreamId, play_url: &dyn Fn(&PlayTarget) -> String) -> StreamOut {
+fn to_stremio_stream(
+    s: &RawStream,
+    sid: &StreamId,
+    config_blob: &str,
+    truth: &CacheTruth,
+    presentation: Option<&SourcePresentationRequest>,
+    play_url: &dyn Fn(&PlayTarget) -> String,
+) -> StreamOut {
     let mut target = PlayTarget {
         info_hash: s.info_hash.clone(),
         file_idx: s.file_idx,
@@ -717,11 +734,15 @@ fn to_stremio_stream(s: &RawStream, sid: &StreamId, play_url: &dyn Fn(&PlayTarge
     }
     let url = play_url(&target);
     let attrs = stream_attributes_ref(s);
+    let presented = presentation.map(|request| {
+        source_presentation_fields(request, s, &attrs, truth, source_option_id(config_blob, sid, s))
+    });
     // Counted here rather than at the scrape: this is the one place every stream a client is actually
     // offered passes through, which is the population oxyc/den#26 estimates and nothing measures.
     metrics().release(&attrs);
     StreamOut {
-        name: "Den Scout".to_owned(),
+        name: presented.as_ref().map_or_else(|| "Den Scout".to_owned(), |p| p.name.clone()),
+        description: presented.as_ref().map(|p| p.description.clone()),
         title: s.title.clone(), // raw release name
         behavior_hints: StreamHints {
             binge_group: binge_group_of(s),
@@ -730,6 +751,7 @@ fn to_stremio_stream(s: &RawStream, sid: &StreamId, play_url: &dyn Fn(&PlayTarge
         },
         url,
         attributes: attrs,
+        den_source: presented.map(|p| p.den_source),
     }
 }
 
@@ -868,6 +890,7 @@ struct ListJob {
     origin: String,
     cache_key: String,
     client: Option<ClientPlayable>,
+    source_presentation: Option<SourcePresentationRequest>,
     rid: String,
     /// Built past the kept indexer answers (`?fresh=1`).
     fresh: bool,
@@ -879,7 +902,13 @@ struct ListJob {
 }
 
 impl ListJob {
-    fn new(config: Config, key: ListKey<'_>, client: Option<ClientPlayable>, rid: String) -> ListJob {
+    fn new(
+        config: Config,
+        key: ListKey<'_>,
+        client: Option<ClientPlayable>,
+        source_presentation: Option<SourcePresentationRequest>,
+        rid: String,
+    ) -> ListJob {
         ListJob {
             config,
             config_blob: key.config_blob.to_owned(),
@@ -887,6 +916,7 @@ impl ListJob {
             origin: key.origin.to_owned(),
             cache_key: key.cache_key.to_owned(),
             client,
+            source_presentation,
             rid,
             fresh: false,
             early: false,

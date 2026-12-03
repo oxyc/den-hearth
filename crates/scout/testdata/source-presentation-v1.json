@@ -1,0 +1,58 @@
+{
+  "structuredMedia": {
+    "container": "mkv",
+    "videoCodec": "hevc",
+    "audioCodecs": ["eac3"],
+    "frameRate": {"numerator": 24000, "denominator": 1001},
+    "languages": ["en", "sv"],
+    "sizeBytes": 12884901888
+  },
+  "subtitleHints": ["en"],
+  "cases": [
+    {
+      "name": "ready in English",
+      "locale": "en-US",
+      "stream": {"cached": true, "held": true, "cacheKnown": true, "seeders": 37},
+      "holder": "torbox",
+      "expected": {
+        "name": "4K • WEB-DL • HDR • 12 GB",
+        "description": "TorBox · 37 seeders · Ready",
+        "readiness": "ready",
+        "actions": ["play"]
+      }
+    },
+    {
+      "name": "preparing in Swedish",
+      "locale": "sv-SE",
+      "stream": {"cached": false, "held": true, "cacheKnown": true, "seeders": 1},
+      "expected": {
+        "name": "4K • WEB-DL • HDR • 12 GB",
+        "description": "1 seedare · Förbereder källan",
+        "readiness": "preparing",
+        "actions": []
+      }
+    },
+    {
+      "name": "unavailable in English",
+      "locale": "en-US",
+      "stream": {"cached": false, "held": false, "cacheKnown": true},
+      "expected": {
+        "name": "4K • WEB-DL • HDR • 12 GB",
+        "description": "Not available yet",
+        "readiness": "unavailable",
+        "actions": ["prepare"]
+      }
+    },
+    {
+      "name": "unknown in Swedish",
+      "locale": "sv-SE",
+      "stream": {"cached": false, "held": false, "cacheKnown": false},
+      "expected": {
+        "name": "4K • WEB-DL • HDR • 12 GB",
+        "description": "Tillgänglighet okänd",
+        "readiness": "unknown",
+        "actions": []
+      }
+    }
+  ]
+}
