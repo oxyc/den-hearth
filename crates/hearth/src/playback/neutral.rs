@@ -409,7 +409,7 @@ async fn prepare(
     };
     let op = match begin(hearth, auth, "prepare", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "prepare", &input.request_id).await {
@@ -460,7 +460,7 @@ async fn start(
     }
     let op = match begin(hearth, auth, "start", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "start", &input.request_id).await {
@@ -549,7 +549,7 @@ async fn retry_preparation(
     }
     let op = match begin(hearth, auth, "preparation_retry", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "preparation_retry", &input.request_id).await {
@@ -607,7 +607,7 @@ async fn retry_session(
     }
     let op = match begin(hearth, auth, "session_retry", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "session_retry", &input.request_id).await {
@@ -615,7 +615,7 @@ async fn retry_session(
     }
     let (session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if let Some(retry_at) =
         failure_of(&prep.result).and_then(|failure| failure.retry_at).filter(|retry_at| now_ms() < *retry_at)
@@ -667,7 +667,7 @@ async fn renew(
     }
     let op = match begin(hearth, auth, "renew", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "renew", &input.request_id).await {
@@ -675,7 +675,7 @@ async fn renew(
     }
     let (session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !matches!(prep.result, Prepared::Ready(_)) {
         return error(StatusCode::CONFLICT, "renew_not_available");
@@ -717,7 +717,7 @@ async fn replace(
     }
     let op = match begin(hearth, auth, "replace", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "replace", &input.request_id).await {
@@ -725,7 +725,7 @@ async fn replace(
     }
     let (session, old) = match owned_session_and_preparation(hearth, auth, session_id).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !matches!(old.result, Prepared::Ready(_))
         && failure_of(&old.result).is_none_or(|failure| failure.scope != "source")
@@ -787,7 +787,7 @@ async fn tracks(
     }
     let op = match begin(hearth, auth, "tracks", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "tracks", &input.request_id).await {
@@ -795,7 +795,7 @@ async fn tracks(
     }
     let (session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
         Ok(value) => value,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let audio = input.audio.as_deref().unwrap_or(&session.requested_audio);
     let subtitle = input.subtitle.as_deref().unwrap_or(&session.requested_subtitle);
@@ -856,7 +856,7 @@ async fn close_preparation(
     }
     let op = match begin(hearth, auth, "close_preparation", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "close_preparation", &input.request_id).await {
@@ -900,7 +900,7 @@ async fn close_session(
     }
     let op = match begin(hearth, auth, "close_session", &input.request_id, &raw).await {
         Ok(op) => op,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "close_session", &input.request_id).await {
@@ -1114,9 +1114,9 @@ async fn begin(
     kind: &str,
     request_id: &str,
     value: &Value,
-) -> Result<Arc<Mutex<()>>, Response<Body>> {
+) -> Result<Arc<Mutex<()>>, Box<Response<Body>>> {
     if !valid_id(request_id) {
-        return Err(error(StatusCode::BAD_REQUEST, "bad_request"));
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request")));
     }
     let input = Bytes::from(serde_json::to_vec(value).expect("a JSON value serializes"));
     let key = (auth.owner.clone(), kind.to_string(), request_id.to_string());
@@ -1125,11 +1125,11 @@ async fn begin(
         return if record.input == input {
             Ok(record.gate.clone())
         } else {
-            Err(error(StatusCode::CONFLICT, "idempotency_conflict"))
+            Err(Box::new(error(StatusCode::CONFLICT, "idempotency_conflict")))
         };
     }
     if state.mutations.len() >= MAX_MUTATIONS {
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable"));
+        return Err(Box::new(error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")));
     }
     let gate = Arc::new(Mutex::new(()));
     state.mutations.insert(key, Mutation { input, gate: gate.clone(), completed: None });
@@ -1159,16 +1159,16 @@ async fn owned_session_and_preparation(
     hearth: &Hearth,
     auth: &Auth,
     session_id: &str,
-) -> Result<(Session, Preparation), Response<Body>> {
+) -> Result<(Session, Preparation), Box<Response<Body>>> {
     let state = hearth.playback.neutral.lock().await;
     let Some(session) = state.sessions.get(session_id) else {
-        return Err(error(StatusCode::NOT_FOUND, "not_found"));
+        return Err(Box::new(error(StatusCode::NOT_FOUND, "not_found")));
     };
     if session.owner != auth.owner {
-        return Err(error(StatusCode::FORBIDDEN, "not_allowed"));
+        return Err(Box::new(error(StatusCode::FORBIDDEN, "not_allowed")));
     }
     if session.closed {
-        return Err(error(StatusCode::GONE, "session_closed"));
+        return Err(Box::new(error(StatusCode::GONE, "session_closed")));
     }
     let prep = state.preparations.get(&session.preparation).expect("a session owns a preparation");
     Ok((session.clone(), prep.clone()))
