@@ -29,6 +29,8 @@ struct Fake {
     listings: Mutex<HashMap<String, Value>>,
     asked: Mutex<Vec<String>>,
     adds: Mutex<Vec<String>>,
+    operation_ids: Mutex<Vec<Option<String>>>,
+    add_statuses: Mutex<HashMap<String, StatusCode>>,
 }
 
 struct Shared(Arc<Fake>);
@@ -52,10 +54,12 @@ impl Finder for Shared {
         &'a self,
         _: &'a Hearth,
         url: &'a str,
+        operation_id: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StatusCode> + Send + 'a>> {
         Box::pin(async move {
             self.0.adds.lock().unwrap().push(url.to_owned());
-            StatusCode::ACCEPTED
+            self.0.operation_ids.lock().unwrap().push(operation_id.map(str::to_owned));
+            self.0.add_statuses.lock().unwrap().get(url).copied().unwrap_or(StatusCode::ACCEPTED)
         })
     }
 }
@@ -69,6 +73,12 @@ impl Fake {
     }
     fn adds(&self) -> Vec<String> {
         self.adds.lock().unwrap().clone()
+    }
+    fn operation_ids(&self) -> Vec<Option<String>> {
+        self.operation_ids.lock().unwrap().clone()
+    }
+    fn add_status(&self, url: &str, status: StatusCode) {
+        self.add_statuses.lock().unwrap().insert(url.to_owned(), status);
     }
 }
 
@@ -88,6 +98,30 @@ fn season_pack() -> Value {
             "attributes": {"resolution": "1080p", "cached": false, "seeders": 4},
             "denSource": {"sourceOptionId":"src-season-pack","readiness":"preparing"},
         }],
+        "den": {"answerKind": "live", "coverage": {"sources": [{"outcome": "answered"}]}},
+    })
+}
+
+fn ranked_alternatives() -> Value {
+    json!({
+        "streams": [
+            {
+                "name": "Den",
+                "title": "Candidate A",
+                "url": "http://node.test/den/p/DEAD-A",
+                "behaviorHints": {"filename": "candidate-a.mkv"},
+                "attributes": {"resolution": "1080p", "cached": false, "seeders": 20},
+                "denSource": {"sourceOptionId":"src-a","readiness":"preparing"},
+            },
+            {
+                "name": "Den",
+                "title": "Candidate B",
+                "url": "http://node.test/den/p/WORKING-B",
+                "behaviorHints": {"filename": "candidate-b.mkv"},
+                "attributes": {"resolution": "720p", "cached": false, "seeders": 10},
+                "denSource": {"sourceOptionId":"src-b","readiness":"preparing"},
+            }
+        ],
         "den": {"answerKind": "live", "coverage": {"sources": [{"outcome": "answered"}]}},
     })
 }
@@ -216,6 +250,136 @@ async fn the_active_job_scheduler_selects_starts_observes_and_completes_without_
 }
 
 #[tokio::test]
+async fn the_active_job_scheduler_selects_an_alternative_after_the_first_release_disappears() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", season_pack());
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(fake.adds(), ["http://node.test/den/p/TICKET3"]);
+
+    let mut alternative = season_pack();
+    alternative["streams"][0]["url"] = json!("http://node.test/den/p/TICKET4");
+    alternative["streams"][0]["behaviorHints"]["filename"] =
+        json!("Rebecka.Martinsson.S02E03.720p.WEB-DL-alternative.mkv");
+    alternative["streams"][0]["denSource"]["sourceOptionId"] = json!("src-alternative");
+    fake.list("tt6189176:2:3", alternative);
+
+    crate::jobs::tick(&hearth, t0 + 15_000).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("wanted"));
+
+    crate::jobs::tick(&hearth, t0 + DAY).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("active"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/TICKET3", "http://node.test/den/p/TICKET4"]);
+    let operation_ids = fake.operation_ids();
+    assert_ne!(operation_ids[0], operation_ids[1], "the alternative reused the vanished release's operation");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_advances_after_scout_rejects_a_fresh_release_as_dead() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::NOT_FOUND);
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+    crate::jobs::tick(&hearth, t0 + 1).await;
+
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("active"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A", "http://node.test/den/p/WORKING-B"]);
+    let operation_ids = fake.operation_ids();
+    assert_ne!(operation_ids[0], operation_ids[1], "the alternative reused the rejected add operation");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_advances_after_scout_rejects_a_converted_release_as_dead() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::NOT_FOUND);
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+    hearth.jobs.select_release_for_test(&job_id, "candidate-a.mkv");
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+    crate::jobs::tick(&hearth, t0 + 1).await;
+
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("active"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A", "http://node.test/den/p/WORKING-B"]);
+    let operation_ids = fake.operation_ids();
+    assert_ne!(operation_ids[0], operation_ids[1], "the alternative reused the rejected add operation");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_retries_the_same_release_after_a_transient_add_failure() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::SERVICE_UNAVAILABLE);
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    crate::jobs::tick(&hearth, t0 + 1).await;
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A"]);
+
+    crate::jobs::tick(&hearth, t0 + wanted::UNANSWERED_WAIT_MS).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+    assert_eq!(
+        fake.adds(),
+        ["http://node.test/den/p/DEAD-A", "http://node.test/den/p/DEAD-A"],
+        "a transient failure advanced to the alternative instead of retrying the selected release"
+    );
+    let operation_ids = fake.operation_ids();
+    assert_eq!(operation_ids[0], operation_ids[1], "the transport retry changed its durable operation");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_advances_later_work_and_cancellation_fairly() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", season_pack());
+    let mut fourth = season_pack();
+    fourth["streams"][0]["url"] = json!("http://node.test/den/p/TICKET4");
+    fourth["streams"][0]["behaviorHints"]["filename"] =
+        json!("Rebecka.Martinsson.S02E04.1080p.AMZN.WEB-DL.DD+2.0.H.264-playWEB.mkv");
+    fourth["streams"][0]["denSource"]["sourceOptionId"] = json!("src-episode-four");
+    fake.list("tt6189176:2:4", fourth);
+    let first = hearth.jobs.enqueue_for_test(&config(), serde_json::from_value(episode(3, t0)).unwrap(), t0);
+    let second = hearth.jobs.enqueue_for_test(&config(), serde_json::from_value(episode(4, t0)).unwrap(), t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(hearth.jobs.state_for_test(&first).as_deref(), Some("active"));
+    crate::jobs::tick(&hearth, t0 + 15_000).await;
+    assert_eq!(hearth.jobs.state_for_test(&second).as_deref(), Some("active"));
+    assert_eq!(
+        fake.adds(),
+        ["http://node.test/den/p/TICKET3", "http://node.test/den/p/TICKET4"],
+        "the first active job monopolized the next scheduler tick"
+    );
+
+    hearth.jobs.cancel_for_test(&second, t0 + 20_000);
+    assert!(hearth.jobs.has_execution_for_test(&second), "unique provider work did not await cancellation");
+    crate::jobs::tick(&hearth, t0 + 30_000).await;
+    assert_eq!(hearth.jobs.state_for_test(&first).as_deref(), Some("active"));
+    assert!(hearth.jobs.has_execution_for_test(&second));
+    crate::jobs::tick(&hearth, t0 + 45_000).await;
+    assert!(!hearth.jobs.has_execution_for_test(&second), "pending cancellation made no scheduler progress");
+    assert_eq!(hearth.jobs.state_for_test(&first).as_deref(), Some("active"));
+}
+
+#[tokio::test]
 async fn nothing_is_searched_before_the_episode_airs() {
     let (hearth, fake) = plain_node();
     let t0 = wanted::now_ms();
@@ -333,6 +497,19 @@ async fn den_core_decides_and_never_adds_a_release_tried_or_in_flight_again() {
         .unwrap()
         .iter()
         .all(|i| i["state"] == "searching" && i["retries"] == 1));
+}
+
+#[tokio::test]
+async fn converted_adoption_sends_the_durable_operation_id() {
+    let (hearth, fake) = plain_node();
+    fake.list("tt6189176:2:3", season_pack());
+    let item: wanted::Item = serde_json::from_value(episode(3, wanted::now_ms())).unwrap();
+    let identity = "rebecka.martinsson.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-playweb.mkv";
+    let result =
+        wanted::start_converted_preparation(&hearth, &config(), &item, identity, "op_00e2e7f827aeccd2", true)
+            .await;
+    assert!(matches!(result, wanted::PreparationStart::Started { .. }));
+    assert_eq!(fake.operation_ids(), [Some("op_00e2e7f827aeccd2".into())]);
 }
 
 #[tokio::test]

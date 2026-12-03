@@ -260,6 +260,7 @@ where
         den::Route::Wanted(config) => wanted::handle(hearth, &config, req).await,
         den::Route::Jobs(config, path) => jobs::handle(hearth, &config, &path, req).await,
         den::Route::JobsCutover => jobs::cutover(hearth, req).await,
+        den::Route::JobsSeasonCatalog => jobs::season_catalog(hearth, req).await,
         den::Route::WakeTarget(config) => wake::handle(hearth, &config, req).await,
         den::Route::Read(config, operation) => read::handle(hearth, &config, &operation, req).await,
         den::Route::Guest => guest::handle(hearth, req).await,

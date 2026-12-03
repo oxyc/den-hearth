@@ -51,6 +51,8 @@ pub enum Route {
     Guest,
     /// Edge-authenticated one-way queue cutover control.
     JobsCutover,
+    /// Edge-authenticated ordered season knowledge for contract-only job starts.
+    JobsSeasonCatalog,
     /// A short-lived, unguessable indexed subtitle capability.
     Sidecar(String, usize),
     /// A short-lived end capability that seals terminal player evidence to the household.
@@ -87,6 +89,7 @@ pub fn route(path: &str) -> Route {
         "/config-key" => return Route::ConfigKey,
         "/_guest" => return Route::Guest,
         "/_internal/jobs/cutover" => return Route::JobsCutover,
+        "/_internal/jobs/season-catalog" => return Route::JobsSeasonCatalog,
         // The page's "Test token" button: a pasted token, no config.
         "/validate" => return Route::Scout(path.to_string()),
         _ => {}
@@ -347,6 +350,7 @@ impl Den {
             }
             Route::Guest
             | Route::JobsCutover
+            | Route::JobsSeasonCatalog
             | Route::Sidecar(_, _)
             | Route::Receipt(_)
             | Route::Playback(_)

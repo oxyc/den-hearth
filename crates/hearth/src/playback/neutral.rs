@@ -855,6 +855,7 @@ async fn retry_preparation(
         None,
     )
     .await;
+    hearth.jobs.settle_playback(&prep.job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
     prep.degraded = result_degraded(&result);
@@ -915,6 +916,7 @@ async fn retry_session(
         underlying_sid(&prep.result).as_deref(),
     )
     .await;
+    hearth.jobs.settle_playback(&prep.job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
     current.degraded = result_degraded(&result);
@@ -1018,6 +1020,7 @@ async fn replace(
         complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
         return session_response(&state, auth, session_id);
     }
+    hearth.jobs.settle_playback(&old.job_id, durable_job_outcome(&result), now_ms() as i64);
     let new = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
