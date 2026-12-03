@@ -454,6 +454,42 @@ impl Playback {
             },
         );
     }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_playback_response_for_test(
+        &self,
+        owner: &str,
+        config: &str,
+        key: &str,
+        request: Value,
+        response: (StatusCode, Value),
+    ) {
+        let (status, body) = response;
+        let (request, direct_failed, direct_only, subtitle_track, _) =
+            validate_request(request).expect("valid playback fixture");
+        let canonical = Bytes::from(
+            serde_json::to_vec(
+                &json!({"request": request, "directFailed": direct_failed, "directOnly": direct_only,
+                        "subtitleTrack": subtitle_track, "receiptTitle": Value::Null}),
+            )
+            .unwrap(),
+        );
+        self.records.lock().await.insert(
+            (owner.to_string(), config.to_string(), key.to_string()),
+            Record {
+                request: canonical,
+                gate: Arc::new(Mutex::new(())),
+                completed: Some((
+                    Instant::now(),
+                    ReplayState::Committed(Snapshot {
+                        status,
+                        headers: HeaderMap::new(),
+                        body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                    }),
+                )),
+            },
+        );
+    }
 }
 
 fn answer(status: StatusCode, error: &str, retry_after: Option<&'static str>) -> Response<Body> {

@@ -713,7 +713,9 @@ async fn start(
         };
         let content = Content { imdb, season, episode };
         let context = RunContext::new(parts);
-        let result = run(hearth, sources, &context, &input.request_id, &content, selection, None).await;
+        let result =
+            run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
+                .await;
         let prep = Preparation {
             owner: auth.owner.clone(),
             handle: id("prep"),
@@ -807,8 +809,16 @@ async fn retry_preparation(
         return reply(StatusCode::CONFLICT, value);
     }
     let context = RunContext::new(parts);
-    let result =
-        run(hearth, sources, &context, &input.request_id, &prep.content, &prep.selection, None).await;
+    let result = run_accepted_attempt(
+        hearth,
+        sources,
+        &context,
+        &input.request_id,
+        &prep.content,
+        &prep.selection,
+        None,
+    )
+    .await;
     let mut state = hearth.playback.neutral.lock().await;
     let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
     prep.degraded = result_degraded(&result);
@@ -859,7 +869,7 @@ async fn retry_session(
     if failure_of(&prep.result).is_none() {
         return error(StatusCode::CONFLICT, "retry_not_available");
     }
-    let result = run(
+    let result = run_accepted_attempt(
         hearth,
         sources,
         &RunContext::new(parts),
@@ -905,7 +915,7 @@ async fn renew(
     if !matches!(prep.result, Prepared::Ready(_)) {
         return error(StatusCode::CONFLICT, "renew_not_available");
     }
-    let result = run(
+    let result = run_accepted_attempt(
         hearth,
         sources,
         &RunContext::new(parts),
@@ -1178,6 +1188,26 @@ async fn run(
         RunOptions { request_id, content, selection, replaces, audio_track: None, subtitle_track: None },
     )
     .await
+}
+
+async fn run_accepted_attempt(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    context: &RunContext,
+    request_id: &str,
+    content: &Content,
+    selection: &Selection,
+    replaces: Option<&str>,
+) -> Prepared {
+    let result = run(hearth, sources, context, request_id, content, selection, replaces).await;
+    if !matches!(result, Prepared::Preparing { .. }) {
+        return result;
+    }
+
+    // The legacy facade has no status URL. Its idempotency key is the only safe way to recheck an accepted
+    // operation without creating another job or session. Bound that recheck to one call; a second accepted answer
+    // becomes an immediately retryable neutral failure instead of leaving this attempt permanently preparing.
+    accepted_recheck_result(run(hearth, sources, context, request_id, content, selection, replaces).await)
 }
 
 struct TrackChange<'a> {

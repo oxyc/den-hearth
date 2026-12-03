@@ -863,6 +863,102 @@ async fn neutral_session_reuses_one_remux_owner_and_keeps_its_control_identities
 }
 
 #[tokio::test]
+async fn neutral_immediate_start_bounds_a_legacy_accepted_result() {
+    let hearth = playback_hearth();
+    let segment = plain(&config(0, &[SCOUT]));
+    let request_id = "start-accepted";
+    let legacy_key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
+    hearth
+        .playback
+        .seed_playback_response_for_test(
+            "local",
+            &segment,
+            &legacy_key,
+            serde_json::json!({"imdb":"tt0000074","sourceOptionId":"src_exact"}),
+            (StatusCode::ACCEPTED, serde_json::json!({"progress":{"percent":42}})),
+        )
+        .await;
+
+    let response = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        "/sessions",
+        411,
+        Some(serde_json::json!({
+            "contentRef":neutral_content_ref(&segment, "tt0000074"),
+            "delivery":"lan",
+            "requestId":request_id,
+            "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+            "v":1
+        })),
+    )
+    .await;
+    let response = json_of(response).await;
+    assert_eq!(response["availability"], "failed", "{response}");
+    assert_eq!(response["attempt"], 1);
+    assert_eq!(response["failure"]["code"], "temporarily_unavailable");
+    assert!(response["allowedActions"].as_array().unwrap().iter().any(|action| action == "retry"));
+}
+
+#[tokio::test]
+async fn neutral_session_retry_bounds_a_legacy_accepted_result() {
+    let hearth = playback_hearth();
+    let segment = plain(&config(0, &[SCOUT]));
+    let legacy_request = serde_json::json!({"imdb":"tt0000075","sourceOptionId":"src_exact"});
+    for (request_id, status, body) in [
+        ("start-failed", StatusCode::NOT_FOUND, serde_json::json!({"error":"no_release"})),
+        ("retry-accepted", StatusCode::ACCEPTED, serde_json::json!({"progress":{"percent":67}})),
+    ] {
+        let legacy_key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
+        hearth
+            .playback
+            .seed_playback_response_for_test(
+                "local",
+                &segment,
+                &legacy_key,
+                legacy_request.clone(),
+                (status, body),
+            )
+            .await;
+    }
+
+    let started = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        "/sessions",
+        411,
+        Some(serde_json::json!({
+            "contentRef":neutral_content_ref(&segment, "tt0000075"),
+            "delivery":"lan",
+            "requestId":"start-failed",
+            "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+            "v":1
+        })),
+    )
+    .await;
+    let started = json_of(started).await;
+    assert_eq!(started["availability"], "unavailable", "{started}");
+    let session = started["sessionId"].as_str().unwrap();
+
+    let retried = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        &format!("/sessions/{session}/retry"),
+        411,
+        Some(serde_json::json!({"requestId":"retry-accepted","v":1})),
+    )
+    .await;
+    let retried = json_of(retried).await;
+    assert_eq!(retried["availability"], "failed", "{retried}");
+    assert_eq!(retried["attempt"], 2);
+    assert_eq!(retried["failure"]["code"], "temporarily_unavailable");
+    assert!(retried["allowedActions"].as_array().unwrap().iter().any(|action| action == "retry"));
+}
+
+#[tokio::test]
 async fn neutral_preparation_is_recheckable_while_the_legacy_job_runs() {
     let segment = plain(&config(0, &[SCOUT]));
     let calls = Arc::new(FacadeScoutCalls::default());
