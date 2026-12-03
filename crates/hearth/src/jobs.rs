@@ -470,10 +470,8 @@ fn advertisement(state: &State) -> Value {
 
 impl TargetRegistration {
     fn descriptor(&self, locale: Option<&str>) -> Value {
-        let mut presentation = locale
-            .and_then(|locale| self.presentations.get(locale))
-            .unwrap_or(&self.presentation)
-            .clone();
+        let mut presentation =
+            locale.and_then(|locale| self.presentations.get(locale)).unwrap_or(&self.presentation).clone();
         if let Some(locale) = locale {
             presentation["displayLocale"] = json!(locale);
         }
@@ -498,10 +496,7 @@ fn descriptor(state: &State, target_ref: &str, locale: Option<&str>) -> Option<V
 }
 
 fn target_key(authority: &str, request: &Value) -> String {
-    format!(
-        "{authority}\n{}",
-        serde_json::to_string(request).expect("validated target request serializes")
-    )
+    format!("{authority}\n{}", serde_json::to_string(request).expect("validated target request serializes"))
 }
 
 fn actions(state: &str) -> Value {
@@ -652,8 +647,7 @@ fn valid_identity(value: &Value, content: Option<&Value>) -> bool {
 
 fn valid_resolution(value: &Value) -> bool {
     let Some(object) = value.as_object() else { return false };
-    let Some(kind @ ("film" | "episode" | "season")) = object.get("kind").and_then(Value::as_str)
-    else {
+    let Some(kind @ ("film" | "episode" | "season")) = object.get("kind").and_then(Value::as_str) else {
         return false;
     };
     let Some(content) = object.get("content") else { return false };
@@ -903,12 +897,8 @@ fn request_records(state: &State, request_id: &str) -> Option<Value> {
 
 fn job_records(state: &State, job_id: &str) -> Option<Value> {
     let job = state.jobs.iter().find(|record| record["jobId"] == job_id)?.clone();
-    let references = state
-        .references
-        .iter()
-        .filter(|record| record["jobId"] == job_id)
-        .cloned()
-        .collect::<Vec<_>>();
+    let references =
+        state.references.iter().filter(|record| record["jobId"] == job_id).cloned().collect::<Vec<_>>();
     let mut requests = Vec::new();
     for reference in &references {
         if let Some(request) = (|| {
@@ -925,13 +915,16 @@ fn job_records(state: &State, job_id: &str) -> Option<Value> {
 
 fn command_records(state: &State, result: &Value) -> Value {
     if let Some(request_id) = result.get("requestId").and_then(Value::as_str) {
-        return request_records(state, request_id).unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
+        return request_records(state, request_id)
+            .unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
     }
     if let Some(job_id) = result.get("jobId").and_then(Value::as_str) {
-        return job_records(state, job_id).unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
+        return job_records(state, job_id)
+            .unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
     }
     if let Some(job_id) = result.get("job").and_then(|job| job.get("jobId")).and_then(Value::as_str) {
-        return job_records(state, job_id).unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
+        return job_records(state, job_id)
+            .unwrap_or_else(|| json!({"requests":[],"references":[],"jobs":[]}));
     }
     let mut reference_ids = Vec::new();
     for key in ["referenceIds", "cancelledReferenceIds"] {
@@ -940,9 +933,7 @@ fn command_records(state: &State, result: &Value) -> Value {
     let references = state
         .references
         .iter()
-        .filter(|reference| {
-            reference["referenceId"].as_str().is_some_and(|id| reference_ids.contains(&id))
-        })
+        .filter(|reference| reference["referenceId"].as_str().is_some_and(|id| reference_ids.contains(&id)))
         .cloned()
         .collect::<Vec<_>>();
     let mut requests = Vec::new();
@@ -1007,11 +998,7 @@ async fn resolve_target(
     let locale = context.interface_locale.as_str();
     let key = target_key(authority, &request);
     let mut state = hearth.jobs.lock().clone();
-    let target_ref = state
-        .target_keys
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(|| opaque_id("target"));
+    let target_ref = state.target_keys.get(&key).cloned().unwrap_or_else(|| opaque_id("target"));
     state.target_keys.insert(key, target_ref.clone());
     let identity_key = if kind == "season" { "group" } else { "video" };
     let presentation = if kind == "season" {
@@ -1055,11 +1042,7 @@ async fn resolve_target(
                 "video":video.video,
             });
             let child_key = target_key(authority, &child_request);
-            let child_ref = state
-                .target_keys
-                .get(&child_key)
-                .cloned()
-                .unwrap_or_else(|| opaque_id("target"));
+            let child_ref = state.target_keys.get(&child_key).cloned().unwrap_or_else(|| opaque_id("target"));
             state.target_keys.insert(child_key, child_ref.clone());
             let available = video.content_ref.is_some();
             upsert_target(
@@ -1117,9 +1100,9 @@ fn upsert_target(state: &mut State, target_ref: &str, mut candidate: TargetRegis
 fn reconcile_registered_target(hearth: &Hearth, state: &mut State, target_ref: &str, at: i64) {
     let Some(registration) = state.targets.get(target_ref).cloned() else { return };
     let Some(content_ref) = registration.content_ref.as_deref() else { return };
-    let Some(content) = hearth.scout.as_ref().and_then(|scout| {
-        scout.open_content_ref(&registration.config, content_ref)
-    }) else {
+    let Some(content) =
+        hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(&registration.config, content_ref))
+    else {
         return;
     };
     let jobs = state
@@ -1152,9 +1135,11 @@ fn install_resolved_catalog(
     let unchanged = state.season_catalogs.get(target_ref).is_some_and(|catalog| {
         catalog.revision == revision
             && catalog.authority == authority
-            && catalog.episodes.iter().map(|episode| (&episode.target_ref, &episode.availability)).eq(
-                episodes.iter().map(|episode| (&episode.target_ref, &episode.availability)),
-            )
+            && catalog
+                .episodes
+                .iter()
+                .map(|episode| (&episode.target_ref, &episode.availability))
+                .eq(episodes.iter().map(|episode| (&episode.target_ref, &episode.availability)))
     });
     if unchanged {
         return;
@@ -1264,10 +1249,13 @@ fn start_command(
     }
     let requested_at = command_time(arguments.get("requestedAt"))?;
     let children: Vec<(String, String)> = if kind == "season" {
-        let catalog =
-            state.season_catalogs.get(target_ref).filter(|catalog| {
+        let catalog = state
+            .season_catalogs
+            .get(target_ref)
+            .filter(|catalog| {
                 catalog.config == config && authority.is_some_and(|authority| catalog.authority == authority)
-            }).ok_or_else(|| {
+            })
+            .ok_or_else(|| {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error":"season_catalog_unavailable","retryable":true}),
@@ -1279,11 +1267,12 @@ fn start_command(
             .map(|episode| (episode.target_ref.clone(), episode.availability.clone()))
             .collect()
     } else {
-        let availability = if registration.and_then(|registration| registration.content_ref.as_ref()).is_some() {
-            "executable"
-        } else {
-            "wanted"
-        };
+        let availability =
+            if registration.and_then(|registration| registration.content_ref.as_ref()).is_some() {
+                "executable"
+            } else {
+                "wanted"
+            };
         vec![(target_ref.to_owned(), availability.to_owned())]
     };
     let request_id = opaque_id("req");
@@ -1341,7 +1330,8 @@ fn create_registered_job(
         }
         if let Some(content) = content {
             state.execution.entry(job_id.clone()).or_insert_with(|| {
-                let mut execution = execution(config, &content, registration.content_ref.as_deref().unwrap(), at);
+                let mut execution =
+                    execution(config, &content, registration.content_ref.as_deref().unwrap(), at);
                 execution.operation_id = Some(format!(
                     "job:{job_id}:attempt:{}",
                     state.jobs[index]["attempt"].as_u64().unwrap_or(1)
@@ -1385,14 +1375,9 @@ fn expand_registered_season(
         if already_referenced {
             continue;
         }
-        let Ok(job_id) = create_registered_job(
-            hearth,
-            state,
-            config,
-            &episode.target_ref,
-            &episode.availability,
-            at,
-        ) else {
+        let Ok(job_id) =
+            create_registered_job(hearth, state, config, &episode.target_ref, &episode.availability, at)
+        else {
             continue;
         };
         let reference_id = opaque_id("ref");
@@ -1982,26 +1967,20 @@ fn array(value: &Value, key: &str) -> Result<Vec<Value>, (StatusCode, &'static s
 
 /// Install display companions for every frozen row in the same candidate state as the converted graph. Edge may
 /// fill presentation gaps, but only for the exact row and frozen revision; it never supplies identities or targets.
-fn install_migration_targets(
-    state: &mut State,
-    input: &Value,
-) -> Result<(), (StatusCode, &'static str)> {
+fn install_migration_targets(state: &mut State, input: &Value) -> Result<(), (StatusCode, &'static str)> {
     let revision = input["legacySnapshotRevision"]
         .as_str()
         .filter(|value| valid_id(value))
         .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
-    let rows = input["legacyRows"]
-        .as_array()
-        .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+    let rows =
+        input["legacyRows"].as_array().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
     let mut handoffs = HashMap::new();
     let edge_presentation = input.get("edgePresentation").unwrap_or(&Value::Null);
     if !edge_presentation.is_null() && !edge_presentation.is_array() {
         return Err((StatusCode::BAD_REQUEST, "bad_conversion_presentation"));
     }
     for handoff in edge_presentation.as_array().into_iter().flatten() {
-        let object = handoff
-            .as_object()
-            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let object = handoff.as_object().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
         if object.len() != 3
             || !object.contains_key("sourceName")
             || !object.contains_key("sourceRevision")
@@ -2020,25 +1999,22 @@ fn install_migration_targets(
         }
     }
     for receipt in state.migration_receipts.clone() {
-        let source = receipt["sourceName"]
-            .as_str()
-            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let source =
+            receipt["sourceName"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
         let row = rows
             .iter()
             .find(|row| row["name"] == source)
             .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
-        let job_id = receipt["jobId"]
-            .as_str()
-            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let job_id =
+            receipt["jobId"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
         let target = state
             .jobs
             .iter()
             .find(|job| job["jobId"] == job_id)
             .and_then(|job| job.get("target"))
             .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
-        let target_ref = target["ref"]
-            .as_str()
-            .ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
+        let target_ref =
+            target["ref"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_conversion_presentation"))?;
         let (kind, content, video, season, episode) = legacy_target_identity(source)?;
         let derived = legacy_row_presentation(row, source, season, episode)?;
         let mut presentation = handoffs.remove(source).unwrap_or(derived);
@@ -2080,9 +2056,9 @@ fn install_migration_targets(
     Ok(())
 }
 
-fn legacy_target_identity(
-    source: &str,
-) -> Result<(&'static str, Value, Value, Option<u32>, Option<u32>), (StatusCode, &'static str)> {
+type LegacyTargetIdentity = (&'static str, Value, Value, Option<u32>, Option<u32>);
+
+fn legacy_target_identity(source: &str) -> Result<LegacyTargetIdentity, (StatusCode, &'static str)> {
     let parts = source.split(':').collect::<Vec<_>>();
     match parts.as_slice() {
         ["download", "movie", id, "-1", "-1"] if !id.is_empty() => {
@@ -2839,18 +2815,12 @@ mod tests {
         });
         commit_cutover(&mut state, &cutover_id, &input).unwrap();
         assert_eq!(state.targets.len(), 2);
-        let completed_target = state
-            .jobs
-            .iter()
-            .find(|job| job["state"] == "completed")
-            .unwrap()["target"]["ref"]
+        let completed_target = state.jobs.iter().find(|job| job["state"] == "completed").unwrap()["target"]
+            ["ref"]
             .as_str()
             .unwrap();
-        let cancelled_target = state
-            .jobs
-            .iter()
-            .find(|job| job["state"] == "cancelled")
-            .unwrap()["target"]["ref"]
+        let cancelled_target = state.jobs.iter().find(|job| job["state"] == "cancelled").unwrap()["target"]
+            ["ref"]
             .as_str()
             .unwrap();
         assert_eq!(descriptor(&state, completed_target, None).unwrap()["name"], "Film Done");
@@ -2987,7 +2957,8 @@ mod tests {
         headers.insert("x-den-client-generation", hyper::header::HeaderValue::from_static("1"));
         let response = gate(&state, &headers, true, "target_resolve").unwrap_err();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(body["error"], "jobs_cutover_in_progress");
     }
 
