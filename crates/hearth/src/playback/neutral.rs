@@ -21,6 +21,7 @@ use super::{content_type_is_json, owner_scope, snapshot, stamp, trusted_edge, Bo
 const VERSION: u64 = 1;
 const MAX_MUTATIONS: usize = 512;
 const MUTATION_REPLAY_FOR: Duration = Duration::from_secs(120);
+const GRANTS_HEADER: &str = "x-den-playback-grants";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -83,6 +84,8 @@ struct Preparation {
     selection: Selection,
     result: Prepared,
     attempt: u64,
+    accepted_rechecks: u8,
+    running: bool,
     standalone_owner: bool,
     session_owners: usize,
     closed: bool,
@@ -436,27 +439,48 @@ fn authorize_headers(
     if sources.guest && !edge {
         return Err(Box::new(den_http::not_found()));
     }
-    let grants = grants_for(sources, edge);
-    let authority = owner_scope(hearth, parts);
+    let grants = match grants_for(&parts.headers, sources, edge) {
+        Some(grants) => grants,
+        None => return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request"))),
+    };
+    let authority = if edge {
+        let Some(authority) = parts
+            .headers
+            .get("x-den-owner")
+            .and_then(|value| value.to_str().ok())
+            .filter(|authority| valid_id(authority))
+        else {
+            return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request")));
+        };
+        authority.to_owned()
+    } else {
+        owner_scope(hearth, parts)
+    };
     let owner = authority_owner(&authority, sources.scope_config);
     Ok(Auth { owner, grants, minimum })
 }
 
-fn grants_for(sources: Sources<'_>, edge: bool) -> u16 {
-    if sources.direct_config.is_none() && sources.remux_scout.is_none() {
-        0
-    } else if sources.guest {
-        // The guest overlay exists only after Edge opened the live grant record and Hearth reopened every config
-        // it supplied. That authority permits remote playback controls, but not household preparation/replacement.
-        START | RENEW | SELECT_TRACKS | CLOSE | DELIVER_REMOTE
+fn grants_for(headers: &hyper::HeaderMap, sources: Sources<'_>, edge: bool) -> Option<u16> {
+    if edge {
+        let issued = headers.get(GRANTS_HEADER)?.to_str().ok()?;
+        let mut grants = 0;
+        if issued.is_empty() {
+            return Some(grants);
+        }
+        for action in issued.split(',') {
+            let grant = grant_bit(action)?;
+            if grants & grant != 0 {
+                return None;
+            }
+            grants |= grant;
+        }
+        Some(grants)
+    } else if !sources.guest && sources.direct_config.is_some() {
+        // Opening the admitted install is the local principal's authority. Remote callers instead arrive through
+        // authenticated Edge context above and carry the exact grants Edge issued to that principal.
+        Some(PREPARE | START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE | DELIVER_LAN)
     } else {
-        // Possession of an admitted install grants household controls and LAN delivery. Remote/receiver delivery is
-        // added only when the request also comes through the authenticated Edge hop; its transport flags are hints.
-        let controls = START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE;
-        controls
-            | if sources.direct_config.is_some() { PREPARE } else { 0 }
-            | DELIVER_LAN
-            | if edge { DELIVER_REMOTE } else { 0 }
+        Some(0)
     }
 }
 
@@ -494,6 +518,11 @@ async fn prepare(
     };
     let _one = op.lock().await;
     if let Some(response) = replay(hearth, auth, "prepare", &input.request_id).await {
+        if let Some(response) =
+            recheck_accepted_preparation(hearth, sources, parts, auth, &input.request_id).await
+        {
+            return response;
+        }
         return response;
     }
     let content = Content { imdb, season, episode };
@@ -507,6 +536,8 @@ async fn prepare(
         degraded: false,
         result: Prepared::Preparing { percent: Some(0) },
         attempt: 1,
+        accepted_rechecks: 0,
+        running: true,
         standalone_owner: true,
         session_owners: 0,
         closed: false,
@@ -529,6 +560,7 @@ async fn prepare(
         let mut state = hearth.playback.neutral.lock().await;
         let Some(preparation) = state.preparations.get_mut(&handle) else { return };
         if preparation.closed && preparation.session_owners == 0 {
+            preparation.running = false;
             drop(state);
             end_underlying(&hearth, &result);
             return;
@@ -537,8 +569,92 @@ async fn prepare(
             preparation.degraded = degraded;
             preparation.result = result;
         }
+        preparation.running = false;
     });
     response
+}
+
+async fn recheck_accepted_preparation(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    request_id: &str,
+) -> Option<Response<Body>> {
+    let recheck = {
+        let mut state = hearth.playback.neutral.lock().await;
+        reserve_accepted_recheck(&mut state, auth, request_id)?
+    };
+
+    // A successful legacy response without delivery has no status URL. Recheck its idempotent facade once with the
+    // same key, so this cannot duplicate a session/job: if it has become ready we retain that delivery; if it is
+    // still only accepted, expose a retryable neutral failure rather than leaving the handle `preparing` forever.
+    let result = accepted_recheck_result(
+        run(hearth, sources, &RunContext::new(parts), request_id, &recheck.content, &recheck.selection, None)
+            .await,
+    );
+    let degraded = result_degraded(&result);
+    let mut state = hearth.playback.neutral.lock().await;
+    let preparation = state.preparations.get_mut(&recheck.handle)?;
+    preparation.running = false;
+    if preparation.closed && preparation.session_owners == 0 {
+        drop(state);
+        end_underlying(hearth, &result);
+        return Some(error(StatusCode::GONE, "preparation_closed"));
+    }
+    if preparation.attempt == recheck.attempt && matches!(preparation.result, Prepared::Preparing { .. }) {
+        preparation.degraded = degraded;
+        preparation.result = result;
+    }
+    Some(preparation_response(&state, auth, &recheck.handle))
+}
+
+struct AcceptedRecheck {
+    handle: String,
+    content: Content,
+    selection: Selection,
+    attempt: u64,
+}
+
+fn reserve_accepted_recheck(state: &mut State, auth: &Auth, request_id: &str) -> Option<AcceptedRecheck> {
+    let handle = match state
+        .mutations
+        .get(&(auth.owner.clone(), "prepare".into(), request_id.into()))
+        .and_then(|mutation| mutation.completed.as_ref())
+    {
+        Some(Outcome::Preparation(handle)) => handle.clone(),
+        _ => return None,
+    };
+    let preparation = state.preparations.get_mut(&handle)?;
+    if preparation.owner != auth.owner
+        || preparation.closed
+        || preparation.running
+        || preparation.accepted_rechecks != 0
+        || !matches!(preparation.result, Prepared::Preparing { .. })
+    {
+        return None;
+    }
+    preparation.accepted_rechecks = 1;
+    preparation.running = true;
+    Some(AcceptedRecheck {
+        handle,
+        content: preparation.content.clone(),
+        selection: preparation.selection.clone(),
+        attempt: preparation.attempt,
+    })
+}
+
+fn accepted_recheck_result(result: Prepared) -> Prepared {
+    if matches!(result, Prepared::Preparing { .. }) {
+        Prepared::Failed(Failure {
+            code: "temporarily_unavailable",
+            scope: "source",
+            display: "This source is still preparing.",
+            retry_at: Some(now_ms()),
+        })
+    } else {
+        result
+    }
 }
 
 async fn start(
@@ -607,6 +723,8 @@ async fn start(
             degraded: result_degraded(&result),
             result,
             attempt: 1,
+            accepted_rechecks: 0,
+            running: false,
             standalone_owner: false,
             session_owners: 1,
             closed: false,
@@ -863,6 +981,8 @@ async fn replace(
         degraded: result_degraded(&result),
         result,
         attempt: 1,
+        accepted_rechecks: 0,
+        running: false,
         standalone_owner: false,
         session_owners: 1,
         closed: false,
@@ -1679,6 +1799,8 @@ mod tests {
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
             attempt: 2,
+            accepted_rechecks: 0,
+            running: false,
             standalone_owner: false,
             session_owners: 1,
             closed: false,
@@ -1715,19 +1837,59 @@ mod tests {
     }
 
     #[test]
-    fn grants_come_from_the_authenticated_route_context() {
-        let guest =
-            Auth { owner: "grant:deadbeef".into(), grants: grants_for(sources(true), true), minimum: 1 };
-        assert!(guest.grant("start") && guest.grant("renew") && guest.grant("deliver_remote"));
-        assert!(!guest.grant("prepare") && !guest.grant("replace") && !guest.grant("deliver_lan"));
+    fn exact_issued_grant_subsets_control_operations_and_actions() {
+        let issued = |value: &'static str| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(GRANTS_HEADER, HeaderValue::from_static(value));
+            headers
+        };
+        let principal = |owner: &str, value: &'static str, guest| Auth {
+            owner: owner.into(),
+            grants: grants_for(&issued(value), sources(guest), true).expect("valid issued grants"),
+            minimum: 1,
+        };
 
-        let local = Auth { owner: "local".into(), grants: grants_for(sources(false), false), minimum: 1 };
+        let guest = principal("grant:guest", "close,deliver_lan,start", true);
+        assert!(guest.grant("start") && guest.grant("deliver_lan"));
+        assert!(!guest.grant("renew") && !guest.grant("deliver_remote"));
+        assert_eq!(
+            representation(&preparation(Prepared::Ready(json!({"url":"/media"}))), &guest, Some(&session()))
+                ["allowedActions"],
+            json!(["close"])
+        );
+
+        let receiver =
+            principal("receiver:living-room", "close,deliver_lan,renew,select_tracks,start", false);
+        assert!(!receiver.grant("replace"));
+        assert_eq!(
+            representation(
+                &preparation(Prepared::Ready(json!({"url":"/media"}))),
+                &receiver,
+                Some(&session())
+            )["allowedActions"],
+            json!(["close", "renew", "select_tracks"])
+        );
+
+        let member = principal("member:remote", "close,deliver_remote,renew,start", false);
+        assert!(member.grant("deliver_remote") && !member.grant("deliver_lan"));
+        assert_eq!(
+            representation(&preparation(Prepared::Ready(json!({"url":"/media"}))), &member, Some(&session()))
+                ["allowedActions"],
+            json!(["close", "renew"])
+        );
+
+        let local = Auth {
+            owner: "local".into(),
+            grants: grants_for(&hyper::HeaderMap::new(), sources(false), false).expect("install grants"),
+            minimum: 1,
+        };
         assert!(local.grant("prepare") && local.grant("replace") && local.grant("deliver_lan"));
-        assert!(!local.grant("deliver_remote"), "a delivery hint cannot grant remote playback");
+        assert!(!local.grant("deliver_remote"));
 
-        let edge = Auth { owner: "edge".into(), grants: grants_for(sources(false), true), minimum: 1 };
-        assert!(edge.grant("deliver_lan") && edge.grant("deliver_remote"));
-        assert_ne!(authority_owner("local", "install-a"), authority_owner("local", "install-b"));
+        assert!(grants_for(&issued("close,close"), sources(false), true).is_none());
+        assert!(grants_for(&issued("close,unknown"), sources(false), true).is_none());
+        assert_ne!(authority_owner("member:a", "install-a"), authority_owner("member:b", "install-a"));
+        assert_ne!(authority_owner("member:a", "install-a"), authority_owner("member:a", "install-b"));
     }
 
     #[test]
@@ -1747,6 +1909,49 @@ mod tests {
         adopted.closed = true;
         assert_eq!(representation(&adopted, &auth(), None)["availability"], "closed");
         assert_eq!(representation(&adopted, &auth(), Some(&session()))["availability"], "ready");
+    }
+
+    #[test]
+    fn a_retained_accepted_preparation_rechecks_once_and_becomes_ready_or_retryable() {
+        let accepted = prepared(Snapshot {
+            status: StatusCode::ACCEPTED,
+            headers: hyper::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"progress":{"percent":42}}"#),
+        });
+        assert!(matches!(accepted, Prepared::Preparing { percent: Some(42) }));
+
+        let mut retained = preparation(accepted.clone());
+        retained.running = false;
+        retained.accepted_rechecks = 0;
+        let mut state = State::default();
+        state.preparations.insert(retained.handle.clone(), retained);
+        state.mutations.insert(
+            (auth().owner, "prepare".into(), "request-one".into()),
+            Mutation {
+                input: Bytes::new(),
+                gate: Arc::new(Mutex::new(())),
+                completed: Some(Outcome::Preparation("prep-one".into())),
+                completed_at: Some(Instant::now()),
+            },
+        );
+        let recheck = reserve_accepted_recheck(&mut state, &auth(), "request-one")
+            .expect("the retained accepted result is rechecked");
+        assert_eq!(recheck.handle, "prep-one");
+        assert!(reserve_accepted_recheck(&mut state, &auth(), "request-one").is_none());
+
+        let ready = accepted_recheck_result(prepared(Snapshot {
+            status: StatusCode::OK,
+            headers: hyper::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"url":"https://media.invalid/ready"}"#),
+        }));
+        assert!(matches!(ready, Prepared::Ready(_)));
+        state.preparations.get_mut(&recheck.handle).unwrap().result = ready;
+        assert!(matches!(state.preparations[&recheck.handle].result, Prepared::Ready(_)));
+
+        let still_accepted = accepted_recheck_result(accepted);
+        let failure = failure_of(&still_accepted).expect("a one-shot recheck cannot remain preparing");
+        assert_eq!((failure.code, failure.scope), ("temporarily_unavailable", "source"));
+        assert!(failure.retry_at.is_some());
     }
 
     #[test]

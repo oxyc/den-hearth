@@ -288,6 +288,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         "x-den-playback-finalize",
         "x-den-playback-finalization",
         "x-den-playback-sessions",
+        "x-den-playback-grants",
         "x-den-client",
         "x-den-client-version",
         "x-den-interface-locale",
@@ -531,6 +532,7 @@ mod tests {
     fn the_inner_operation_is_a_closed_bounded_surface() {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("idempotency-key", HeaderValue::from_static("attempt-1"));
+        headers.insert("x-den-playback-grants", HeaderValue::from_static("close,deliver_lan,start"));
         let operation = |method: &str, path: &str| Operation {
             method: method.into(),
             path: path.into(),
@@ -548,6 +550,8 @@ mod tests {
         ] {
             assert!(operation_request(&headers, operation(method, path)).is_some(), "{method} {path}");
         }
+        let neutral = operation_request(&headers, operation("POST", "/playback/sessions")).unwrap();
+        assert_eq!(neutral.headers()["x-den-playback-grants"], "close,deliver_lan,start");
         for (method, path) in
             [("GET", "/configure"), ("GET", "/play/ticket"), ("GET", "/../metrics"), ("DELETE", "/playback")]
         {
