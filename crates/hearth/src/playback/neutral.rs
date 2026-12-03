@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use bytes::Bytes;
@@ -20,6 +20,7 @@ use super::{content_type_is_json, owner_scope, snapshot, stamp, trusted_edge, Bo
 
 const VERSION: u64 = 1;
 const MAX_MUTATIONS: usize = 512;
+const MUTATION_REPLAY_FOR: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -32,6 +33,7 @@ struct Mutation {
     input: Bytes,
     gate: Arc<Mutex<()>>,
     completed: Option<Outcome>,
+    completed_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -65,6 +67,7 @@ struct Failure {
 
 #[derive(Clone)]
 enum Prepared {
+    Preparing { percent: Option<u64> },
     Ready(Value),
     Failed(Failure),
     Unavailable(Failure),
@@ -106,6 +109,49 @@ struct Sources<'a> {
     remux_scout: Option<&'a str>,
     remux_subtitles: Option<&'a str>,
     guest: bool,
+}
+
+#[derive(Clone)]
+struct OwnedSources {
+    direct_config: Option<String>,
+    scope_config: String,
+    remux_scout: Option<String>,
+    remux_subtitles: Option<String>,
+    guest: bool,
+}
+
+impl OwnedSources {
+    fn new(sources: Sources<'_>) -> Self {
+        Self {
+            direct_config: sources.direct_config.map(str::to_owned),
+            scope_config: sources.scope_config.to_owned(),
+            remux_scout: sources.remux_scout.map(str::to_owned),
+            remux_subtitles: sources.remux_subtitles.map(str::to_owned),
+            guest: sources.guest,
+        }
+    }
+
+    fn borrowed(&self) -> Sources<'_> {
+        Sources {
+            direct_config: self.direct_config.as_deref(),
+            scope_config: &self.scope_config,
+            remux_scout: self.remux_scout.as_deref(),
+            remux_subtitles: self.remux_subtitles.as_deref(),
+            guest: self.guest,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RunContext {
+    headers: hyper::HeaderMap,
+    peer: Option<den_remux::Peer>,
+}
+
+impl RunContext {
+    fn new(parts: &hyper::http::request::Parts) -> Self {
+        Self { headers: parts.headers.clone(), peer: parts.extensions.get::<den_remux::Peer>().copied() }
+    }
 }
 
 #[derive(Deserialize)]
@@ -212,7 +258,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (parts, body) = req.into_parts();
-    let auth = match authorize_headers(hearth, &parts, sources.guest) {
+    let auth = match authorize_headers(hearth, &parts, sources) {
         Ok(auth) => auth,
         Err(response) => return *response,
     };
@@ -308,36 +354,45 @@ where
 
 struct Auth {
     owner: String,
-    guest: bool,
+    grants: u16,
     minimum: u64,
 }
 
 impl Auth {
     fn grant(&self, action: &str) -> bool {
-        if !self.guest {
-            return matches!(
-                action,
-                "prepare"
-                    | "start"
-                    | "retry"
-                    | "renew"
-                    | "replace"
-                    | "select_tracks"
-                    | "close"
-                    | "deliver_lan"
-                    | "deliver_remote"
-            );
-        }
-        // The authenticated guest overlay is the grant record. It exposes only playback and remote delivery;
-        // durable preparation, retry, and replacement remain household controls.
-        matches!(action, "start" | "renew" | "select_tracks" | "close" | "deliver_remote")
+        grant_bit(action).is_some_and(|grant| self.grants & grant != 0)
     }
+}
+
+const PREPARE: u16 = 1 << 0;
+const START: u16 = 1 << 1;
+const RETRY: u16 = 1 << 2;
+const RENEW: u16 = 1 << 3;
+const REPLACE: u16 = 1 << 4;
+const SELECT_TRACKS: u16 = 1 << 5;
+const CLOSE: u16 = 1 << 6;
+const DELIVER_LAN: u16 = 1 << 7;
+const DELIVER_REMOTE: u16 = 1 << 8;
+
+fn grant_bit(action: &str) -> Option<u16> {
+    Some(match action {
+        "prepare" => PREPARE,
+        "start" => START,
+        "retry" => RETRY,
+        "renew" => RENEW,
+        "replace" => REPLACE,
+        "select_tracks" => SELECT_TRACKS,
+        "close" => CLOSE,
+        "deliver_lan" => DELIVER_LAN,
+        "deliver_remote" => DELIVER_REMOTE,
+        _ => return None,
+    })
 }
 
 fn authorize_headers(
     hearth: &Hearth,
     parts: &hyper::http::request::Parts,
-    guest: bool,
+    sources: Sources<'_>,
 ) -> Result<Auth, Box<Response<Body>>> {
     let contract = parts
         .headers
@@ -377,10 +432,36 @@ fn authorize_headers(
             json!({"action":action,"displayText":display,"error":code,"minimumClientVersion":minimum,"playbackSessions":1,"v":1}),
         )));
     }
-    if guest && !trusted_edge(hearth, parts) {
+    let edge = trusted_edge(hearth, parts);
+    if sources.guest && !edge {
         return Err(Box::new(den_http::not_found()));
     }
-    Ok(Auth { owner: owner_scope(hearth, parts), guest, minimum })
+    let grants = grants_for(sources, edge);
+    let authority = owner_scope(hearth, parts);
+    let owner = authority_owner(&authority, sources.scope_config);
+    Ok(Auth { owner, grants, minimum })
+}
+
+fn grants_for(sources: Sources<'_>, edge: bool) -> u16 {
+    if sources.direct_config.is_none() && sources.remux_scout.is_none() {
+        0
+    } else if sources.guest {
+        // The guest overlay exists only after Edge opened the live grant record and Hearth reopened every config
+        // it supplied. That authority permits remote playback controls, but not household preparation/replacement.
+        START | RENEW | SELECT_TRACKS | CLOSE | DELIVER_REMOTE
+    } else {
+        // Possession of an admitted install grants household controls and LAN delivery. Remote/receiver delivery is
+        // added only when the request also comes through the authenticated Edge hop; its transport flags are hints.
+        let controls = START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE;
+        controls
+            | if sources.direct_config.is_some() { PREPARE } else { 0 }
+            | DELIVER_LAN
+            | if edge { DELIVER_REMOTE } else { 0 }
+    }
+}
+
+fn authority_owner(authority: &str, scope: &str) -> String {
+    format!("{authority}:playback:{:016x}", den_http::stable_hash(scope.as_bytes()))
 }
 
 fn valid_locale(locale: &str) -> bool {
@@ -416,15 +497,15 @@ async fn prepare(
         return response;
     }
     let content = Content { imdb, season, episode };
-    let result = run(hearth, sources, parts, &input.request_id, &content, &input.selection, None).await;
+    let selection = input.selection;
     let preparation = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
         job_id: id("job"),
-        content,
-        selection: input.selection,
-        degraded: result_degraded(&result),
-        result,
+        content: content.clone(),
+        selection: selection.clone(),
+        degraded: false,
+        result: Prepared::Preparing { percent: Some(0) },
         attempt: 1,
         standalone_owner: true,
         session_owners: 0,
@@ -434,7 +515,30 @@ async fn prepare(
     let mut state = hearth.playback.neutral.lock().await;
     state.preparations.insert(handle.clone(), preparation);
     complete(&mut state, auth, "prepare", &input.request_id, Outcome::Preparation(handle.clone()));
-    preparation_response(&state, auth, &handle)
+    let response = preparation_response(&state, auth, &handle);
+    drop(state);
+
+    let hearth = hearth.clone();
+    let sources = OwnedSources::new(sources);
+    let context = RunContext::new(parts);
+    let request_id = input.request_id;
+    tokio::spawn(async move {
+        let result =
+            run(&hearth, sources.borrowed(), &context, &request_id, &content, &selection, None).await;
+        let degraded = result_degraded(&result);
+        let mut state = hearth.playback.neutral.lock().await;
+        let Some(preparation) = state.preparations.get_mut(&handle) else { return };
+        if preparation.closed && preparation.session_owners == 0 {
+            drop(state);
+            end_underlying(&hearth, &result);
+            return;
+        }
+        if matches!(preparation.result, Prepared::Preparing { .. }) && preparation.attempt == 1 {
+            preparation.degraded = degraded;
+            preparation.result = result;
+        }
+    });
+    response
 }
 
 async fn start(
@@ -492,7 +596,8 @@ async fn start(
             return unavailable("not_found", "source");
         };
         let content = Content { imdb, season, episode };
-        let result = run(hearth, sources, parts, &input.request_id, &content, selection, None).await;
+        let context = RunContext::new(parts);
+        let result = run(hearth, sources, &context, &input.request_id, &content, selection, None).await;
         let prep = Preparation {
             owner: auth.owner.clone(),
             handle: id("prep"),
@@ -583,7 +688,9 @@ async fn retry_preparation(
         );
         return reply(StatusCode::CONFLICT, value);
     }
-    let result = run(hearth, sources, parts, &input.request_id, &prep.content, &prep.selection, None).await;
+    let context = RunContext::new(parts);
+    let result =
+        run(hearth, sources, &context, &input.request_id, &prep.content, &prep.selection, None).await;
     let mut state = hearth.playback.neutral.lock().await;
     let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
     prep.degraded = result_degraded(&result);
@@ -637,7 +744,7 @@ async fn retry_session(
     let result = run(
         hearth,
         sources,
-        parts,
+        &RunContext::new(parts),
         &input.request_id,
         &prep.content,
         &prep.selection,
@@ -683,7 +790,7 @@ async fn renew(
     let result = run(
         hearth,
         sources,
-        parts,
+        &RunContext::new(parts),
         &input.request_id,
         &prep.content,
         &prep.selection,
@@ -735,7 +842,7 @@ async fn replace(
     let result = run(
         hearth,
         sources,
-        parts,
+        &RunContext::new(parts),
         &input.request_id,
         &old.content,
         &input.selection,
@@ -814,7 +921,7 @@ async fn tracks(
         let result = run_with_tracks(
             hearth,
             sources,
-            parts,
+            &RunContext::new(parts),
             &input.request_id,
             &prep,
             TrackChange {
@@ -938,7 +1045,7 @@ async fn close_session(
 async fn run(
     hearth: &Arc<Hearth>,
     sources: Sources<'_>,
-    parts: &hyper::http::request::Parts,
+    context: &RunContext,
     request_id: &str,
     content: &Content,
     selection: &Selection,
@@ -947,7 +1054,7 @@ async fn run(
     run_inner(
         hearth,
         sources,
-        parts,
+        context,
         RunOptions { request_id, content, selection, replaces, audio_track: None, subtitle_track: None },
     )
     .await
@@ -962,7 +1069,7 @@ struct TrackChange<'a> {
 async fn run_with_tracks(
     hearth: &Arc<Hearth>,
     sources: Sources<'_>,
-    parts: &hyper::http::request::Parts,
+    context: &RunContext,
     request_id: &str,
     prep: &Preparation,
     change: TrackChange<'_>,
@@ -970,7 +1077,7 @@ async fn run_with_tracks(
     run_inner(
         hearth,
         sources,
-        parts,
+        context,
         RunOptions {
             request_id,
             content: &prep.content,
@@ -995,7 +1102,7 @@ struct RunOptions<'a> {
 async fn run_inner(
     hearth: &Arc<Hearth>,
     sources: Sources<'_>,
-    parts: &hyper::http::request::Parts,
+    context: &RunContext,
     options: RunOptions<'_>,
 ) -> Prepared {
     let RunOptions { request_id, content, selection, replaces, audio_track, subtitle_track } = options;
@@ -1021,13 +1128,13 @@ async fn run_inner(
     let bytes = Bytes::from(serde_json::to_vec(&body).expect("legacy playback request serializes"));
     let mut request =
         Request::builder().method(Method::POST).uri("/playback").body(Full::new(bytes)).unwrap();
-    *request.headers_mut() = parts.headers.clone();
+    *request.headers_mut() = context.headers.clone();
     request.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     request.headers_mut().remove(CONTENT_LENGTH);
     let key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
     request.headers_mut().insert("idempotency-key", key.parse().expect("short idempotency key"));
-    if let Some(peer) = parts.extensions.get::<den_remux::Peer>() {
-        request.extensions_mut().insert(*peer);
+    if let Some(peer) = context.peer {
+        request.extensions_mut().insert(peer);
     }
     let response = super::handle_with_sources(
         hearth,
@@ -1057,7 +1164,15 @@ fn prepared(snapshot: Snapshot) -> Prepared {
         if value.get("externalUrl").and_then(Value::as_str).is_some() {
             return Prepared::External(value);
         }
-        return Prepared::Ready(value);
+        if value.get("url").and_then(Value::as_str).is_some_and(|url| !url.is_empty()) {
+            return Prepared::Ready(value);
+        }
+        let percent = value
+            .get("progress")
+            .and_then(|progress| progress.get("percent"))
+            .and_then(Value::as_u64)
+            .filter(|percent| *percent <= 100);
+        return Prepared::Preparing { percent };
     }
     let retry = snapshot
         .headers
@@ -1101,6 +1216,7 @@ fn prepared(snapshot: Snapshot) -> Prepared {
 
 fn result_degraded(result: &Prepared) -> bool {
     match result {
+        Prepared::Preparing { .. } => false,
         Prepared::Ready(value) | Prepared::External(value) => {
             value.get("_neutralDegraded").and_then(Value::as_bool) == Some(true)
         }
@@ -1121,6 +1237,7 @@ async fn begin(
     let input = Bytes::from(serde_json::to_vec(value).expect("a JSON value serializes"));
     let key = (auth.owner.clone(), kind.to_string(), request_id.to_string());
     let mut state = hearth.playback.neutral.lock().await;
+    retain_mutations(&mut state, Instant::now());
     if let Some(record) = state.mutations.get(&key) {
         return if record.input == input {
             Ok(record.gate.clone())
@@ -1132,14 +1249,37 @@ async fn begin(
         return Err(Box::new(error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")));
     }
     let gate = Arc::new(Mutex::new(()));
-    state.mutations.insert(key, Mutation { input, gate: gate.clone(), completed: None });
+    state.mutations.insert(key, Mutation { input, gate: gate.clone(), completed: None, completed_at: None });
     Ok(gate)
 }
 
 fn complete(state: &mut State, auth: &Auth, kind: &str, request_id: &str, outcome: Outcome) {
     if let Some(record) = state.mutations.get_mut(&(auth.owner.clone(), kind.into(), request_id.into())) {
         record.completed = Some(outcome);
+        record.completed_at = Some(Instant::now());
     }
+}
+
+fn retain_mutations(state: &mut State, now: Instant) {
+    let preparations = &state.preparations;
+    let sessions = &state.sessions;
+    state.mutations.retain(|_, mutation| {
+        let Some(outcome) = mutation.completed.as_ref() else {
+            // The table itself owns one gate Arc. With no handler executing or waiting, a cancelled reservation is
+            // safe to reclaim; otherwise it remains the single-flight lock for the in-progress mutation.
+            return Arc::strong_count(&mutation.gate) > 1;
+        };
+        if mutation.completed_at.is_some_and(|at| now.duration_since(at) <= MUTATION_REPLAY_FOR) {
+            return true;
+        }
+        match outcome {
+            Outcome::Preparation(handle) => preparations
+                .get(handle)
+                .is_some_and(|preparation| !preparation.closed || preparation.session_owners != 0),
+            Outcome::Session(id) => sessions.get(id).is_some_and(|session| !session.closed),
+            Outcome::Value(_, _) => false,
+        }
+    });
 }
 
 async fn replay(hearth: &Hearth, auth: &Auth, kind: &str, request_id: &str) -> Option<Response<Body>> {
@@ -1206,12 +1346,18 @@ fn session_response(state: &State, auth: &Auth, session_id: &str) -> Response<Bo
 }
 
 fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) -> Value {
-    let (availability, failure) = match &prep.result {
-        Prepared::Ready(_) | Prepared::External(_) => ("ready", None),
-        Prepared::Failed(failure) => ("failed", Some(failure)),
-        Prepared::Unavailable(failure) => ("unavailable", Some(failure)),
+    let handle_closed = prep.closed && session.is_none();
+    let (availability, failure) = if handle_closed {
+        ("closed", None)
+    } else {
+        match &prep.result {
+            Prepared::Preparing { .. } => ("preparing", None),
+            Prepared::Ready(_) | Prepared::External(_) => ("ready", None),
+            Prepared::Failed(failure) => ("failed", Some(failure)),
+            Prepared::Unavailable(failure) => ("unavailable", Some(failure)),
+        }
     };
-    let mut actions = vec!["close"];
+    let mut actions = if handle_closed { Vec::new() } else { vec!["close"] };
     if session.is_some() && matches!(prep.result, Prepared::Ready(_)) {
         actions.extend(["renew", "replace", "select_tracks"]);
     }
@@ -1230,7 +1376,11 @@ fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) ->
         "allowedActions": actions,
         "attempt": prep.attempt,
         "availability": availability,
-        "progress": if availability == "ready" { json!({"percent":100}) } else { Value::Null },
+        "progress": match &prep.result {
+            Prepared::Preparing { percent: Some(percent) } => json!({"percent":percent}),
+            Prepared::Ready(_) | Prepared::External(_) => json!({"percent":100}),
+            _ => Value::Null,
+        },
         "selection": {"mode":prep.selection.mode,"sourceOptionId":prep.selection.source_option_id},
         "v": 1,
     });
@@ -1503,7 +1653,21 @@ mod tests {
     use super::*;
 
     fn auth() -> Auth {
-        Auth { owner: "household".into(), guest: false, minimum: 1 }
+        Auth {
+            owner: "household".into(),
+            grants: PREPARE | START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE | DELIVER_LAN,
+            minimum: 1,
+        }
+    }
+
+    fn sources(guest: bool) -> Sources<'static> {
+        Sources {
+            direct_config: Some("direct"),
+            scope_config: "scope",
+            remux_scout: Some("scout"),
+            remux_subtitles: None,
+            guest,
+        }
     }
 
     fn preparation(result: Prepared) -> Preparation {
@@ -1551,10 +1715,72 @@ mod tests {
     }
 
     #[test]
-    fn guest_controls_are_only_the_authenticated_overlay_subset() {
-        let guest = Auth { owner: "grant:deadbeef".into(), guest: true, minimum: 1 };
+    fn grants_come_from_the_authenticated_route_context() {
+        let guest =
+            Auth { owner: "grant:deadbeef".into(), grants: grants_for(sources(true), true), minimum: 1 };
         assert!(guest.grant("start") && guest.grant("renew") && guest.grant("deliver_remote"));
         assert!(!guest.grant("prepare") && !guest.grant("replace") && !guest.grant("deliver_lan"));
+
+        let local = Auth { owner: "local".into(), grants: grants_for(sources(false), false), minimum: 1 };
+        assert!(local.grant("prepare") && local.grant("replace") && local.grant("deliver_lan"));
+        assert!(!local.grant("deliver_remote"), "a delivery hint cannot grant remote playback");
+
+        let edge = Auth { owner: "edge".into(), grants: grants_for(sources(false), true), minimum: 1 };
+        assert!(edge.grant("deliver_lan") && edge.grant("deliver_remote"));
+        assert_ne!(authority_owner("local", "install-a"), authority_owner("local", "install-b"));
+    }
+
+    #[test]
+    fn a_success_without_delivery_is_still_preparing() {
+        let result = prepared(Snapshot {
+            status: StatusCode::OK,
+            headers: hyper::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"progress":{"percent":42}}"#),
+        });
+        assert!(matches!(result, Prepared::Preparing { percent: Some(42) }));
+        let value = representation(&preparation(result), &auth(), None);
+        assert_eq!(value["availability"], "preparing");
+        assert_eq!(value["progress"], json!({"percent":42}));
+        assert_eq!(value["allowedActions"], json!(["close"]));
+
+        let mut adopted = preparation(Prepared::Ready(json!({"url":"/media"})));
+        adopted.closed = true;
+        assert_eq!(representation(&adopted, &auth(), None)["availability"], "closed");
+        assert_eq!(representation(&adopted, &auth(), Some(&session()))["availability"], "ready");
+    }
+
+    #[test]
+    fn mutation_retention_is_bounded_but_sticky_during_the_replay_window() {
+        let now = Instant::now();
+        let old = now - MUTATION_REPLAY_FOR - Duration::from_secs(1);
+        let mut state = State::default();
+        for index in 0..MAX_MUTATIONS + 64 {
+            retain_mutations(&mut state, now);
+            let gate = Arc::new(Mutex::new(()));
+            state.mutations.insert(
+                ("owner".into(), "close".into(), format!("request-{index}")),
+                Mutation {
+                    input: Bytes::new(),
+                    gate,
+                    completed: Some(Outcome::Value(StatusCode::OK, json!({"closed":true}))),
+                    completed_at: Some(old),
+                },
+            );
+            assert!(state.mutations.len() <= MAX_MUTATIONS);
+        }
+
+        let gate = Arc::new(Mutex::new(()));
+        state.mutations.insert(
+            ("owner".into(), "close".into(), "fresh".into()),
+            Mutation {
+                input: Bytes::new(),
+                gate,
+                completed: Some(Outcome::Value(StatusCode::OK, json!({"closed":true}))),
+                completed_at: Some(now),
+            },
+        );
+        retain_mutations(&mut state, now + MUTATION_REPLAY_FOR);
+        assert!(state.mutations.keys().any(|key| key.2 == "fresh"));
     }
 
     #[test]

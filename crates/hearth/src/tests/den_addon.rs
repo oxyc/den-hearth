@@ -863,6 +863,61 @@ async fn neutral_session_reuses_one_remux_owner_and_keeps_its_control_identities
 }
 
 #[tokio::test]
+async fn neutral_preparation_is_recheckable_while_the_legacy_job_runs() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&segment, calls.clone()).await;
+    let prepare = serde_json::json!({
+        "contentRef":neutral_content_ref(&segment, "tt0000071"),
+        "requestId":"prepare-one",
+        "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+        "v":1
+    });
+
+    let first =
+        neutral_request(&hearth, Method::POST, &segment, "/preparations", 411, Some(prepare.clone())).await;
+    let first = json_of(first).await;
+    assert_eq!(first["availability"], "preparing", "{first}");
+    assert_eq!(first["progress"], serde_json::json!({"percent":0}));
+    assert_eq!(first["allowedActions"], serde_json::json!(["close"]));
+    let handle = first["preparationHandle"].clone();
+    let job = first["jobId"].clone();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), calls.cancelled_list_started.acquire())
+        .await
+        .expect("the retained legacy route started")
+        .unwrap()
+        .forget();
+    let replay =
+        neutral_request(&hearth, Method::POST, &segment, "/preparations", 411, Some(prepare.clone())).await;
+    let replay = json_of(replay).await;
+    assert_eq!(replay["availability"], "preparing", "{replay}");
+    assert_eq!(replay["preparationHandle"], handle);
+    assert_eq!(replay["jobId"], job);
+    assert_eq!(calls.lists.lock().unwrap().len(), 1, "a recheck did not restart preparation");
+
+    calls.cancelled_list_release.add_permits(1);
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let response =
+                neutral_request(&hearth, Method::POST, &segment, "/preparations", 411, Some(prepare.clone()))
+                    .await;
+            let response = json_of(response).await;
+            if response["availability"] != "preparing" {
+                break response;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the retained legacy route completed");
+    assert_eq!(ready["availability"], "ready", "{ready}");
+    assert_eq!(ready["selection"], serde_json::json!({"mode":"explicit","sourceOptionId":"src_exact"}));
+    assert_eq!(calls.lists.lock().unwrap().len(), 1);
+    assert_eq!(*calls.plays.lock().unwrap(), ["tt0000071"]);
+}
+
+#[tokio::test]
 async fn neutral_explicit_source_miss_is_not_replaced_by_automatic_ranking() {
     let segment = plain(&config(0, &[SCOUT]));
     let calls = Arc::new(FacadeScoutCalls::default());
