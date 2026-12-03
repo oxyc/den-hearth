@@ -21,6 +21,7 @@ mod den;
 mod env;
 mod guest;
 mod inproc;
+mod jobs;
 mod media;
 mod playback;
 mod ports;

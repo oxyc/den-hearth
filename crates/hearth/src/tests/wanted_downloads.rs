@@ -86,6 +86,7 @@ fn season_pack() -> Value {
             "url": "http://node.test/den/p/TICKET3",
             "behaviorHints": {"filename": "Rebecka.Martinsson.S02E03.1080p.AMZN.WEB-DL.DD+2.0.H.264-playWEB.mkv"},
             "attributes": {"resolution": "1080p", "cached": false, "seeders": 4},
+            "denSource": {"sourceOptionId":"src-season-pack","readiness":"preparing"},
         }],
         "den": {"answerKind": "live", "coverage": {"sources": [{"outcome": "answered"}]}},
     })
@@ -172,6 +173,46 @@ async fn a_wanted_episode_starts_by_itself_once_a_release_is_listed() {
     let (status, answer) = post(&hearth, &config(), json!({"items": []})).await;
     assert_eq!((status, answer), (StatusCode::OK, json!({"items": []})));
     assert_eq!(read(&hearth, &config()).await.1, json!({"items": []}));
+}
+
+#[tokio::test]
+async fn cutover_stops_the_legacy_scheduler_and_permanently_retires_replacement() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    assert_eq!(post(&hearth, &config(), json!({"items": [episode(3, t0)]})).await.0, StatusCode::OK);
+
+    hearth.jobs.set_phase_for_test("freezing");
+    let (status, body) = post(&hearth, &config(), json!({"items": []})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "jobs_cutover_in_progress");
+    wanted::tick(&hearth, t0 + DAY).await;
+    assert!(fake.asked().is_empty(), "the fenced legacy scheduler still searched");
+
+    hearth.jobs.set_phase_for_test("active");
+    let (status, body) = post(&hearth, &config(), json!({"items": []})).await;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(body["error"], "legacy_jobs_retired");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_selects_starts_observes_and_completes_without_a_client() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", season_pack());
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("active"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/TICKET3"]);
+
+    let mut ready = season_pack();
+    ready["streams"][0]["denSource"]["readiness"] = json!("ready");
+    fake.list("tt6189176:2:3", ready);
+    crate::jobs::tick(&hearth, t0 + 15_000).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("completed"));
+    assert_eq!(fake.adds().len(), 1, "observation started the provider work again");
 }
 
 #[tokio::test]

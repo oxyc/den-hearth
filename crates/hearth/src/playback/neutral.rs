@@ -525,12 +525,24 @@ async fn prepare(
         }
         return response;
     }
+    let durable_content = (imdb.clone(), season, episode);
     let content = Content { imdb, season, episode };
     let selection = input.selection;
+    let handle = id("prep");
+    let job_id = hearth
+        .jobs
+        .claim_playback(
+            config,
+            &input.content_ref,
+            &durable_content,
+            &format!("preparation:{handle}"),
+            now_ms() as i64,
+        )
+        .unwrap_or_else(|| id("job"));
     let preparation = Preparation {
         owner: auth.owner.clone(),
-        handle: id("prep"),
-        job_id: id("job"),
+        handle: handle.clone(),
+        job_id: job_id.clone(),
         content: content.clone(),
         selection: selection.clone(),
         degraded: false,
@@ -542,7 +554,6 @@ async fn prepare(
         session_owners: 0,
         closed: false,
     };
-    let handle = preparation.handle.clone();
     let mut state = hearth.playback.neutral.lock().await;
     state.preparations.insert(handle.clone(), preparation);
     complete(&mut state, auth, "prepare", &input.request_id, Outcome::Preparation(handle.clone()));
@@ -556,6 +567,7 @@ async fn prepare(
     tokio::spawn(async move {
         let result =
             run(&hearth, sources.borrowed(), &context, &request_id, &content, &selection, None).await;
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         let degraded = result_degraded(&result);
         let mut state = hearth.playback.neutral.lock().await;
         let Some(preparation) = state.preparations.get_mut(&handle) else { return };
@@ -593,6 +605,13 @@ async fn recheck_accepted_preparation(
         run(hearth, sources, &RunContext::new(parts), request_id, &recheck.content, &recheck.selection, None)
             .await,
     );
+    let job_id = {
+        let state = hearth.playback.neutral.lock().await;
+        state.preparations.get(&recheck.handle).map(|preparation| preparation.job_id.clone())
+    };
+    if let Some(job_id) = job_id {
+        hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+    }
     let degraded = result_degraded(&result);
     let mut state = hearth.playback.neutral.lock().await;
     let preparation = state.preparations.get_mut(&recheck.handle)?;
@@ -687,58 +706,76 @@ async fn start(
         return response;
     }
 
-    let prep_handle = if let Some(handle) = input.preparation_handle.as_deref() {
-        let mut state = hearth.playback.neutral.lock().await;
-        let Some(prep) = state.preparations.get_mut(handle) else {
-            return error(StatusCode::NOT_FOUND, "not_found");
+    let session_id = id("session");
+    let (prep_handle, prep_job_id, owner_already_added) =
+        if let Some(handle) = input.preparation_handle.as_deref() {
+            let mut state = hearth.playback.neutral.lock().await;
+            let Some(prep) = state.preparations.get_mut(handle) else {
+                return error(StatusCode::NOT_FOUND, "not_found");
+            };
+            if prep.owner != auth.owner || prep.closed {
+                return error(StatusCode::GONE, "preparation_closed");
+            }
+            prep.session_owners += 1;
+            (handle.to_string(), prep.job_id.clone(), false)
+        } else {
+            let (Some(content_ref), Some(selection), Some(config)) =
+                (input.content_ref.as_deref(), input.selection.as_ref(), sources.direct_config)
+            else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            if !valid_selection(selection) {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            }
+            let Some((imdb, season, episode)) =
+                hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, content_ref))
+            else {
+                return unavailable("not_found", "source");
+            };
+            let durable_content = (imdb.clone(), season, episode);
+            let content = Content { imdb, season, episode };
+            let context = RunContext::new(parts);
+            let result =
+                run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
+                    .await;
+            let handle = id("prep");
+            let job_id = hearth
+                .jobs
+                .claim_playback(
+                    config,
+                    content_ref,
+                    &durable_content,
+                    &format!("session:{session_id}"),
+                    now_ms() as i64,
+                )
+                .unwrap_or_else(|| id("job"));
+            hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+            let prep = Preparation {
+                owner: auth.owner.clone(),
+                handle: handle.clone(),
+                job_id: job_id.clone(),
+                content,
+                selection: selection.clone(),
+                degraded: result_degraded(&result),
+                result,
+                attempt: 1,
+                accepted_rechecks: 0,
+                running: false,
+                standalone_owner: false,
+                session_owners: 1,
+                closed: false,
+            };
+            hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
+            (handle, job_id, true)
         };
-        if prep.owner != auth.owner || prep.closed {
-            return error(StatusCode::GONE, "preparation_closed");
-        }
-        prep.session_owners += 1;
-        handle.to_string()
-    } else {
-        let (Some(content_ref), Some(selection), Some(config)) =
-            (input.content_ref.as_deref(), input.selection.as_ref(), sources.direct_config)
-        else {
-            return error(StatusCode::BAD_REQUEST, "bad_request");
-        };
-        if !valid_selection(selection) {
-            return error(StatusCode::BAD_REQUEST, "bad_request");
-        }
-        let Some((imdb, season, episode)) =
-            hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, content_ref))
-        else {
-            return unavailable("not_found", "source");
-        };
-        let content = Content { imdb, season, episode };
-        let context = RunContext::new(parts);
-        let result =
-            run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
-                .await;
-        let prep = Preparation {
-            owner: auth.owner.clone(),
-            handle: id("prep"),
-            job_id: id("job"),
-            content,
-            selection: selection.clone(),
-            degraded: result_degraded(&result),
-            result,
-            attempt: 1,
-            accepted_rechecks: 0,
-            running: false,
-            standalone_owner: false,
-            session_owners: 1,
-            closed: false,
-        };
-        let handle = prep.handle.clone();
-        hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
-        handle
-    };
+
+    if !owner_already_added {
+        hearth.jobs.add_playback_owner(&prep_job_id, &format!("session:{session_id}"));
+    }
 
     let session = Session {
         owner: auth.owner.clone(),
-        id: id("session"),
+        id: session_id.clone(),
         preparation: prep_handle.clone(),
         continuity_id: input.continuity_id.unwrap_or_else(|| id("continuity")),
         receipt_id: parts
@@ -753,7 +790,6 @@ async fn start(
         requested_subtitle: "off".into(),
         closed: false,
     };
-    let session_id = session.id.clone();
     let mut state = hearth.playback.neutral.lock().await;
     state.sessions.insert(session_id.clone(), session);
     complete(&mut state, auth, "start", &input.request_id, Outcome::Session(session_id.clone()));
@@ -985,7 +1021,7 @@ async fn replace(
     let new = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
-        job_id: id("job"),
+        job_id: old.job_id,
         content: old.content,
         selection: input.selection,
         degraded: result_degraded(&result),
@@ -1115,6 +1151,7 @@ async fn close_preparation(
         end_underlying(hearth, &prep.result);
     }
     let value = json!({"closed":true,"preparationHandle":handle,"v":1});
+    let job_id = prep.job_id.clone();
     complete(
         &mut state,
         auth,
@@ -1122,6 +1159,8 @@ async fn close_preparation(
         &input.request_id,
         Outcome::Value(StatusCode::OK, value.clone()),
     );
+    drop(state);
+    hearth.jobs.release_playback_owner(&job_id, &format!("preparation:{handle}"), now_ms() as i64);
     reply(StatusCode::OK, value)
 }
 
@@ -1153,8 +1192,9 @@ async fn close_session(
     if session.closed {
         return error(StatusCode::GONE, "session_closed");
     }
-    session.closed = true;
     let prep_handle = session.preparation.clone();
+    session.closed = true;
+    let job_id = state.preparations.get(&prep_handle).map(|preparation| preparation.job_id.clone());
     if let Some(prep) = state.preparations.get_mut(&prep_handle) {
         prep.session_owners = prep.session_owners.saturating_sub(1);
         if !prep.standalone_owner && prep.session_owners == 0 {
@@ -1169,6 +1209,10 @@ async fn close_session(
         &input.request_id,
         Outcome::Value(StatusCode::OK, value.clone()),
     );
+    drop(state);
+    if let Some(job_id) = job_id {
+        hearth.jobs.release_playback_owner(&job_id, &format!("session:{session_id}"), now_ms() as i64);
+    }
     reply(StatusCode::OK, value)
 }
 
@@ -1711,6 +1755,14 @@ fn failure_of(result: &Prepared) -> Option<&Failure> {
     match result {
         Prepared::Failed(failure) | Prepared::Unavailable(failure) => Some(failure),
         _ => None,
+    }
+}
+
+fn durable_job_outcome(result: &Prepared) -> &'static str {
+    match result {
+        Prepared::Ready(_) | Prepared::External(_) => "completed",
+        Prepared::Failed(_) | Prepared::Unavailable(_) => "failed",
+        Prepared::Preparing { .. } => "active",
     }
 }
 

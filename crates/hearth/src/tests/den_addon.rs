@@ -613,6 +613,122 @@ fn trusted_offline_playback_hearth() -> Arc<Hearth> {
     hearth
 }
 
+async fn cutover_request(hearth: &Arc<Hearth>, value: Value) -> Response<Body> {
+    let request = Request::post("/den/_internal/jobs/cutover")
+        .header("content-type", "application/json")
+        .header("x-den-edge-secret", "edge-secret")
+        .header("x-den-owner", "grant:deadbeef")
+        .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&value).unwrap())))
+        .unwrap();
+    handle(hearth.clone(), None, false, request).await
+}
+
+async fn job_command(hearth: &Arc<Hearth>, segment: &str, value: Value) -> Response<Body> {
+    let request = Request::post(format!("/den/{segment}/jobs"))
+        .header("content-type", "application/json")
+        .header("x-den-client", "native")
+        .header("x-den-client-generation", "1")
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&value).unwrap())))
+        .unwrap();
+    handle(hearth.clone(), None, false, request).await
+}
+
+#[tokio::test]
+async fn durable_job_cutover_fences_converts_and_exposes_only_the_neutral_graph() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut hearth = trusted_offline_playback_hearth();
+    Arc::get_mut(&mut hearth).unwrap().jobs =
+        crate::jobs::Jobs::new(Some(directory.path().join("hearth-jobs.json")));
+
+    let begin =
+        cutover_request(&hearth, serde_json::json!({"action":"begin","minimumClientGeneration":1})).await;
+    let status = begin.status();
+    let begin = json_of(begin).await;
+    assert_eq!(status, StatusCode::OK, "{begin}");
+    let cutover_id = begin["marker"]["cutoverId"].as_str().unwrap().to_owned();
+    for command in [
+        serde_json::json!({"action":"acknowledge","cutoverId":cutover_id.clone(),"fence":"edge","at":150}),
+        serde_json::json!({"action":"acknowledge","cutoverId":cutover_id.clone(),"fence":"legacyScheduler","at":160}),
+    ] {
+        let response = cutover_request(&hearth, command).await;
+        let status = response.status();
+        let body = json_of(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let row = serde_json::json!({
+        "kind":"set","schema":2,"name":"download:tv:1399:2:2","values":{
+            "title":{"value":{"string":"{\"episode\":2,\"mediaId\":1399,\"mediaType\":\"tv\",\"season\":2}"},"at":[100,0,"device"]},
+            "queuedAt":{"value":{"int":100},"at":[100,0,"device"]},
+            "exhausted":{"value":{"bool":true},"at":[100,0,"device"]}
+        }
+    });
+    let response = cutover_request(
+        &hearth,
+        serde_json::json!({
+            "action":"commit","cutoverId":cutover_id.clone(),"legacySnapshotRevision":"revision-e2e",
+            "legacyLeaseRow":{"kind":"set","schema":2,"name":"download-lease","values":{
+                "lease":{"value":{"strings":["apple-tv","8"]},"at":[100,0,"device"]}
+            }},
+            "legacyRows":[row],"probeReceipts":[],"discardedStoredFields":["lease","retries"],
+            "activatedAt":200
+        }),
+    )
+    .await;
+    let status = response.status();
+    let body = json_of(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let segment = plain(&config(0, &[SCOUT]));
+    let request = |generation: u64| {
+        Request::get(format!("/den/{segment}/jobs"))
+            .header("x-den-client", "native")
+            .header("x-den-client-generation", generation)
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let outdated = handle(hearth.clone(), None, false, request(0)).await;
+    assert_eq!(outdated.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(json_of(outdated).await["error"], "client_update_required");
+
+    let current = handle(hearth.clone(), None, false, request(1)).await;
+    assert_eq!(current.status(), StatusCode::OK);
+    let current = json_of(current).await;
+    assert_eq!(current["denJobs"]["phase"], "active");
+    assert_eq!(current["records"]["jobs"][0]["state"], "wanted");
+    let encoded = current.to_string();
+    for forbidden in ["release", "identity", "url", "retries", "lease"] {
+        assert!(!encoded.contains(forbidden), "leaked {forbidden}: {current}");
+    }
+
+    let content_ref = neutral_content_ref(&segment, "tt0000099");
+    let start = serde_json::json!({
+        "commandId":"cmd-start","cutoverId":cutover_id.clone(),"type":"start",
+        "arguments":{"kind":"film","target":{"kind":"film","ref":content_ref}}
+    });
+    let first = job_command(&hearth, &segment, start.clone()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = json_of(first).await;
+    let replay = job_command(&hearth, &segment, start).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay = json_of(replay).await;
+    assert_eq!(replay["requestId"], first["requestId"]);
+    assert_eq!(replay["referenceIds"], first["referenceIds"]);
+    assert_eq!(replay["jobIds"], first["jobIds"]);
+
+    let conflict = job_command(
+        &hearth,
+        &segment,
+        serde_json::json!({
+            "commandId":"cmd-start","cutoverId":cutover_id,"type":"start",
+            "arguments":{"kind":"film","target":{"kind":"film","ref":neutral_content_ref(&segment, "tt0000100")}}
+        }),
+    )
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(json_of(conflict).await["error"], "command_id_conflict");
+}
+
 /// `trusted_offline_playback_hearth` with Remux reaching Scout in process, as bootstrap wires it, so a play gets as
 /// far as Scout's stream list (empty: no indexer answers) and ends in Remux's own refusal.
 fn wired_offline_playback_hearth() -> Arc<Hearth> {

@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use crate::application::{Hearth, Limits, Options};
 use crate::route::Service;
 use crate::server::{adopt_inherited, bind, serve_until, shutdown_signal, DRAIN_GRACE};
-use crate::{admit, alloc, den, env, inproc, media, playback, ports, scout, services, sock, wanted};
+use crate::{admit, alloc, den, env, inproc, jobs, media, playback, ports, scout, services, sock, wanted};
 
 const DEFAULT_PORT: u16 = 8090;
 
@@ -26,6 +26,7 @@ struct Configs {
     metrics_token: Option<String>,
     managed_playback: bool,
     wanted_file: Option<std::path::PathBuf>,
+    jobs_file: Option<std::path::PathBuf>,
     services: services::Services,
 }
 
@@ -51,6 +52,7 @@ async fn run(c: Configs) -> std::io::Result<()> {
             metrics_token: c.metrics_token,
             managed_playback: c.managed_playback,
             wanted_file: c.wanted_file,
+            jobs_file: c.jobs_file,
             controller_socket: std::env::var_os("HEARTH_CONTROLLER_SOCKET").map(Into::into),
         },
     );
@@ -60,6 +62,7 @@ async fn run(c: Configs) -> std::io::Result<()> {
     let looks_for_downloads = c.services.den() && hearth.scout.is_some();
     if looks_for_downloads {
         wanted::start(hearth.clone());
+        jobs::start(hearth.clone());
     }
     let in_process = inproc::install(&hearth, &c.scout_bases, &c.den_bases);
     let (stop, shutdown) = watch::channel(false);
@@ -107,6 +110,7 @@ async fn run(c: Configs) -> std::io::Result<()> {
     }
     if looks_for_downloads {
         eprintln!("{}", hearth.wanted.summary());
+        eprintln!("{}", hearth.jobs.summary());
     }
     eprintln!("managed playback: {}", hearth.playback.summary());
     eprintln!("scout in process for remux and subs at: {}", in_process.join(", "));
@@ -297,6 +301,7 @@ pub(crate) fn main() {
         .map(|settings| settings.cache_dir.clone())
         .filter(|dir| !dir.is_empty() && den.scout.keyring.is_some())
         .map(|dir| std::path::Path::new(&dir).join("hearth-wanted.json"));
+    let jobs_file = wanted_file.as_ref().map(|path| path.with_file_name("hearth-jobs.json"));
 
     let metrics_token = std::env::var("HEARTH_METRICS_TOKEN")
         .or_else(|_| std::env::var("METRICS_TOKEN"))
@@ -329,6 +334,7 @@ pub(crate) fn main() {
         metrics_token,
         managed_playback,
         wanted_file,
+        jobs_file,
         services,
     };
     if let Err(e) = rt.block_on(run(configs)) {

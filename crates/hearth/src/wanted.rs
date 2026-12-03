@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -205,9 +206,13 @@ impl Finder for InProcess {
         Box::pin(async move {
             let scout = hearth.scout.as_ref()?;
             let kind = if series { "series" } else { "movie" };
-            let req = Request::get(format!("/{config}/stream/{kind}/{id}.json"))
-                .body(Empty::<Bytes>::new())
-                .ok()?;
+            // Hearth consumes the same provider-neutral source identity/readiness that clients do. The retained
+            // legacy ranking fields remain server-only inputs to `download_next` below.
+            let req = Request::get(format!(
+                "/{config}/stream/{kind}/{id}.json?denInterfaceLocale=en&denSourcePresentationClient=1"
+            ))
+            .body(Empty::<Bytes>::new())
+            .ok()?;
             let resp = scout.serve_den(req).await;
             if !resp.status().is_success() {
                 return None;
@@ -249,6 +254,7 @@ pub struct Wanted {
     /// Where the lists are kept across a restart; None keeps them in RAM only.
     file: Option<PathBuf>,
     store: Arc<dyn Store>,
+    scheduler_running: AtomicBool,
 }
 
 /// A due search, taken out of the state so the lock is not held across Scout.
@@ -318,6 +324,7 @@ impl Wanted {
             finder,
             file,
             store: Arc::new(PrivateFile),
+            scheduler_running: AtomicBool::new(false),
         }
     }
 
@@ -329,11 +336,16 @@ impl Wanted {
             finder,
             file: Some(file),
             store,
+            scheduler_running: AtomicBool::new(false),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn scheduler_idle(&self) -> bool {
+        !self.scheduler_running.load(Ordering::Acquire)
     }
 
     /// Hearth's startup line.
@@ -687,6 +699,114 @@ fn decide(answer: Option<&Value>, row: &Value) -> Option<(Value, String, usize)>
     Some((stream, identity, candidates))
 }
 
+/// One Hearth-owned preparation start. The stable source-option identity is kept instead of the temporary play
+/// URL; later observations rediscover a fresh URL from the install's source list.
+pub(crate) enum PreparationStart {
+    Unanswered,
+    Nothing,
+    Started { identity: String, source_option_id: String },
+}
+
+pub(crate) enum PreparationObservation {
+    Ready,
+    Preparing,
+    Unavailable,
+    Unanswered,
+}
+
+pub(crate) fn preparation_due(item: &Item, now: i64) -> bool {
+    let tracked = Tracked {
+        item: item.clone(),
+        retries: item.retries,
+        since: item.since,
+        started: None,
+        unanswered_until: 0,
+    };
+    retry(&tracked, now).is_some_and(|(due, _, _)| due)
+}
+
+pub(crate) async fn start_preparation(hearth: &Hearth, config: &str, item: &Item) -> PreparationStart {
+    let finder = hearth.wanted.finder.as_ref();
+    let tracked = Tracked {
+        item: item.clone(),
+        retries: item.retries,
+        since: item.since,
+        started: None,
+        unanswered_until: 0,
+    };
+    let row = row(&tracked);
+    let answer = finder.streams(hearth, config, &item.stream_id(), item.season.is_some()).await;
+    let Some((stream, identity, _)) = decide(answer.as_ref(), &row) else {
+        return if answer.as_ref().is_some_and(complete) {
+            PreparationStart::Nothing
+        } else {
+            PreparationStart::Unanswered
+        };
+    };
+    let Some(source_option_id) = stream["denSource"]["sourceOptionId"].as_str().map(str::to_owned) else {
+        return PreparationStart::Unanswered;
+    };
+    let Some(url) = stream["url"].as_str() else { return PreparationStart::Unanswered };
+    let status = finder.add(hearth, url).await;
+    if status.is_success() || status.is_redirection() {
+        PreparationStart::Started { identity, source_option_id }
+    } else {
+        PreparationStart::Unanswered
+    }
+}
+
+pub(crate) async fn observe_preparation(
+    hearth: &Hearth,
+    config: &str,
+    item: &Item,
+    source_option_id: &str,
+) -> PreparationObservation {
+    let finder = hearth.wanted.finder.as_ref();
+    let Some(answer) = finder.streams(hearth, config, &item.stream_id(), item.season.is_some()).await else {
+        return PreparationObservation::Unanswered;
+    };
+    if !complete(&answer) {
+        return PreparationObservation::Unanswered;
+    }
+    let Some(stream) = answer["streams"].as_array().and_then(|streams| {
+        streams.iter().find(|stream| stream["denSource"]["sourceOptionId"] == source_option_id)
+    }) else {
+        return PreparationObservation::Unavailable;
+    };
+    match stream["denSource"]["readiness"].as_str() {
+        Some("ready") => PreparationObservation::Ready,
+        Some("preparing" | "unknown") => PreparationObservation::Preparing,
+        Some("unavailable") => PreparationObservation::Unavailable,
+        _ => PreparationObservation::Unanswered,
+    }
+}
+
+pub(crate) async fn cancel_preparation(
+    hearth: &Hearth,
+    config: &str,
+    item: &Item,
+    source_option_id: Option<&str>,
+) {
+    let (Some(scout), Some(source_option_id)) = (hearth.scout.as_ref(), source_option_id) else { return };
+    let finder = hearth.wanted.finder.as_ref();
+    let Some(answer) = finder.streams(hearth, config, &item.stream_id(), item.season.is_some()).await else {
+        return;
+    };
+    let Some(url) = answer["streams"]
+        .as_array()
+        .and_then(|streams| {
+            streams.iter().find(|stream| stream["denSource"]["sourceOptionId"] == source_option_id)
+        })
+        .and_then(|stream| stream["url"].as_str())
+    else {
+        return;
+    };
+    let Some(path) = ticket_path(url) else { return };
+    if let Ok(request) = Request::delete(path).body(Empty::<Bytes>::new()) {
+        let _ = scout.serve_den(request).await;
+    }
+}
+
 /// Each item's state, as both routes answer it.
 fn statuses(install: &Install, now: i64) -> Value {
     let items: Vec<Value> = install
@@ -743,6 +863,18 @@ pub fn now_ms() -> i64 {
 
 /// One pass of the scheduler: the due searches, then the lists written down if they changed.
 pub async fn tick(hearth: &Hearth, now: i64) {
+    hearth.wanted.scheduler_running.store(true, Ordering::Release);
+    struct Running<'a>(&'a AtomicBool);
+    impl Drop for Running<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _running = Running(&hearth.wanted.scheduler_running);
+    // The cutover fence removes the old scheduler's authority before conversion begins. It is never re-enabled.
+    if hearth.jobs.phase() != "legacy" {
+        return;
+    }
     let wanted = &hearth.wanted;
     for job in wanted.due(now) {
         let outcome = wanted.search(hearth, &job).await;
@@ -793,6 +925,15 @@ where
     };
     let key = install.iid.unwrap_or_else(|| config.to_owned());
     let now = now_ms();
+    if req.method() == Method::POST {
+        match hearth.jobs.phase() {
+            "freezing" => {
+                return answer(StatusCode::SERVICE_UNAVAILABLE, &json!({"error":"jobs_cutover_in_progress"}))
+            }
+            "active" => return answer(StatusCode::GONE, &json!({"error":"legacy_jobs_retired"})),
+            _ => {}
+        }
+    }
     match *req.method() {
         Method::GET | Method::HEAD => answer(StatusCode::OK, &hearth.wanted.read(&key, now)),
         Method::POST => {

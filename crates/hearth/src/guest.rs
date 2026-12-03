@@ -17,7 +17,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{den, playback, read, Body, Hearth};
+use crate::{den, jobs, playback, read, Body, Hearth};
 
 const MAX_INPUT: usize = 32 * 1024;
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
@@ -164,6 +164,16 @@ where
         );
         request.extensions_mut().insert(context);
         read::handle(hearth, config, operation, request).await
+    } else if path == "/jobs" || path.starts_with("/jobs/") {
+        let config = opened
+            .personal
+            .as_ref()
+            .filter(|(_, install)| install.members.contains(&"scout"))
+            .or_else(|| opened.host.den.as_ref().filter(|(_, install)| install.members.contains(&"scout")))
+            .map(|(segment, _)| segment.as_str());
+        let Some(config) = config else { return refused(StatusCode::BAD_REQUEST) };
+        let rest = path.strip_prefix("/jobs").filter(|rest| !rest.is_empty()).unwrap_or("/");
+        jobs::handle(hearth, config, rest, request).await
     } else if let crate::den::Route::Sidecar(token, track) = crate::den::route(&path) {
         playback::sidecar(hearth, &token, track, request).await
     } else {
@@ -285,6 +295,8 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         path if path.starts_with("/playback/") => {
             matches!(method, Method::GET | Method::POST | Method::PUT | Method::OPTIONS)
         }
+        "/jobs" => matches!(method, Method::GET | Method::POST | Method::OPTIONS),
+        path if path.starts_with("/jobs/") => matches!(method, Method::GET | Method::HEAD),
         "/availability" => method == Method::POST,
         path if path.starts_with("/stream/") => matches!(method, Method::GET | Method::HEAD),
         path if path.starts_with("/subtitles/") || path.starts_with("/subtitle/") => {
@@ -315,6 +327,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         "x-den-playback-sessions",
         "x-den-playback-grants",
         "x-den-client",
+        "x-den-client-generation",
         "x-den-client-version",
         "x-den-read-resources",
         "x-den-library-wire",

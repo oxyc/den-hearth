@@ -215,6 +215,21 @@ Hearth keeps preparation, job, session, continuity, receipt and expiring deliver
 existing managed-playback and Remux paths continue to own the actual work. The original exact
 `POST /den/<config>/playback` contract remains available during the coordinated client rollout.
 
+Hearth also owns the durable preparation-job graph at `/den/<config>/jobs`. Reads and commands carry
+`X-Den-Client: native|web` and `X-Den-Client-Generation`; an incompatible native build receives Update Required
+and a stale hosted build receives the one-shot reload response. Commands are durable and idempotent by `commandId`,
+and expose only neutral request, reference and job records. Provider work, shared-work ownership and the stable
+source-option selected for observation stay private; a ready job remains history rather than becoming a media URL
+or playback capability.
+
+The trusted Edge peer drives the one-way barrier at `/den/_internal/jobs/cutover`: `begin` fences the legacy
+scheduler, the `edge` and `legacyScheduler` acknowledgements are persisted, and `commit` gives Hearth the named
+final library-v4 revision plus its lease, rows and probe receipts. Hearth uses den-core's server-only conversion and
+atomically installs the active marker and graph in `hearth-jobs.json` beside Scout's cache. Restarts roll a freezing
+cutover forward and resume active/adopted work with the same job and operation records. Once freezing begins the
+old scheduler cannot run; once active, `/wanted` replacement and public legacy provider-control mutations return
+their permanent retired response.
+
 For a trusted Edge request carrying a playback-receipt capability, a successful direct or Remux answer replaces
 its end URL with a process-local `/den/_receipt/<capability>`. The player posts terminal position, duration and
 completion evidence there; Hearth timestamps and seals it to the household's published assistant dropbox key,
@@ -222,7 +237,7 @@ then sends only the ciphertext to Edge. An empty POST or DELETE remains a plain 
 receipt. Receipt sessions are bounded, expire after seven days and survive neither a restart nor redeploy; see
 [den-spec playback receipts v1](https://github.com/oxyc/den-spec/blob/main/wire/playback-receipts-v1.md).
 
-`/den/<config>/wanted` keeps a season download looking for releases while no Den client is open
+Before the job cutover, `/den/<config>/wanted` keeps a season download looking for releases while no Den client is open
 (`crates/hearth/src/wanted.rs`). The client holding the download lease `POST`s `{"items": [...]}`, one per wanted
 row: its content key, IMDb id, season and episode, air date, the releases already tried, the row's search count and
 when it ran out, and the two languages the ranking reads; no library key, title or history. A POST replaces the
