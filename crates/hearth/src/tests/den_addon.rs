@@ -670,6 +670,14 @@ async fn cutover_request(hearth: &Arc<Hearth>, value: Value) -> Response<Body> {
 }
 
 async fn season_catalog_request(hearth: &Arc<Hearth>, value: Value) -> Response<Body> {
+    if let (Some(config), Some(target_ref)) = (value["config"].as_str(), value["target"]["ref"].as_str()) {
+        hearth.jobs.register_target_for_test(IID, config, "season", target_ref);
+        for episode in value["episodes"].as_array().into_iter().flatten() {
+            if let Some(target_ref) = episode["target"]["ref"].as_str() {
+                hearth.jobs.register_target_for_test(IID, config, "episode", target_ref);
+            }
+        }
+    }
     let request = Request::post("/den/_internal/jobs/season-catalog")
         .header("content-type", "application/json")
         .header("x-den-edge-secret", "edge-secret")
@@ -681,6 +689,13 @@ async fn season_catalog_request(hearth: &Arc<Hearth>, value: Value) -> Response<
 }
 
 async fn job_command(hearth: &Arc<Hearth>, segment: &str, value: Value) -> Response<Body> {
+    if value["type"] == "start" {
+        if let (Some(kind), Some(target_ref)) =
+            (value["arguments"]["kind"].as_str(), value["arguments"]["target"]["ref"].as_str())
+        {
+            hearth.jobs.register_target_for_test(IID, segment, kind, target_ref);
+        }
+    }
     let request = Request::post(format!("/den/{segment}/jobs"))
         .header("content-type", "application/json")
         .header("x-den-client", "native")
