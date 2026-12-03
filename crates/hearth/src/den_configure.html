@@ -357,6 +357,13 @@ function denFetch(url, options) {
 // --- Streams (Scout) -------------------------------------------------------------------------------------
 var ALL_INDEXERS = ["torrentio", "comet", "mediafusion", "torz"];
 var MAX_SOURCES = 3, MAX_SOURCE_URL = 2048;
+var readAddonRecords = [];
+
+function mintAddonAuthority() {
+  var bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.prototype.map.call(bytes, function (byte) { return ("0" + byte.toString(16)).slice(-2); }).join("");
+}
 
 function parseSources() {
   var out = [], lines = $("sources").value.split(/\s+/);
@@ -387,8 +394,11 @@ function checkSources() {
     return fetch(base + "/manifest.json")
       .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
       .then(function (m) {
-        var streams = (m.resources || []).some(function (r) { return r === "stream" || (r && r.name === "stream"); });
-        return { ok: streams, text: (streams ? "✓ " : "✗ ") + (m.name || host) + (streams ? "" : " serves no streams") };
+        var readable = (m.resources || []).some(function (r) {
+          var name = typeof r === "string" ? r : r && r.name;
+          return ["catalog", "meta", "stream", "subtitles"].indexOf(name) >= 0;
+        });
+        return { ok: readable, text: (readable ? "✓ " : "✗ ") + (m.name || host) + (readable ? "" : " serves no supported resources") };
       })
       .catch(function () { return { ok: false, text: "? " + host + ": couldn't read its manifest" }; });
   })).then(function (results) {
@@ -429,7 +439,6 @@ function collectScout(err) {
   var parsed = parseSources();
   if (parsed.error) { err.textContent = parsed.error; revealAndFocus("sources"); return null; }
   if (!token) {
-    if (parsed.sources.length) { err.textContent = "Your own addons need a debrid token."; revealAndFocus("token"); return null; }
     return undefined;
   }
   // Defaults means the member carries ONLY the account, so the link follows the server's defaults as they change.
@@ -578,6 +587,33 @@ function collectConfig() {
     if (member === null) return null;
     if (member !== undefined) config[name] = member;
   }
+  var parsed = parseSources();
+  if (parsed.error) { err.textContent = parsed.error; revealAndFocus("sources"); return null; }
+  if (parsed.sources.length) {
+    var used = {};
+    // Reserve every exact match before assigning anything positionally. Otherwise inserting one addon at the
+    // front consumes the first old authority and shifts every configured addon onto the wrong identity.
+    var records = parsed.sources.map(function (url) {
+      var record = readAddonRecords.filter(function (candidate) {
+        return !used[candidate.authority] && candidate.url === url;
+      })[0];
+      if (record) used[record.authority] = true;
+      return record;
+    });
+    // With the same number of addons, unmatched records are endpoint/configuration edits and retain the remaining
+    // authorities in their previous order. A length change is insertion/removal, so its unmatched entries are new.
+    if (parsed.sources.length === readAddonRecords.length) {
+      var remaining = readAddonRecords.filter(function (record) { return !used[record.authority]; });
+      records = records.map(function (record) { return record || remaining.shift(); });
+    }
+    config.addons = parsed.sources.map(function (url, index) {
+      var record = records[index];
+      var authority = record ? record.authority : mintAddonAuthority();
+      used[authority] = true;
+      return { authority: authority, url: url };
+    });
+    readAddonRecords = config.addons.slice();
+  }
   if (!Object.keys(config).length) {
     err.textContent = DEN_GUEST ?
       "Add a personal stream or subtitle override. To use only shared settings, remove your personal settings in Den." :
@@ -589,6 +625,13 @@ function collectConfig() {
 }
 
 function fillForm(s) {
+  if (s.addons && s.addons.length) {
+    readAddonRecords = s.addons.map(function (addon) { return { authority: addon.authority, url: addon.url }; });
+    if (!s.scout || !s.scout.sources) {
+      $("sources").value = s.addons.map(function (addon) { return addon.url; }).join("\n");
+      $("addonSources").open = true;
+    }
+  }
   if (s.scout) fillScout(s.scout);
   if (s.subs) fillSubs(s.subs);
   if (!DEN_GUEST && s.reel) fillReel(s.reel);

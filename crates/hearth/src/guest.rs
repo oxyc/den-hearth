@@ -17,7 +17,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{den, playback, Body, Hearth};
+use crate::{den, playback, read, Body, Hearth};
 
 const MAX_INPUT: usize = 32 * 1024;
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
@@ -29,6 +29,8 @@ struct Input {
     personal: Option<String>,
     #[serde(default)]
     host: Host,
+    #[serde(rename = "projectionContext")]
+    projection_context: Option<read::ProjectionInput>,
     request: Operation,
 }
 
@@ -88,10 +90,14 @@ where
             _ => return refused(StatusCode::BAD_REQUEST),
         };
     let Ok(input) = serde_json::from_slice::<Input>(&bytes) else { return refused(StatusCode::BAD_REQUEST) };
-    let Some(opened) = open(hearth, input.personal, input.host) else {
+    let Input { personal, host, projection_context, request: operation } = input;
+    // Only this already-authenticated outer envelope can become a request extension. The forwarded operation body
+    // and arbitrary public request headers are never projection authority.
+    let projection_context = projection_context.and_then(read::ProjectionContext::from_trusted);
+    let Some(opened) = open(hearth, personal, host) else {
         return refused(StatusCode::BAD_REQUEST);
     };
-    let Some(mut request) = operation_request(&parts.headers, input.request) else {
+    let Some(mut request) = operation_request(&parts.headers, operation) else {
         return refused(StatusCode::BAD_REQUEST);
     };
     // Edge proves managed playback on the outer RPC. A browser cannot smuggle this internal marker in its body.
@@ -106,6 +112,10 @@ where
     request.headers_mut().insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     if let Some(peer) = parts.extensions.get::<den_remux::Peer>() {
         request.extensions_mut().insert(*peer);
+    }
+    #[cfg(test)]
+    if let Some(reader) = parts.extensions.get::<read::TestReader>() {
+        request.extensions_mut().insert(reader.clone());
     }
 
     let path = request.uri().path().to_string();
@@ -140,6 +150,20 @@ where
             request,
         )
         .await
+    } else if let Some(operation) = read_operation(&path) {
+        let Some((config, _)) = opened.personal.as_ref() else {
+            return refused(StatusCode::BAD_REQUEST);
+        };
+        let Some(context) = projection_context else {
+            return refused(StatusCode::BAD_REQUEST);
+        };
+        request.headers_mut().insert(
+            "x-den-interface-locale",
+            HeaderValue::from_str(&context.interface_locale)
+                .expect("validated interface locale is a header value"),
+        );
+        request.extensions_mut().insert(context);
+        read::handle(hearth, config, operation, request).await
     } else if let crate::den::Route::Sidecar(token, track) = crate::den::route(&path) {
         playback::sidecar(hearth, &token, track, request).await
     } else {
@@ -267,6 +291,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
             matches!(method, Method::GET | Method::HEAD)
         }
         path if path.starts_with("/meta/") => matches!(method, Method::GET | Method::HEAD),
+        path if read_operation(path).is_some() => method == Method::POST,
         _ => false,
     };
     if !allowed || operation.body.is_some() != matches!(method, Method::POST | Method::PUT) {
@@ -291,6 +316,8 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         "x-den-playback-grants",
         "x-den-client",
         "x-den-client-version",
+        "x-den-read-resources",
+        "x-den-library-wire",
         "x-den-interface-locale",
     ] {
         if let Some(value) = headers.get(name) {
@@ -305,6 +332,11 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         playback::idempotency_key(request.headers())?;
     }
     Some(request)
+}
+
+fn read_operation(path: &str) -> Option<&str> {
+    let operation = path.strip_prefix("/read/")?;
+    matches!(operation, "addons" | "catalog" | "metadata" | "sources" | "subtitles").then_some(operation)
 }
 
 fn manifest(opened: &Opened, method: &Method) -> Response<Body> {
@@ -329,7 +361,7 @@ fn manifest(opened: &Opened, method: &Method) -> Response<Body> {
     if members.is_empty() {
         return refused(StatusCode::BAD_REQUEST);
     }
-    let value = den::manifest(Some(&den::Install { iid: None, members }));
+    let value = den::manifest(Some(&den::Install { iid: None, members, addons: Vec::new() }));
     let body =
         if *method == Method::HEAD { Bytes::new() } else { Bytes::from(serde_json::to_vec(&value).unwrap()) };
     Response::builder()
@@ -479,7 +511,7 @@ mod tests {
 
     fn opened(members: Vec<&'static str>) -> Opened {
         Opened {
-            personal: Some(("personal".into(), den::Install { iid: None, members })),
+            personal: Some(("personal".into(), den::Install { iid: None, members, addons: Vec::new() })),
             host: OpenedHost {
                 den: None,
                 scout: Some("host-scout".into()),
@@ -510,8 +542,10 @@ mod tests {
     #[test]
     fn a_migrated_host_hearth_install_is_the_remux_and_subtitle_fallback() {
         let mut opened = opened(vec!["scout", "subs"]);
-        opened.host.den =
-            Some(("host-hearth".into(), den::Install { iid: None, members: vec!["scout", "subs", "reel"] }));
+        opened.host.den = Some((
+            "host-hearth".into(),
+            den::Install { iid: None, members: vec!["scout", "subs", "reel"], addons: Vec::new() },
+        ));
         let sources = playback_sources(&opened);
         assert_eq!(sources.direct, Some("personal"), "the guest's personal Scout stays preferred");
         assert_eq!(sources.remux_scout.as_deref(), Some("http://den-hearth.invalid/den/host-hearth"));
@@ -547,6 +581,7 @@ mod tests {
             ("GET", "/meta/movie/tt1.json"),
             ("POST", "/availability"),
             ("POST", "/playback"),
+            ("POST", "/read/catalog"),
         ] {
             assert!(operation_request(&headers, operation(method, path)).is_some(), "{method} {path}");
         }

@@ -10,6 +10,8 @@ pub enum Target {
     Health,
     /// Hearth's own `/metrics`: admission state, behind a bearer token.
     Metrics,
+    /// Version gate for the provider-neutral read-resource contract.
+    ReadCapabilities,
     /// `/reel/<rest>`, served as `/<rest>`.
     Reel(String),
     /// `/subs/<rest>`, served as `/<rest>`.
@@ -62,6 +64,9 @@ pub fn target(path: &str) -> Target {
     }
     if path == "/metrics" {
         return Target::Metrics;
+    }
+    if path == "/read/capabilities" {
+        return Target::ReadCapabilities;
     }
     if let Some(rest) = mounted(path, "/reel") {
         return Target::Reel(rest);
@@ -135,6 +140,8 @@ pub fn classify(target: &Target, method: &Method) -> Class {
     };
     match target {
         Target::Health => control,
+        Target::ReadCapabilities if read || *method == Method::OPTIONS => control,
+        Target::ReadCapabilities => bulk(None),
         Target::Metrics if read => control,
         Target::Metrics => bulk(None),
         Target::NotFound => bulk(None),
@@ -167,6 +174,7 @@ pub fn classify(target: &Target, method: &Method) -> Class {
             Route::Playback(_) => bulk(None),
             Route::Wanted(_) => bulk(None),
             Route::WakeTarget(_) => bulk(None),
+            Route::Read(_, _) => bulk(None),
             Route::Guest => bulk(None),
             Route::Sidecar(_, _) => bulk(None),
             Route::NotFound => bulk(None),
@@ -401,6 +409,18 @@ mod tests {
     fn the_root_manifest_is_only_an_alias_for_the_combined_addon() {
         assert_eq!(target("/manifest.json"), Target::Den(Route::Manifest));
         assert_eq!(target("/configure"), Target::NotFound);
+    }
+
+    #[test]
+    fn generic_read_resources_have_explicit_routes() {
+        assert_eq!(target("/read/capabilities"), Target::ReadCapabilities);
+        assert_eq!(target("/den/CFG/read/catalog"), Target::Den(Route::Read("CFG".into(), "catalog".into())));
+        assert_eq!(target("/den/CFG/read/catalog/more"), Target::Den(Route::NotFound));
+        assert_eq!(classify(&Target::ReadCapabilities, &Method::GET).lane, Lane::Control);
+        assert_eq!(
+            classify(&Target::Den(Route::Read("CFG".into(), "catalog".into())), &Method::POST).lane,
+            Lane::Bulk
+        );
     }
 
     #[test]
