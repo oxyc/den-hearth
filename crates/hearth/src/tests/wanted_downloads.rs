@@ -30,6 +30,7 @@ struct Fake {
     asked: Mutex<Vec<String>>,
     adds: Mutex<Vec<String>>,
     operation_ids: Mutex<Vec<Option<String>>>,
+    add_statuses: Mutex<HashMap<String, StatusCode>>,
 }
 
 struct Shared(Arc<Fake>);
@@ -58,7 +59,7 @@ impl Finder for Shared {
         Box::pin(async move {
             self.0.adds.lock().unwrap().push(url.to_owned());
             self.0.operation_ids.lock().unwrap().push(operation_id.map(str::to_owned));
-            StatusCode::ACCEPTED
+            self.0.add_statuses.lock().unwrap().get(url).copied().unwrap_or(StatusCode::ACCEPTED)
         })
     }
 }
@@ -75,6 +76,9 @@ impl Fake {
     }
     fn operation_ids(&self) -> Vec<Option<String>> {
         self.operation_ids.lock().unwrap().clone()
+    }
+    fn add_status(&self, url: &str, status: StatusCode) {
+        self.add_statuses.lock().unwrap().insert(url.to_owned(), status);
     }
 }
 
@@ -98,11 +102,40 @@ fn season_pack() -> Value {
     })
 }
 
+fn ranked_alternatives() -> Value {
+    json!({
+        "streams": [
+            {
+                "name": "Den",
+                "title": "Candidate A",
+                "url": "http://node.test/den/p/DEAD-A",
+                "behaviorHints": {"filename": "candidate-a.mkv"},
+                "attributes": {"resolution": "1080p", "cached": false, "seeders": 20},
+                "denSource": {"sourceOptionId":"src-a","readiness":"preparing"},
+            },
+            {
+                "name": "Den",
+                "title": "Candidate B",
+                "url": "http://node.test/den/p/WORKING-B",
+                "behaviorHints": {"filename": "candidate-b.mkv"},
+                "attributes": {"resolution": "720p", "cached": false, "seeders": 10},
+                "denSource": {"sourceOptionId":"src-b","readiness":"preparing"},
+            }
+        ],
+        "den": {"answerKind": "live", "coverage": {"sources": [{"outcome": "answered"}]}},
+    })
+}
+
 fn node(den: den::Den) -> (Arc<Hearth>, Arc<Fake>) {
     let fake = Arc::new(Fake::default());
-    let mut hearth = hearth_den_with_options(Limits::default(), den, Options::default());
-    Arc::get_mut(&mut hearth).unwrap().wanted = Wanted::new(Box::new(Shared(fake.clone())), None);
+    let hearth = node_with_options(den, Options::default(), fake.clone());
     (hearth, fake)
+}
+
+fn node_with_options(den: den::Den, options: Options, fake: Arc<Fake>) -> Arc<Hearth> {
+    let mut hearth = hearth_den_with_options(Limits::default(), den, options);
+    Arc::get_mut(&mut hearth).unwrap().wanted = Wanted::new(Box::new(Shared(fake.clone())), None);
+    hearth
 }
 
 fn plain_node() -> (Arc<Hearth>, Arc<Fake>) {
@@ -248,6 +281,154 @@ async fn the_active_job_scheduler_selects_an_alternative_after_the_first_release
     assert_eq!(fake.adds(), ["http://node.test/den/p/TICKET3", "http://node.test/den/p/TICKET4"]);
     let operation_ids = fake.operation_ids();
     assert_ne!(operation_ids[0], operation_ids[1], "the alternative reused the vanished release's operation");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_advances_after_scout_rejects_a_fresh_release_as_dead() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::NOT_FOUND);
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+    crate::jobs::tick(&hearth, t0 + 1).await;
+
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("active"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A", "http://node.test/den/p/WORKING-B"]);
+    let operation_ids = fake.operation_ids();
+    assert_ne!(operation_ids[0], operation_ids[1], "the alternative reused the rejected add operation");
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_advances_after_scout_rejects_a_converted_release_as_dead() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::NOT_FOUND);
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+    hearth.jobs.select_release_for_test(&job_id, "candidate-a.mkv");
+
+    crate::jobs::tick(&hearth, t0).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+    crate::jobs::tick(&hearth, t0 + 1).await;
+
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("active"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A", "http://node.test/den/p/WORKING-B"]);
+    let operation_ids = fake.operation_ids();
+    assert_ne!(operation_ids[0], operation_ids[1], "the alternative reused the rejected add operation");
+}
+
+async fn assert_converted_owners_replay_a_shared_dead_rejection_after_restart(first_owner_active: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let jobs_file = directory.path().join("hearth-jobs.json");
+    let fake = Arc::new(Fake::default());
+    fake.list("tt0001399:2:3", ranked_alternatives());
+    fake.list("tt0001399:2:4", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::NOT_FOUND);
+    let den = || den::Den::new(None, false, Default::default(), Some("http://node.test/den".into()), "none");
+    let options = || Options { jobs_file: Some(jobs_file.clone()), ..Default::default() };
+    let hearth = node_with_options(den(), options(), fake.clone());
+    let row = |episode: u32| {
+        json!({
+            "kind":"set","schema":2,"name":format!("download:tv:1399:2:{episode}"),"values":{
+                "title":{"value":{"string":format!("{{\"episode\":{episode},\"mediaId\":1399,\"mediaType\":\"tv\",\"season\":2}}")},"at":[100,0,"device"]},
+                "queuedAt":{"value":{"int":100},"at":[100,0,"device"]},
+                "release":{"value":{"string":"{\"identity\":\"candidate-a.mkv\",\"label\":\"Candidate A\",\"url\":\"/p/DEAD-A\"}"},"at":[100,0,"device"]}
+            }
+        })
+    };
+    let handoff = |episode: u32| {
+        json!({
+            "sourceName":format!("download:tv:1399:2:{episode}"),
+            "config":config(),
+            "item":{"key":format!("tv:1399:2:{episode}"),"imdb":"tt0001399","season":2,"episode":episode,"since":0}
+        })
+    };
+    let mut probes = vec![
+        json!({"rowName":"download:tv:1399:2:4","operationId":"probe-four","observedAt":150,"answer":{"kind":"preparing"}}),
+    ];
+    if first_owner_active {
+        probes.insert(
+            0,
+            json!({"rowName":"download:tv:1399:2:3","operationId":"probe-three","observedAt":150,"answer":{"kind":"preparing"}}),
+        );
+    }
+    let converted = hearth.jobs.convert_for_test(json!({
+        "action":"commit","legacySnapshotRevision":"shared-dead-release",
+        "legacyLeaseRow":{"kind":"set","schema":2,"name":"download-lease","values":{
+            "lease":{"value":{"strings":["apple-tv","8"]},"at":[100,0,"device"]}
+        }},
+        "legacyRows":[row(3),row(4)],
+        "probeReceipts":probes,
+        "discardedStoredFields":["lease"],"activatedAt":200,
+        "providerHandoffs":[handoff(3),handoff(4)]
+    }));
+    let first = &converted["download:tv:1399:2:3"];
+    let second = &converted["download:tv:1399:2:4"];
+
+    crate::jobs::tick(&hearth, 200).await;
+    assert_eq!(hearth.jobs.state_for_test(first).as_deref(), Some("queued"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A"]);
+    drop(hearth);
+
+    let restarted = node_with_options(den(), options(), fake.clone());
+    crate::jobs::tick(&restarted, 201).await;
+    assert_eq!(restarted.jobs.state_for_test(second).as_deref(), Some("queued"));
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A"], "the sibling re-added the rejected release");
+
+    crate::jobs::tick(&restarted, 202).await;
+    crate::jobs::tick(&restarted, 203).await;
+    assert_eq!(restarted.jobs.state_for_test(first).as_deref(), Some("active"));
+    assert_eq!(restarted.jobs.state_for_test(second).as_deref(), Some("active"));
+    assert_eq!(
+        fake.adds(),
+        [
+            "http://node.test/den/p/DEAD-A",
+            "http://node.test/den/p/WORKING-B",
+            "http://node.test/den/p/WORKING-B"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn converted_active_owners_replay_a_shared_dead_rejection_after_restart() {
+    assert_converted_owners_replay_a_shared_dead_rejection_after_restart(true).await;
+}
+
+#[tokio::test]
+async fn converted_queued_and_active_owners_replay_a_shared_dead_rejection_after_restart() {
+    assert_converted_owners_replay_a_shared_dead_rejection_after_restart(false).await;
+}
+
+#[tokio::test]
+async fn the_active_job_scheduler_retries_the_same_release_after_a_transient_add_failure() {
+    let (hearth, fake) = plain_node();
+    let t0 = wanted::now_ms();
+    hearth.jobs.set_phase_for_test("active");
+    fake.list("tt6189176:2:3", ranked_alternatives());
+    fake.add_status("http://node.test/den/p/DEAD-A", StatusCode::SERVICE_UNAVAILABLE);
+    let item = serde_json::from_value(episode(3, t0)).unwrap();
+    let job_id = hearth.jobs.enqueue_for_test(&config(), item, t0);
+
+    crate::jobs::tick(&hearth, t0).await;
+    crate::jobs::tick(&hearth, t0 + 1).await;
+    assert_eq!(fake.adds(), ["http://node.test/den/p/DEAD-A"]);
+
+    crate::jobs::tick(&hearth, t0 + wanted::UNANSWERED_WAIT_MS).await;
+    assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+    assert_eq!(
+        fake.adds(),
+        ["http://node.test/den/p/DEAD-A", "http://node.test/den/p/DEAD-A"],
+        "a transient failure advanced to the alternative instead of retrying the selected release"
+    );
+    let operation_ids = fake.operation_ids();
+    assert_eq!(operation_ids[0], operation_ids[1], "the transport retry changed its durable operation");
 }
 
 #[tokio::test]
