@@ -88,6 +88,9 @@ async fn den_source_list_is_localized_stable_additive_and_read_only() {
         "binge grouping remains structured"
     );
     let source_id = first["denSource"]["sourceOptionId"].as_str().expect("opaque source id").to_owned();
+    let content_ref = first["denSource"]["contentRef"].as_str().expect("opaque content ref").to_owned();
+    assert_ne!(content_ref, source_id);
+    assert_eq!(h.open_content_ref(&config, &content_ref), Some(("tt1234567".into(), None, None)));
     let first_url = first["url"].as_str().expect("play URL").to_owned();
 
     let refreshed = get(&h, &format!("{}&fresh=1", den_path(&config, "en-US", 1)), &[]).await;
@@ -170,14 +173,21 @@ fn source_presentation_contract_fixture_covers_all_readiness_states() {
         let request =
             SourcePresentationRequest { interface_locale: case["locale"].as_str().unwrap().to_owned() };
         let attributes = stream_attributes_ref(&stream);
-        let presented =
-            source_presentation_fields(&request, &stream, &attributes, &truth, "src_fixture".to_owned());
+        let presented = source_presentation_fields(
+            &request,
+            &stream,
+            &attributes,
+            &truth,
+            "src_fixture".to_owned(),
+            "content_fixture".to_owned(),
+        );
         assert_eq!(presented.name, case["expected"]["name"], "{}", case["name"]);
         assert_eq!(presented.description, case["expected"]["description"], "{}", case["name"]);
         let extension = serde_json::to_value(&presented.den_source).expect("denSource serializes");
         assert_eq!(extension["readiness"], case["expected"]["readiness"], "{}", case["name"]);
         assert_eq!(extension["actions"], case["expected"]["actions"], "{}", case["name"]);
         assert_eq!(extension["media"], fixture["structuredMedia"], "{}", case["name"]);
+        assert_eq!(extension["contentRef"], "content_fixture", "{}", case["name"]);
         assert_eq!(
             serde_json::to_value(&attributes.subtitle_languages).unwrap(),
             fixture["subtitleHints"],

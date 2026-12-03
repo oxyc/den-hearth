@@ -25,6 +25,14 @@ pub struct Stream {
     pub attributes: Attributes,
     #[serde(default, rename = "behaviorHints")]
     pub hints: Hints,
+    #[serde(default, rename = "denSource")]
+    pub den_source: Option<DenSource>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct DenSource {
+    #[serde(rename = "sourceOptionId")]
+    pub source_option_id: String,
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -367,12 +375,18 @@ pub async fn list(
     playable: Option<&crate::session::Playable>,
     early_answer: bool,
     allow_cinema: bool,
+    source_presentation: bool,
 ) -> Result<Vec<Stream>, ListError> {
     let fail = |status: Option<u16>, detail: String| ListError { status, detail };
     let mut url = reqwest::Url::parse(&stream_list_url(&src.base, imdb))
         .map_err(|_| fail(None, "the scout URL does not parse".into()))?;
     if allow_cinema {
         url.query_pairs_mut().append_pair("allowCinema", "1");
+    }
+    if source_presentation {
+        url.query_pairs_mut()
+            .append_pair("denSourcePresentationClient", "1")
+            .append_pair("denInterfaceLocale", "en-US");
     }
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(k) = &src.key {
@@ -645,6 +659,7 @@ mod tests {
             title: String::new(),
             url: String::new(),
             hints: Hints { filename: Some(filename.into()) },
+            den_source: None,
             attributes: Attributes {
                 cached: Some(true),
                 codec: codec.map(String::from),

@@ -2,6 +2,9 @@
 
 use super::*;
 
+use base64::Engine as _;
+use serde::Deserialize;
+
 const SOURCE_PRESENTATION_VERSION: i64 = 1;
 const MINIMUM_SOURCE_PRESENTATION_CLIENT: i64 = 1;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -23,6 +26,7 @@ pub(super) struct SourcePresentationAdvertisement {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DenSource {
     source_option_id: String,
+    content_ref: String,
     readiness: Readiness,
     actions: Vec<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,68 @@ pub(crate) struct PresentedSource {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) den_source: DenSource,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContentRef {
+    v: u8,
+    c: String,
+    k: String,
+    i: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    s: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    e: Option<i64>,
+}
+
+/// The title locator clients echo to playback. It contains no release, provider, account, URL, or source option.
+/// With configured Den keys it is sealed to the same rotating keyring as the install; plaintext installs retain
+/// their existing no-key development mode. The config digest prevents moving a locator between authorities.
+pub(crate) fn content_ref(
+    keys: Option<&crate::seal::SealKeyring>,
+    config_blob: &str,
+    sid: &StreamId,
+) -> String {
+    let wire = ContentRef {
+        v: 1,
+        c: key_hash(config_blob),
+        k: sid.kind.clone(),
+        i: sid.imdb.clone(),
+        s: sid.has_ep.then_some(sid.season),
+        e: sid.has_ep.then_some(sid.episode),
+    };
+    let json = serde_json::to_vec(&wire).expect("a content locator serializes");
+    let framed = match keys {
+        Some(keys) => {
+            let mut framed = vec![crate::seal::SEALED_VERSION];
+            framed.extend(crate::seal::seal(&keys.keys[0].pub_key, &json).expect("content locator seals"));
+            framed
+        }
+        None => json,
+    };
+    format!("content_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(framed))
+}
+
+pub(crate) fn open_content_ref(
+    keys: Option<&crate::seal::SealKeyring>,
+    config_blob: &str,
+    value: &str,
+) -> Option<(String, Option<i64>, Option<i64>)> {
+    let encoded = value.strip_prefix("content_")?;
+    let opened = den_seal::open_segment(keys, encoded).ok()?;
+    let wire: ContentRef = serde_json::from_slice(&opened.json).ok()?;
+    let episode = wire.s.is_some() && wire.e.is_some();
+    if wire.v != 1
+        || wire.c != key_hash(config_blob)
+        || wire.i.len() < 3
+        || wire.i.len() > 12
+        || !wire.i.starts_with("tt")
+        || !wire.i[2..].bytes().all(|byte| byte.is_ascii_digit())
+        || !matches!((wire.k.as_str(), episode), ("movie", false) | ("series", true))
+    {
+        return None;
+    }
+    Some((wire.i, wire.s, wire.e))
 }
 
 pub(super) enum SourcePresentationError {
@@ -168,6 +234,7 @@ pub(crate) fn source_presentation_fields(
     attributes: &crate::attributes::StreamAttributes,
     truth: &CacheTruth,
     source_option_id: String,
+    content_ref: String,
 ) -> PresentedSource {
     let readiness = readiness(stream);
     let swedish =
@@ -203,6 +270,7 @@ pub(crate) fn source_presentation_fields(
         description: description.join(" · "),
         den_source: DenSource {
             source_option_id,
+            content_ref,
             readiness,
             actions,
             media: source_media(stream, attributes),

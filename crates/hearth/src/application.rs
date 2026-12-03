@@ -235,6 +235,9 @@ where
             None => bad_path(),
         },
         den::Route::Playback(config) => playback::handle(hearth, &config, req).await,
+        den::Route::PlaybackSession(config, path) => {
+            playback::neutral::handle(hearth, &config, &path, req).await
+        }
         den::Route::Wanted(config) => wanted::handle(hearth, &config, req).await,
         den::Route::WakeTarget(config) => wake::handle(hearth, &config, req).await,
         den::Route::Guest => guest::handle(hearth, req).await,

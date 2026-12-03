@@ -471,6 +471,10 @@ mod tests {
         assert_eq!(target("/den/CFG/manifest.json"), Target::Den(Route::Installed("CFG".into())));
         assert_eq!(target("/den/CFG/playback"), Target::Den(Route::Playback("CFG".into())));
         assert_eq!(
+            target("/den/CFG/playback/sessions/session-1/renew"),
+            Target::Den(Route::PlaybackSession("CFG".into(), "/sessions/session-1/renew".into()))
+        );
+        assert_eq!(
             target("/den/CFG/stream/movie/tt1.json"),
             Target::Den(Route::Scout("/CFG/stream/movie/tt1.json".into()))
         );

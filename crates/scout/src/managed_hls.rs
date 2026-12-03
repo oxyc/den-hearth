@@ -110,6 +110,8 @@ pub struct ManagedHlsRequest {
     pub audio_track: Option<i64>,
     /// When present, keep the user's explicit release selection instead of choosing the first ranked release.
     pub filename: Option<String>,
+    /// Exact neutral source choice. A miss is never permission to rank another release.
+    pub source_option_id: Option<String>,
     /// The same browser capability report Scout already uses for stream-list ranking.
     pub playable: Option<ClientPlayable>,
     /// Asked for a receiver, which plays TorBox's stream as it is: a release `playable` says its video would have to

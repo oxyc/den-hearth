@@ -13,8 +13,9 @@ use discovery::{managed_audio_choice, managed_candidates};
 #[cfg(test)]
 pub(crate) use presentation::queued_body;
 use presentation::{
-    parse_source_presentation, source_option_id, source_presentation_advertisement,
-    source_presentation_fields, DenSource, SourcePresentationAdvertisement, SourcePresentationRequest,
+    content_ref, open_content_ref, parse_source_presentation, source_option_id,
+    source_presentation_advertisement, source_presentation_fields, DenSource,
+    SourcePresentationAdvertisement, SourcePresentationRequest,
 };
 pub(crate) use presentation::{write_queued, write_queued_body};
 
@@ -716,6 +717,7 @@ fn to_stremio_stream(
     config_blob: &str,
     truth: &CacheTruth,
     presentation: Option<&SourcePresentationRequest>,
+    content_ref: &str,
     play_url: &dyn Fn(&PlayTarget) -> String,
 ) -> StreamOut {
     let mut target = PlayTarget {
@@ -735,7 +737,14 @@ fn to_stremio_stream(
     let url = play_url(&target);
     let attrs = stream_attributes_ref(s);
     let presented = presentation.map(|request| {
-        source_presentation_fields(request, s, &attrs, truth, source_option_id(config_blob, sid, s))
+        source_presentation_fields(
+            request,
+            s,
+            &attrs,
+            truth,
+            source_option_id(config_blob, sid, s),
+            content_ref.to_owned(),
+        )
     });
     // Counted here rather than at the scrape: this is the one place every stream a client is actually
     // offered passes through, which is the population oxyc/den#26 estimates and nothing measures.
@@ -1022,6 +1031,16 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl Handler {
+    /// Open the opaque content locator emitted by this combined-addon handler, scoped to the same config.
+    pub fn open_content_ref(
+        &self,
+        config_blob: &str,
+        value: &str,
+    ) -> Option<(String, Option<i64>, Option<i64>)> {
+        self.inner.open_config(config_blob)?;
+        open_content_ref(self.inner.deps.seal_keyring.as_deref(), config_blob, value)
+    }
+
     /// Validate a standalone install for a guest overlay without exposing credentials outside this process.
     /// A scoped availability capability is not a full install and cannot supply an overlay's host member.
     pub fn validated_install_member(&self, blob: &str) -> Option<serde_json::Value> {
@@ -1048,7 +1067,11 @@ impl Handler {
         if !config.scope.is_empty() {
             return Err(ManagedHlsError::Refused);
         }
-        crate::runtime::scope(self.inner.deps.runtime.clone(), self.inner.managed_hls(&config, request)).await
+        crate::runtime::scope(
+            self.inner.deps.runtime.clone(),
+            self.inner.managed_hls(config_blob, &config, request),
+        )
+        .await
     }
 
     /// How TorBox stands for one install, in the terms Scout's play and probe routes answer in, for a caller that
@@ -1380,6 +1403,7 @@ impl Inner {
 
     async fn managed_hls(
         self: &Arc<Self>,
+        config_blob: &str,
         config: &Config,
         request: &ManagedHlsRequest,
     ) -> Result<ManagedHlsResult, ManagedHlsError> {
@@ -1416,7 +1440,7 @@ impl Inner {
         if let Err(down) = self.deps.runtime.torbox.health.admit() {
             return Err(ManagedHlsError::DebridDown { retry_after: down.retry_after });
         }
-        for listed in managed_candidates(&list, request)? {
+        for listed in managed_candidates(&list, request, config_blob, &sid)? {
             // A release nobody has probed has no track list to choose from, so the player would get TorBox's first
             // track and no list to pick another. Read that one file's head now, when a language is wanted.
             let probed;

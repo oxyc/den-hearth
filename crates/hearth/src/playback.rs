@@ -23,6 +23,8 @@ use den_scout::handler::DebridSignal;
 
 use crate::{Body, Hearth};
 
+pub(crate) mod neutral;
+
 static LOG: den_http::log::LimitedLog = den_http::log::LimitedLog::new();
 
 /// A name that cannot resolve on the network. `inproc` registers the `/den` base and serves only the Scout and
@@ -200,6 +202,7 @@ pub struct Playback {
     metrics: Metrics,
     sidecars: Mutex<HashMap<String, SidecarSession>>,
     receipts: Mutex<HashMap<String, ReceiptSession>>,
+    neutral: Mutex<neutral::State>,
 }
 
 struct SidecarSession {
@@ -284,6 +287,7 @@ impl Playback {
             metrics: Metrics::default(),
             sidecars: Mutex::new(HashMap::new()),
             receipts: Mutex::new(HashMap::new()),
+            neutral: Mutex::new(neutral::State::default()),
         }
     }
 
@@ -688,6 +692,7 @@ fn managed_request(
         audio,
         audio_track: integer("audioTrack")?,
         filename,
+        source_option_id: object.get("sourceOptionId").and_then(Value::as_str).map(str::to_owned),
         playable,
         // Both receiver paths fetch TorBox's managed playlist themselves. In particular, an AirPlay 2 TV is not
         // the iPhone whose WebKit capability report accompanies the request: TorBox serves HEVC in MPEG-TS, while

@@ -5,8 +5,13 @@ use super::*;
 pub(super) fn managed_candidates<'a>(
     list: &'a RankedList,
     request: &ManagedHlsRequest,
+    config_blob: &str,
+    sid: &StreamId,
 ) -> Result<Vec<&'a RawStream>, ManagedHlsError> {
     let mut candidates: Vec<&RawStream> = list.ranked.iter().collect();
+    if let Some(wanted) = request.source_option_id.as_deref() {
+        candidates.retain(|candidate| source_option_id(config_blob, sid, candidate) == wanted);
+    }
     if let Some(filename) = request.filename.as_deref().filter(|name| !name.is_empty()) {
         candidates.retain(|candidate| candidate.title == filename);
     }
@@ -14,7 +19,10 @@ pub(super) fn managed_candidates<'a>(
     // Vision and ordinary HDR10 sources. Keep those releases selectable: a remote viewer may have no reachable
     // Remux, and an explicit choice must remain their choice. For automatic playback on webOS only, prefer every
     // SDR candidate before trying an HDR/DV one. The stable sort preserves Scout's ranking inside both groups.
-    if request.filename.is_none() && request.platform.as_deref() == Some("webos") {
+    if request.filename.is_none()
+        && request.source_option_id.is_none()
+        && request.platform.as_deref() == Some("webos")
+    {
         candidates.sort_by_key(|candidate| {
             let attributes = cost_attributes(candidate);
             attributes.hdr || attributes.dolby_vision
@@ -51,7 +59,10 @@ pub(super) fn managed_candidates<'a>(
     // known mismatch. Rutracker is a deliberately narrow last-resort hint for files that have not been probed yet:
     // it catches the real Russian-localised release that prompted this without guessing from broad tokens such as
     // `ru`, which occur in ordinary release names.
-    if request.filename.as_deref().filter(|name| !name.is_empty()).is_none() && !request.audio.is_empty() {
+    if request.filename.as_deref().filter(|name| !name.is_empty()).is_none()
+        && request.source_option_id.is_none()
+        && !request.audio.is_empty()
+    {
         candidates.sort_by_key(|candidate| managed_audio_rank(candidate, &request.audio));
     }
     if candidates.is_empty() {
@@ -1125,9 +1136,20 @@ impl Inner {
         let degraded = !degraded_reason.is_empty();
 
         let play_url = self.play_urls(config, config_blob, origin);
+        let content_ref = content_ref(self.deps.seal_keyring.as_deref(), config_blob, sid);
         let out: Vec<StreamOut> = ranked
             .iter()
-            .map(|s| to_stremio_stream(s, sid, config_blob, &truth, source_presentation.as_ref(), &*play_url))
+            .map(|s| {
+                to_stremio_stream(
+                    s,
+                    sid,
+                    config_blob,
+                    &truth,
+                    source_presentation.as_ref(),
+                    &content_ref,
+                    &*play_url,
+                )
+            })
             .collect();
         // A list missing one indexer's releases is worth serving and worth caching — just not for as long
         // as a complete one. Refusing to cache it at all put the full scrape and a fresh debrid fan-out on
@@ -1283,7 +1305,8 @@ mod managed_audio_tests {
         ]);
         let request = ManagedHlsRequest { audio: wanted, ..Default::default() };
 
-        let candidates = managed_candidates(&list, &request).expect("candidates");
+        let sid = parse_stream_id("movie", "tt1.json").unwrap();
+        let candidates = managed_candidates(&list, &request, "config", &sid).expect("candidates");
         assert_eq!(
             candidates.iter().map(|stream| stream.title.as_str()).collect::<Vec<_>>(),
             ["known English", "ordinary unknown", "Unknown.RGzsRutracker.mkv", "known Russian"]
@@ -1299,7 +1322,8 @@ mod managed_audio_tests {
             ..Default::default()
         };
 
-        let candidates = managed_candidates(&list, &request).expect("explicit candidate");
+        let sid = parse_stream_id("movie", "tt1.json").unwrap();
+        let candidates = managed_candidates(&list, &request, "config", &sid).expect("explicit candidate");
         assert_eq!(
             candidates.iter().map(|stream| stream.title.as_str()).collect::<Vec<_>>(),
             ["Russian choice"]
