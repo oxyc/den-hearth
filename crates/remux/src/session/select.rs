@@ -134,8 +134,20 @@ pub async fn create(
     let resolve_started = Instant::now();
     // A viewer waiting on Play may be answered from a list scout sent before its slowest indexer — but not for a
     // release they named, which only a complete list is sure to hold.
-    let early = want.early_answer && want.filename.is_none();
-    let mut list = scout_list(st, &source, imdb, by_install, want.playable, early, want.allow_cinema).await?;
+    let early = want.early_answer && want.filename.is_none() && want.source_option_id.is_none();
+    let mut list = scout_list(
+        st,
+        &source,
+        imdb,
+        by_install,
+        ScoutListOptions {
+            playable: want.playable,
+            early_answer: early,
+            allow_cinema: want.allow_cinema,
+            source_option_id: want.source_option_id,
+        },
+    )
+    .await?;
     let mut resolve_ms = resolve_started.elapsed().as_millis() as u64;
     let av1 = want.playable.is_some_and(Playable::takes_av1);
     let vp9 = want.playable.is_some_and(Playable::takes_vp9);
@@ -515,7 +527,19 @@ pub async fn create(
             "session {short}: {imdb} early list produced no session; asking once for every source{rid_suffix}"
         );
         let retry_started = Instant::now();
-        list = scout_list(st, source, imdb, by_install, want.playable, false, want.allow_cinema).await?;
+        list = scout_list(
+            st,
+            source,
+            imdb,
+            by_install,
+            ScoutListOptions {
+                playable: want.playable,
+                early_answer: false,
+                allow_cinema: want.allow_cinema,
+                source_option_id: want.source_option_id,
+            },
+        )
+        .await?;
         resolve_ms = resolve_ms.saturating_add(retry_started.elapsed().as_millis() as u64);
         list.retain(|stream| !rejected.contains(&CandidateEvidence::of(stream)));
         asked_complete = true;

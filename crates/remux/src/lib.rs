@@ -856,6 +856,7 @@ where
     let want = session::Want {
         id: &id,
         filename: req.filename.as_deref(),
+        source_option_id: req.source_option_id.as_deref(),
         scout: scout_url.as_deref(),
         audio,
         audio_track: req.audio_track,

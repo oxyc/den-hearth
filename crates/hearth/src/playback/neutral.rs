@@ -1,0 +1,2085 @@
+//! den-spec playback-sessions v1 on top of Hearth's existing managed-playback facade.
+//!
+//! This module owns only neutral handles, idempotency, and ownership. Actual preparation and media sessions are
+//! still created and ended by the existing facade/Remux path; there is no second provider adapter or scheduler.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::header::{HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::{Method, Request, Response, StatusCode};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use super::{content_type_is_json, owner_scope, snapshot, stamp, trusted_edge, Body, Hearth, Snapshot};
+
+const VERSION: u64 = 1;
+const MAX_MUTATIONS: usize = 512;
+const MUTATION_REPLAY_FOR: Duration = Duration::from_secs(120);
+const GRANTS_HEADER: &str = "x-den-playback-grants";
+
+#[derive(Default)]
+pub(super) struct State {
+    mutations: HashMap<(String, String, String), Mutation>,
+    preparations: HashMap<String, Preparation>,
+    sessions: HashMap<String, Session>,
+}
+
+struct Mutation {
+    input: Bytes,
+    gate: Arc<Mutex<()>>,
+    completed: Option<Outcome>,
+    completed_at: Option<Instant>,
+}
+
+#[derive(Clone)]
+enum Outcome {
+    Preparation(String),
+    Session(String),
+    Value(StatusCode, Value),
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Selection {
+    mode: String,
+    source_option_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct Content {
+    imdb: String,
+    season: Option<i64>,
+    episode: Option<i64>,
+}
+
+#[derive(Clone)]
+struct Failure {
+    code: &'static str,
+    scope: &'static str,
+    display: &'static str,
+    retry_at: Option<u64>,
+}
+
+#[derive(Clone)]
+enum Prepared {
+    Preparing { percent: Option<u64> },
+    Ready(Value),
+    Failed(Failure),
+    Unavailable(Failure),
+    External(Value),
+}
+
+#[derive(Clone)]
+struct Preparation {
+    owner: String,
+    handle: String,
+    job_id: String,
+    content: Content,
+    selection: Selection,
+    result: Prepared,
+    attempt: u64,
+    accepted_rechecks: u8,
+    running: bool,
+    standalone_owner: bool,
+    session_owners: usize,
+    closed: bool,
+    degraded: bool,
+}
+
+#[derive(Clone)]
+struct Session {
+    owner: String,
+    id: String,
+    preparation: String,
+    continuity_id: String,
+    receipt_id: String,
+    delivery: String,
+    requested_audio: String,
+    requested_subtitle: String,
+    closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Sources<'a> {
+    direct_config: Option<&'a str>,
+    scope_config: &'a str,
+    remux_scout: Option<&'a str>,
+    remux_subtitles: Option<&'a str>,
+    guest: bool,
+}
+
+#[derive(Clone)]
+struct OwnedSources {
+    direct_config: Option<String>,
+    scope_config: String,
+    remux_scout: Option<String>,
+    remux_subtitles: Option<String>,
+    guest: bool,
+}
+
+impl OwnedSources {
+    fn new(sources: Sources<'_>) -> Self {
+        Self {
+            direct_config: sources.direct_config.map(str::to_owned),
+            scope_config: sources.scope_config.to_owned(),
+            remux_scout: sources.remux_scout.map(str::to_owned),
+            remux_subtitles: sources.remux_subtitles.map(str::to_owned),
+            guest: sources.guest,
+        }
+    }
+
+    fn borrowed(&self) -> Sources<'_> {
+        Sources {
+            direct_config: self.direct_config.as_deref(),
+            scope_config: &self.scope_config,
+            remux_scout: self.remux_scout.as_deref(),
+            remux_subtitles: self.remux_subtitles.as_deref(),
+            guest: self.guest,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RunContext {
+    headers: hyper::HeaderMap,
+    peer: Option<den_remux::Peer>,
+}
+
+impl RunContext {
+    fn new(parts: &hyper::http::request::Parts) -> Self {
+        Self { headers: parts.headers.clone(), peer: parts.extensions.get::<den_remux::Peer>().copied() }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareRequest {
+    content_ref: String,
+    request_id: String,
+    selection: Selection,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartRequest {
+    content_ref: Option<String>,
+    preparation_handle: Option<String>,
+    selection: Option<Selection>,
+    continuity_id: Option<String>,
+    delivery: String,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestId {
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceRequest {
+    request_id: String,
+    selection: Selection,
+    delivery: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackRequest {
+    request_id: String,
+    audio: Option<String>,
+    subtitle: Option<String>,
+}
+
+pub async fn handle<B>(hearth: &Arc<Hearth>, config: &str, path: &str, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    if !hearth.playback.enabled {
+        return den_http::not_found();
+    }
+    let install = match hearth.den.open(config) {
+        Ok(install) if install.members.contains(&"scout") => install,
+        _ => return error(StatusCode::BAD_REQUEST, "bad_request"),
+    };
+    let combined = super::install_url(config);
+    let subtitles = install.members.contains(&"subs").then_some(combined.as_str());
+    handle_with_sources(
+        hearth,
+        Sources {
+            direct_config: Some(config),
+            scope_config: config,
+            remux_scout: Some(&combined),
+            remux_subtitles: subtitles,
+            guest: false,
+        },
+        path,
+        req,
+    )
+    .await
+}
+
+pub async fn handle_guest<B>(
+    hearth: &Arc<Hearth>,
+    direct_config: Option<&str>,
+    personal_scope: Option<&str>,
+    remux_scout: Option<&str>,
+    remux_subtitles: Option<&str>,
+    path: &str,
+    req: Request<B>,
+) -> Response<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let scope = super::guest_scope(personal_scope, remux_scout, remux_subtitles);
+    handle_with_sources(
+        hearth,
+        Sources { direct_config, scope_config: &scope, remux_scout, remux_subtitles, guest: true },
+        path,
+        req,
+    )
+    .await
+}
+
+async fn handle_with_sources<B>(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    path: &str,
+    req: Request<B>,
+) -> Response<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = req.into_parts();
+    let auth = match authorize_headers(hearth, &parts, sources) {
+        Ok(auth) => auth,
+        Err(response) => return *response,
+    };
+    if path == "/capabilities" {
+        if parts.method != Method::GET {
+            return method_not_allowed("GET");
+        }
+        return reply(
+            StatusCode::OK,
+            json!({"minimumClientVersion":auth.minimum,"playbackSessions":1,"v":1}),
+        );
+    }
+    if parts.method == Method::OPTIONS {
+        return preflight();
+    }
+    if !content_type_is_json(&parts.headers) {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type");
+    }
+    let body = match super::read_body(body).await {
+        Ok(body) => body,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "bad_request"),
+    };
+    let value: Value = match serde_json::from_slice::<Value>(&body) {
+        Ok(value) if value.get("v").and_then(Value::as_u64) == Some(VERSION) => value,
+        _ => return error(StatusCode::BAD_REQUEST, "bad_request"),
+    };
+
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match (parts.method.clone(), segments.as_slice()) {
+        (Method::POST, ["preparations"]) => {
+            let Ok(input) = serde_json::from_value::<PrepareRequest>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            if !valid_id(&input.request_id) || !valid_selection(&input.selection) {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            }
+            if !auth.grant("prepare") {
+                return error(StatusCode::FORBIDDEN, "not_allowed");
+            }
+            prepare(hearth, sources, &parts, &auth, input, value).await
+        }
+        (Method::POST, ["preparations", handle, "retry"]) => {
+            let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            retry_preparation(hearth, sources, &parts, &auth, handle, input, value).await
+        }
+        (Method::POST, ["preparations", handle, "close"]) => {
+            let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            close_preparation(hearth, &auth, handle, input, value).await
+        }
+        (Method::POST, ["sessions"]) => {
+            let Ok(input) = serde_json::from_value::<StartRequest>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            start(hearth, sources, &parts, &auth, input, value).await
+        }
+        (Method::POST, ["sessions", session, "renew"]) => {
+            let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            renew(hearth, sources, &parts, &auth, session, input, value).await
+        }
+        (Method::POST, ["sessions", session, "replace"]) => {
+            let Ok(input) = serde_json::from_value::<ReplaceRequest>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            replace(hearth, sources, &parts, &auth, session, input, value).await
+        }
+        (Method::POST, ["sessions", session, "retry"]) => {
+            let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            retry_session(hearth, sources, &parts, &auth, session, input, value).await
+        }
+        (Method::PUT, ["sessions", session, "tracks"]) => {
+            let Ok(input) = serde_json::from_value::<TrackRequest>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            tracks(hearth, sources, &parts, &auth, session, input, value).await
+        }
+        (Method::POST, ["sessions", session, "close"]) => {
+            let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
+                return error(StatusCode::BAD_REQUEST, "bad_request");
+            };
+            close_session(hearth, &auth, session, input, value).await
+        }
+        _ => den_http::not_found(),
+    }
+}
+
+struct Auth {
+    owner: String,
+    grants: u16,
+    minimum: u64,
+}
+
+impl Auth {
+    fn grant(&self, action: &str) -> bool {
+        grant_bit(action).is_some_and(|grant| self.grants & grant != 0)
+    }
+}
+
+const PREPARE: u16 = 1 << 0;
+const START: u16 = 1 << 1;
+const RETRY: u16 = 1 << 2;
+const RENEW: u16 = 1 << 3;
+const REPLACE: u16 = 1 << 4;
+const SELECT_TRACKS: u16 = 1 << 5;
+const CLOSE: u16 = 1 << 6;
+const DELIVER_LAN: u16 = 1 << 7;
+const DELIVER_REMOTE: u16 = 1 << 8;
+
+fn grant_bit(action: &str) -> Option<u16> {
+    Some(match action {
+        "prepare" => PREPARE,
+        "start" => START,
+        "retry" => RETRY,
+        "renew" => RENEW,
+        "replace" => REPLACE,
+        "select_tracks" => SELECT_TRACKS,
+        "close" => CLOSE,
+        "deliver_lan" => DELIVER_LAN,
+        "deliver_remote" => DELIVER_REMOTE,
+        _ => return None,
+    })
+}
+
+fn authorize_headers(
+    hearth: &Hearth,
+    parts: &hyper::http::request::Parts,
+    sources: Sources<'_>,
+) -> Result<Auth, Box<Response<Body>>> {
+    let contract = parts
+        .headers
+        .get("x-den-playback-sessions")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let client = parts.headers.get("x-den-client").and_then(|value| value.to_str().ok());
+    let version = parts
+        .headers
+        .get("x-den-client-version")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    let locale = parts.headers.get("x-den-interface-locale").and_then(|value| value.to_str().ok());
+    let Some(client @ ("apple-tv" | "apple-mobile" | "web")) = client else {
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request")));
+    };
+    if locale.is_none_or(|locale| !valid_locale(locale)) || version.is_none_or(|version| version == 0) {
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request")));
+    }
+    let minimum = match client {
+        "web" => 411,
+        _ => 1533,
+    };
+    if contract != Some(1) || version.is_some_and(|version| version < minimum) {
+        let action = if client == "web" { "reload" } else { "update_required" };
+        let code =
+            if contract == Some(1) { "minimum_client_version" } else { "playback_sessions_unsupported" };
+        let spanish = locale.is_some_and(|locale| locale.split('-').next() == Some("es"));
+        let display = match (client == "web", spanish) {
+            (true, true) => "Recarga Den para continuar.",
+            (true, false) => "Reload Den to continue.",
+            (false, true) => "Actualiza Den para reproducir este título.",
+            (false, false) => "Update Den to play this title.",
+        };
+        return Err(Box::new(reply(
+            StatusCode::UPGRADE_REQUIRED,
+            json!({"action":action,"displayText":display,"error":code,"minimumClientVersion":minimum,"playbackSessions":1,"v":1}),
+        )));
+    }
+    let edge = trusted_edge(hearth, parts);
+    if sources.guest && !edge {
+        return Err(Box::new(den_http::not_found()));
+    }
+    let grants = match grants_for(&parts.headers, sources, edge) {
+        Some(grants) => grants,
+        None => return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request"))),
+    };
+    let authority = if edge {
+        let Some(authority) = parts
+            .headers
+            .get("x-den-owner")
+            .and_then(|value| value.to_str().ok())
+            .filter(|authority| valid_id(authority))
+        else {
+            return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request")));
+        };
+        authority.to_owned()
+    } else {
+        owner_scope(hearth, parts)
+    };
+    let owner = authority_owner(&authority, sources.scope_config);
+    Ok(Auth { owner, grants, minimum })
+}
+
+fn grants_for(headers: &hyper::HeaderMap, sources: Sources<'_>, edge: bool) -> Option<u16> {
+    if edge {
+        let issued = headers.get(GRANTS_HEADER)?.to_str().ok()?;
+        let mut grants = 0;
+        if issued.is_empty() {
+            return Some(grants);
+        }
+        for action in issued.split(',') {
+            let grant = grant_bit(action)?;
+            if grants & grant != 0 {
+                return None;
+            }
+            grants |= grant;
+        }
+        Some(grants)
+    } else if !sources.guest && sources.direct_config.is_some() {
+        // Opening the admitted install is the local principal's authority. Remote callers instead arrive through
+        // authenticated Edge context above and carry the exact grants Edge issued to that principal.
+        Some(PREPARE | START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE | DELIVER_LAN)
+    } else {
+        Some(0)
+    }
+}
+
+fn authority_owner(authority: &str, scope: &str) -> String {
+    format!("{authority}:playback:{:016x}", den_http::stable_hash(scope.as_bytes()))
+}
+
+fn valid_locale(locale: &str) -> bool {
+    let mut parts = locale.split('-');
+    let Some(language) = parts.next() else { return false };
+    (2..=8).contains(&language.len())
+        && language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+async fn prepare(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    input: PrepareRequest,
+    raw: Value,
+) -> Response<Body> {
+    let Some(config) = sources.direct_config else { return unavailable("not_found", "source") };
+    let Some((imdb, season, episode)) =
+        hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, &input.content_ref))
+    else {
+        return unavailable("not_found", "source");
+    };
+    let op = match begin(hearth, auth, "prepare", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "prepare", &input.request_id).await {
+        if let Some(response) =
+            recheck_accepted_preparation(hearth, sources, parts, auth, &input.request_id).await
+        {
+            return response;
+        }
+        return response;
+    }
+    let content = Content { imdb, season, episode };
+    let selection = input.selection;
+    let preparation = Preparation {
+        owner: auth.owner.clone(),
+        handle: id("prep"),
+        job_id: id("job"),
+        content: content.clone(),
+        selection: selection.clone(),
+        degraded: false,
+        result: Prepared::Preparing { percent: Some(0) },
+        attempt: 1,
+        accepted_rechecks: 0,
+        running: true,
+        standalone_owner: true,
+        session_owners: 0,
+        closed: false,
+    };
+    let handle = preparation.handle.clone();
+    let mut state = hearth.playback.neutral.lock().await;
+    state.preparations.insert(handle.clone(), preparation);
+    complete(&mut state, auth, "prepare", &input.request_id, Outcome::Preparation(handle.clone()));
+    let response = preparation_response(&state, auth, &handle);
+    drop(state);
+
+    let hearth = hearth.clone();
+    let sources = OwnedSources::new(sources);
+    let context = RunContext::new(parts);
+    let request_id = input.request_id;
+    tokio::spawn(async move {
+        let result =
+            run(&hearth, sources.borrowed(), &context, &request_id, &content, &selection, None).await;
+        let degraded = result_degraded(&result);
+        let mut state = hearth.playback.neutral.lock().await;
+        let Some(preparation) = state.preparations.get_mut(&handle) else { return };
+        if preparation.closed && preparation.session_owners == 0 {
+            preparation.running = false;
+            drop(state);
+            end_underlying(&hearth, &result);
+            return;
+        }
+        if matches!(preparation.result, Prepared::Preparing { .. }) && preparation.attempt == 1 {
+            preparation.degraded = degraded;
+            preparation.result = result;
+        }
+        preparation.running = false;
+    });
+    response
+}
+
+async fn recheck_accepted_preparation(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    request_id: &str,
+) -> Option<Response<Body>> {
+    let recheck = {
+        let mut state = hearth.playback.neutral.lock().await;
+        reserve_accepted_recheck(&mut state, auth, request_id)?
+    };
+
+    // A successful legacy response without delivery has no status URL. Recheck its idempotent facade once with the
+    // same key, so this cannot duplicate a session/job: if it has become ready we retain that delivery; if it is
+    // still only accepted, expose a retryable neutral failure rather than leaving the handle `preparing` forever.
+    let result = accepted_recheck_result(
+        run(hearth, sources, &RunContext::new(parts), request_id, &recheck.content, &recheck.selection, None)
+            .await,
+    );
+    let degraded = result_degraded(&result);
+    let mut state = hearth.playback.neutral.lock().await;
+    let preparation = state.preparations.get_mut(&recheck.handle)?;
+    preparation.running = false;
+    if preparation.closed && preparation.session_owners == 0 {
+        drop(state);
+        end_underlying(hearth, &result);
+        return Some(error(StatusCode::GONE, "preparation_closed"));
+    }
+    if preparation.attempt == recheck.attempt && matches!(preparation.result, Prepared::Preparing { .. }) {
+        preparation.degraded = degraded;
+        preparation.result = result;
+    }
+    Some(preparation_response(&state, auth, &recheck.handle))
+}
+
+struct AcceptedRecheck {
+    handle: String,
+    content: Content,
+    selection: Selection,
+    attempt: u64,
+}
+
+fn reserve_accepted_recheck(state: &mut State, auth: &Auth, request_id: &str) -> Option<AcceptedRecheck> {
+    let handle = match state
+        .mutations
+        .get(&(auth.owner.clone(), "prepare".into(), request_id.into()))
+        .and_then(|mutation| mutation.completed.as_ref())
+    {
+        Some(Outcome::Preparation(handle)) => handle.clone(),
+        _ => return None,
+    };
+    let preparation = state.preparations.get_mut(&handle)?;
+    if preparation.owner != auth.owner
+        || preparation.closed
+        || preparation.running
+        || preparation.accepted_rechecks != 0
+        || !matches!(preparation.result, Prepared::Preparing { .. })
+    {
+        return None;
+    }
+    preparation.accepted_rechecks = 1;
+    preparation.running = true;
+    Some(AcceptedRecheck {
+        handle,
+        content: preparation.content.clone(),
+        selection: preparation.selection.clone(),
+        attempt: preparation.attempt,
+    })
+}
+
+fn accepted_recheck_result(result: Prepared) -> Prepared {
+    if matches!(result, Prepared::Preparing { .. }) {
+        Prepared::Failed(Failure {
+            code: "temporarily_unavailable",
+            scope: "source",
+            display: "This source is still preparing.",
+            retry_at: Some(now_ms()),
+        })
+    } else {
+        result
+    }
+}
+
+async fn start(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    input: StartRequest,
+    raw: Value,
+) -> Response<Body> {
+    if !valid_id(&input.request_id)
+        || !matches!(input.delivery.as_str(), "lan" | "remote")
+        || !auth.grant("start")
+        || !auth.grant(if input.delivery == "lan" { "deliver_lan" } else { "deliver_remote" })
+    {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    if input.continuity_id.as_deref().is_some_and(|id| !valid_id(id))
+        || (input.preparation_handle.is_some() && (input.content_ref.is_some() || input.selection.is_some()))
+        || (input.preparation_handle.is_none() && (input.content_ref.is_none() || input.selection.is_none()))
+    {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let op = match begin(hearth, auth, "start", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "start", &input.request_id).await {
+        return response;
+    }
+
+    let prep_handle = if let Some(handle) = input.preparation_handle.as_deref() {
+        let mut state = hearth.playback.neutral.lock().await;
+        let Some(prep) = state.preparations.get_mut(handle) else {
+            return error(StatusCode::NOT_FOUND, "not_found");
+        };
+        if prep.owner != auth.owner || prep.closed {
+            return error(StatusCode::GONE, "preparation_closed");
+        }
+        prep.session_owners += 1;
+        handle.to_string()
+    } else {
+        let (Some(content_ref), Some(selection), Some(config)) =
+            (input.content_ref.as_deref(), input.selection.as_ref(), sources.direct_config)
+        else {
+            return error(StatusCode::BAD_REQUEST, "bad_request");
+        };
+        if !valid_selection(selection) {
+            return error(StatusCode::BAD_REQUEST, "bad_request");
+        }
+        let Some((imdb, season, episode)) =
+            hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, content_ref))
+        else {
+            return unavailable("not_found", "source");
+        };
+        let content = Content { imdb, season, episode };
+        let context = RunContext::new(parts);
+        let result =
+            run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
+                .await;
+        let prep = Preparation {
+            owner: auth.owner.clone(),
+            handle: id("prep"),
+            job_id: id("job"),
+            content,
+            selection: selection.clone(),
+            degraded: result_degraded(&result),
+            result,
+            attempt: 1,
+            accepted_rechecks: 0,
+            running: false,
+            standalone_owner: false,
+            session_owners: 1,
+            closed: false,
+        };
+        let handle = prep.handle.clone();
+        hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
+        handle
+    };
+
+    let session = Session {
+        owner: auth.owner.clone(),
+        id: id("session"),
+        preparation: prep_handle.clone(),
+        continuity_id: input.continuity_id.unwrap_or_else(|| id("continuity")),
+        receipt_id: parts
+            .headers
+            .get("x-den-receipt-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| valid_id(id))
+            .map(str::to_owned)
+            .unwrap_or_else(|| id("receipt")),
+        delivery: input.delivery,
+        requested_audio: "automatic".into(),
+        requested_subtitle: "off".into(),
+        closed: false,
+    };
+    let session_id = session.id.clone();
+    let mut state = hearth.playback.neutral.lock().await;
+    state.sessions.insert(session_id.clone(), session);
+    complete(&mut state, auth, "start", &input.request_id, Outcome::Session(session_id.clone()));
+    session_response(&state, auth, &session_id)
+}
+
+async fn retry_preparation(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    handle: &str,
+    input: RequestId,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("retry") || !valid_id(&input.request_id) {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "preparation_retry", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "preparation_retry", &input.request_id).await {
+        return response;
+    }
+    let (prep, too_early) = {
+        let state = hearth.playback.neutral.lock().await;
+        let Some(prep) = state.preparations.get(handle) else {
+            return error(StatusCode::NOT_FOUND, "not_found");
+        };
+        if prep.owner != auth.owner || prep.closed {
+            return error(StatusCode::GONE, "preparation_closed");
+        }
+        let too_early = failure_of(&prep.result)
+            .and_then(|failure| failure.retry_at)
+            .filter(|retry_at| now_ms() < *retry_at);
+        if failure_of(&prep.result).is_none() {
+            return error(StatusCode::CONFLICT, "retry_not_available");
+        }
+        (prep.clone(), too_early)
+    };
+    if let Some(retry_at) = too_early {
+        let value = json!({"error":"retry_too_early","retryAt":retry_at,"v":1});
+        let mut state = hearth.playback.neutral.lock().await;
+        complete(
+            &mut state,
+            auth,
+            "preparation_retry",
+            &input.request_id,
+            Outcome::Value(StatusCode::CONFLICT, value.clone()),
+        );
+        return reply(StatusCode::CONFLICT, value);
+    }
+    let context = RunContext::new(parts);
+    let result = run_accepted_attempt(
+        hearth,
+        sources,
+        &context,
+        &input.request_id,
+        &prep.content,
+        &prep.selection,
+        None,
+    )
+    .await;
+    let mut state = hearth.playback.neutral.lock().await;
+    let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
+    prep.degraded = result_degraded(&result);
+    prep.result = result;
+    prep.attempt += 1;
+    complete(&mut state, auth, "preparation_retry", &input.request_id, Outcome::Preparation(handle.into()));
+    preparation_response(&state, auth, handle)
+}
+
+async fn retry_session(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    session_id: &str,
+    input: RequestId,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("retry") || !valid_id(&input.request_id) {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "session_retry", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "session_retry", &input.request_id).await {
+        return response;
+    }
+    let (session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    if let Some(retry_at) =
+        failure_of(&prep.result).and_then(|failure| failure.retry_at).filter(|retry_at| now_ms() < *retry_at)
+    {
+        let value = json!({"error":"retry_too_early","retryAt":retry_at,"v":1});
+        let mut state = hearth.playback.neutral.lock().await;
+        complete(
+            &mut state,
+            auth,
+            "session_retry",
+            &input.request_id,
+            Outcome::Value(StatusCode::CONFLICT, value.clone()),
+        );
+        return reply(StatusCode::CONFLICT, value);
+    }
+    if failure_of(&prep.result).is_none() {
+        return error(StatusCode::CONFLICT, "retry_not_available");
+    }
+    let result = run_accepted_attempt(
+        hearth,
+        sources,
+        &RunContext::new(parts),
+        &input.request_id,
+        &prep.content,
+        &prep.selection,
+        underlying_sid(&prep.result).as_deref(),
+    )
+    .await;
+    let mut state = hearth.playback.neutral.lock().await;
+    let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
+    current.degraded = result_degraded(&result);
+    current.result = result;
+    current.attempt += 1;
+    complete(&mut state, auth, "session_retry", &input.request_id, Outcome::Session(session_id.into()));
+    session_response(&state, auth, session_id)
+}
+
+async fn renew(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    session_id: &str,
+    input: RequestId,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("renew") || !valid_id(&input.request_id) {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "renew", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "renew", &input.request_id).await {
+        return response;
+    }
+    let (session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    if !matches!(prep.result, Prepared::Ready(_)) {
+        return error(StatusCode::CONFLICT, "renew_not_available");
+    }
+    let result = run_accepted_attempt(
+        hearth,
+        sources,
+        &RunContext::new(parts),
+        &input.request_id,
+        &prep.content,
+        &prep.selection,
+        underlying_sid(&prep.result).as_deref(),
+    )
+    .await;
+    let mut state = hearth.playback.neutral.lock().await;
+    let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
+    current.degraded = result_degraded(&result);
+    current.result = result;
+    complete(&mut state, auth, "renew", &input.request_id, Outcome::Session(session_id.into()));
+    session_response(&state, auth, session_id)
+}
+
+async fn replace(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    session_id: &str,
+    input: ReplaceRequest,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("replace")
+        || !matches!(input.delivery.as_str(), "lan" | "remote")
+        || !auth.grant(if input.delivery == "lan" { "deliver_lan" } else { "deliver_remote" })
+        || !valid_selection(&input.selection)
+        || !valid_id(&input.request_id)
+    {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "replace", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "replace", &input.request_id).await {
+        return response;
+    }
+    let (session, old) = match owned_session_and_preparation(hearth, auth, session_id).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    if !matches!(old.result, Prepared::Ready(_))
+        && failure_of(&old.result).is_none_or(|failure| failure.scope != "source")
+    {
+        return error(StatusCode::CONFLICT, "replace_not_available");
+    }
+    let result = run(
+        hearth,
+        sources,
+        &RunContext::new(parts),
+        &input.request_id,
+        &old.content,
+        &input.selection,
+        underlying_sid(&old.result).as_deref(),
+    )
+    .await;
+    if !matches!(result, Prepared::Ready(_) | Prepared::External(_)) {
+        let mut state = hearth.playback.neutral.lock().await;
+        complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
+        return session_response(&state, auth, session_id);
+    }
+    let new = Preparation {
+        owner: auth.owner.clone(),
+        handle: id("prep"),
+        job_id: id("job"),
+        content: old.content,
+        selection: input.selection,
+        degraded: result_degraded(&result),
+        result,
+        attempt: 1,
+        accepted_rechecks: 0,
+        running: false,
+        standalone_owner: false,
+        session_owners: 1,
+        closed: false,
+    };
+    let new_handle = new.handle.clone();
+    let mut state = hearth.playback.neutral.lock().await;
+    if let Some(old) = state.preparations.get_mut(&session.preparation) {
+        old.session_owners = old.session_owners.saturating_sub(1);
+    }
+    state.preparations.insert(new_handle.clone(), new);
+    let current = state.sessions.get_mut(session_id).expect("session retained while replacement runs");
+    current.preparation = new_handle;
+    current.delivery = input.delivery;
+    complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
+    session_response(&state, auth, session_id)
+}
+
+async fn tracks(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    parts: &hyper::http::request::Parts,
+    auth: &Auth,
+    session_id: &str,
+    input: TrackRequest,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("select_tracks") || !valid_id(&input.request_id) {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "tracks", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "tracks", &input.request_id).await {
+        return response;
+    }
+    let (session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let audio = input.audio.as_deref().unwrap_or(&session.requested_audio);
+    let subtitle = input.subtitle.as_deref().unwrap_or(&session.requested_subtitle);
+    if !track_exists(&prep.result, "audio", audio) || !track_exists(&prep.result, "subtitle", subtitle) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    if !matches!(prep.result, Prepared::Ready(_)) {
+        return error(StatusCode::CONFLICT, "tracks_not_available");
+    }
+    let audio_changed = audio != session.requested_audio;
+    let subtitle_changed = subtitle != session.requested_subtitle;
+    let managed = underlying_sid(&prep.result).is_none();
+    if audio_changed || (subtitle_changed && managed) {
+        let audio_index = track_index(&prep.result, "audio", audio).and_then(|index| index.try_into().ok());
+        let subtitle_index = track_index(&prep.result, "subtitle", subtitle);
+        let result = run_with_tracks(
+            hearth,
+            sources,
+            &RunContext::new(parts),
+            &input.request_id,
+            &prep,
+            TrackChange {
+                audio: audio_index,
+                subtitle: subtitle_index,
+                replaces: underlying_sid(&prep.result).as_deref(),
+            },
+        )
+        .await;
+        if matches!(result, Prepared::Ready(_)) {
+            let mut state = hearth.playback.neutral.lock().await;
+            let current =
+                state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
+            current.degraded = result_degraded(&result);
+            current.result = result;
+        } else {
+            let mut state = hearth.playback.neutral.lock().await;
+            complete(&mut state, auth, "tracks", &input.request_id, Outcome::Session(session_id.into()));
+            return session_response(&state, auth, session_id);
+        }
+    }
+    let mut state = hearth.playback.neutral.lock().await;
+    let current = state.sessions.get_mut(session_id).expect("session retained while tracks change");
+    current.requested_audio = audio.to_string();
+    current.requested_subtitle = subtitle.to_string();
+    complete(&mut state, auth, "tracks", &input.request_id, Outcome::Session(session_id.into()));
+    session_response(&state, auth, session_id)
+}
+
+async fn close_preparation(
+    hearth: &Arc<Hearth>,
+    auth: &Auth,
+    handle: &str,
+    input: RequestId,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("close") || !valid_id(&input.request_id) {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "close_preparation", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "close_preparation", &input.request_id).await {
+        return response;
+    }
+    let mut state = hearth.playback.neutral.lock().await;
+    let Some(prep) = state.preparations.get_mut(handle) else {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    };
+    if prep.owner != auth.owner {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    if prep.closed {
+        return error(StatusCode::GONE, "preparation_closed");
+    }
+    prep.closed = true;
+    prep.standalone_owner = false;
+    if prep.session_owners == 0 {
+        end_underlying(hearth, &prep.result);
+    }
+    let value = json!({"closed":true,"preparationHandle":handle,"v":1});
+    complete(
+        &mut state,
+        auth,
+        "close_preparation",
+        &input.request_id,
+        Outcome::Value(StatusCode::OK, value.clone()),
+    );
+    reply(StatusCode::OK, value)
+}
+
+async fn close_session(
+    hearth: &Arc<Hearth>,
+    auth: &Auth,
+    session_id: &str,
+    input: RequestId,
+    raw: Value,
+) -> Response<Body> {
+    if !auth.grant("close") || !valid_id(&input.request_id) {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let op = match begin(hearth, auth, "close_session", &input.request_id, &raw).await {
+        Ok(op) => op,
+        Err(response) => return *response,
+    };
+    let _one = op.lock().await;
+    if let Some(response) = replay(hearth, auth, "close_session", &input.request_id).await {
+        return response;
+    }
+    let mut state = hearth.playback.neutral.lock().await;
+    let Some(session) = state.sessions.get_mut(session_id) else {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    };
+    if session.owner != auth.owner {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    if session.closed {
+        return error(StatusCode::GONE, "session_closed");
+    }
+    session.closed = true;
+    let prep_handle = session.preparation.clone();
+    if let Some(prep) = state.preparations.get_mut(&prep_handle) {
+        prep.session_owners = prep.session_owners.saturating_sub(1);
+        if !prep.standalone_owner && prep.session_owners == 0 {
+            end_underlying(hearth, &prep.result);
+        }
+    }
+    let value = json!({"closed":true,"sessionId":session_id,"v":1});
+    complete(
+        &mut state,
+        auth,
+        "close_session",
+        &input.request_id,
+        Outcome::Value(StatusCode::OK, value.clone()),
+    );
+    reply(StatusCode::OK, value)
+}
+
+async fn run(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    context: &RunContext,
+    request_id: &str,
+    content: &Content,
+    selection: &Selection,
+    replaces: Option<&str>,
+) -> Prepared {
+    run_inner(
+        hearth,
+        sources,
+        context,
+        RunOptions { request_id, content, selection, replaces, audio_track: None, subtitle_track: None },
+    )
+    .await
+}
+
+async fn run_accepted_attempt(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    context: &RunContext,
+    request_id: &str,
+    content: &Content,
+    selection: &Selection,
+    replaces: Option<&str>,
+) -> Prepared {
+    let result = run(hearth, sources, context, request_id, content, selection, replaces).await;
+    if !matches!(result, Prepared::Preparing { .. }) {
+        return result;
+    }
+
+    // The legacy facade has no status URL. Its idempotency key is the only safe way to recheck an accepted
+    // operation without creating another job or session. Bound that recheck to one call; a second accepted answer
+    // becomes an immediately retryable neutral failure instead of leaving this attempt permanently preparing.
+    accepted_recheck_result(run(hearth, sources, context, request_id, content, selection, replaces).await)
+}
+
+struct TrackChange<'a> {
+    audio: Option<u64>,
+    subtitle: Option<i64>,
+    replaces: Option<&'a str>,
+}
+
+async fn run_with_tracks(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    context: &RunContext,
+    request_id: &str,
+    prep: &Preparation,
+    change: TrackChange<'_>,
+) -> Prepared {
+    run_inner(
+        hearth,
+        sources,
+        context,
+        RunOptions {
+            request_id,
+            content: &prep.content,
+            selection: &prep.selection,
+            replaces: change.replaces,
+            audio_track: change.audio,
+            subtitle_track: change.subtitle,
+        },
+    )
+    .await
+}
+
+struct RunOptions<'a> {
+    request_id: &'a str,
+    content: &'a Content,
+    selection: &'a Selection,
+    replaces: Option<&'a str>,
+    audio_track: Option<u64>,
+    subtitle_track: Option<i64>,
+}
+
+async fn run_inner(
+    hearth: &Arc<Hearth>,
+    sources: Sources<'_>,
+    context: &RunContext,
+    options: RunOptions<'_>,
+) -> Prepared {
+    let RunOptions { request_id, content, selection, replaces, audio_track, subtitle_track } = options;
+    let mut body = json!({"imdb":content.imdb});
+    if let Some(season) = content.season {
+        body["season"] = json!(season);
+    }
+    if let Some(episode) = content.episode {
+        body["episode"] = json!(episode);
+    }
+    if selection.mode == "explicit" {
+        body["sourceOptionId"] = json!(selection.source_option_id);
+    }
+    if let Some(replaces) = replaces {
+        body["replaces"] = json!(replaces);
+    }
+    if let Some(audio_track) = audio_track {
+        body["audioTrack"] = json!(audio_track);
+    }
+    if let Some(subtitle_track) = subtitle_track {
+        body["subtitleTrack"] = json!(subtitle_track);
+    }
+    let bytes = Bytes::from(serde_json::to_vec(&body).expect("legacy playback request serializes"));
+    let mut request =
+        Request::builder().method(Method::POST).uri("/playback").body(Full::new(bytes)).unwrap();
+    *request.headers_mut() = context.headers.clone();
+    request.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    request.headers_mut().remove(CONTENT_LENGTH);
+    let key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
+    request.headers_mut().insert("idempotency-key", key.parse().expect("short idempotency key"));
+    if let Some(peer) = context.peer {
+        request.extensions_mut().insert(peer);
+    }
+    let response = super::handle_with_sources(
+        hearth,
+        sources.direct_config,
+        sources.scope_config,
+        sources.remux_scout,
+        sources.remux_subtitles,
+        request,
+    )
+    .await;
+    let saved = snapshot(response).await;
+    prepared(saved)
+}
+
+fn prepared(snapshot: Snapshot) -> Prepared {
+    let mut value = serde_json::from_slice::<Value>(&snapshot.body).unwrap_or_else(|_| json!({}));
+    if snapshot.headers.contains_key(super::DEGRADED_HEADER) {
+        value["_neutralDegraded"] = Value::Bool(true);
+    }
+    if snapshot.status.is_success() {
+        if value.get("session").and_then(|session| session.get("expiresAt")).and_then(Value::as_u64).is_none()
+        {
+            value["_neutralExpiresAt"] = json!(
+                now_ms().saturating_add(super::SIDECAR_FOR.as_millis().min(u128::from(u64::MAX)) as u64)
+            );
+        }
+        if value.get("externalUrl").and_then(Value::as_str).is_some() {
+            return Prepared::External(value);
+        }
+        if value.get("url").and_then(Value::as_str).is_some_and(|url| !url.is_empty()) {
+            return Prepared::Ready(value);
+        }
+        let percent = value
+            .get("progress")
+            .and_then(|progress| progress.get("percent"))
+            .and_then(Value::as_u64)
+            .filter(|percent| *percent <= 100);
+        return Prepared::Preparing { percent };
+    }
+    let retry = snapshot
+        .headers
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|seconds| now_ms().saturating_add(seconds.saturating_mul(1000)));
+    let error = value.get("error").and_then(Value::as_str).unwrap_or("failed");
+    let failure = match error {
+        "no_release" => Failure {
+            code: "not_found",
+            scope: "source",
+            display: "This source is unavailable.",
+            retry_at: None,
+        },
+        "source_unavailable" | "direct_unavailable" | "replacement_pending" => Failure {
+            code: "temporarily_unavailable",
+            scope: "source",
+            display: "This source is temporarily unavailable.",
+            retry_at: retry.or_else(|| Some(now_ms() + 5_000)),
+        },
+        "debrid_down" | "playback_unavailable" | "playback_busy" => Failure {
+            code: "service_unavailable",
+            scope: "service",
+            display: "Playback is temporarily unavailable.",
+            retry_at: retry.or_else(|| Some(now_ms() + 5_000)),
+        },
+        _ => Failure {
+            code: "failed",
+            scope: "session",
+            display: "Playback stopped before it was ready.",
+            retry_at: retry.or_else(|| Some(now_ms())),
+        },
+    };
+    if snapshot.status == StatusCode::NOT_FOUND {
+        Prepared::Unavailable(failure)
+    } else {
+        Prepared::Failed(failure)
+    }
+}
+
+fn result_degraded(result: &Prepared) -> bool {
+    match result {
+        Prepared::Preparing { .. } => false,
+        Prepared::Ready(value) | Prepared::External(value) => {
+            value.get("_neutralDegraded").and_then(Value::as_bool) == Some(true)
+        }
+        Prepared::Failed(failure) | Prepared::Unavailable(failure) => failure.scope == "service",
+    }
+}
+
+async fn begin(
+    hearth: &Hearth,
+    auth: &Auth,
+    kind: &str,
+    request_id: &str,
+    value: &Value,
+) -> Result<Arc<Mutex<()>>, Box<Response<Body>>> {
+    if !valid_id(request_id) {
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_request")));
+    }
+    let input = Bytes::from(serde_json::to_vec(value).expect("a JSON value serializes"));
+    let key = (auth.owner.clone(), kind.to_string(), request_id.to_string());
+    let mut state = hearth.playback.neutral.lock().await;
+    retain_mutations(&mut state, Instant::now());
+    if let Some(record) = state.mutations.get(&key) {
+        return if record.input == input {
+            Ok(record.gate.clone())
+        } else {
+            Err(Box::new(error(StatusCode::CONFLICT, "idempotency_conflict")))
+        };
+    }
+    if state.mutations.len() >= MAX_MUTATIONS {
+        return Err(Box::new(error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable")));
+    }
+    let gate = Arc::new(Mutex::new(()));
+    state.mutations.insert(key, Mutation { input, gate: gate.clone(), completed: None, completed_at: None });
+    Ok(gate)
+}
+
+fn complete(state: &mut State, auth: &Auth, kind: &str, request_id: &str, outcome: Outcome) {
+    if let Some(record) = state.mutations.get_mut(&(auth.owner.clone(), kind.into(), request_id.into())) {
+        record.completed = Some(outcome);
+        record.completed_at = Some(Instant::now());
+    }
+}
+
+fn retain_mutations(state: &mut State, now: Instant) {
+    let preparations = &state.preparations;
+    let sessions = &state.sessions;
+    state.mutations.retain(|_, mutation| {
+        let Some(outcome) = mutation.completed.as_ref() else {
+            // The table itself owns one gate Arc. With no handler executing or waiting, a cancelled reservation is
+            // safe to reclaim; otherwise it remains the single-flight lock for the in-progress mutation.
+            return Arc::strong_count(&mutation.gate) > 1;
+        };
+        if mutation.completed_at.is_some_and(|at| now.duration_since(at) <= MUTATION_REPLAY_FOR) {
+            return true;
+        }
+        match outcome {
+            Outcome::Preparation(handle) => preparations
+                .get(handle)
+                .is_some_and(|preparation| !preparation.closed || preparation.session_owners != 0),
+            Outcome::Session(id) => sessions.get(id).is_some_and(|session| !session.closed),
+            Outcome::Value(_, _) => false,
+        }
+    });
+}
+
+async fn replay(hearth: &Hearth, auth: &Auth, kind: &str, request_id: &str) -> Option<Response<Body>> {
+    let state = hearth.playback.neutral.lock().await;
+    match state
+        .mutations
+        .get(&(auth.owner.clone(), kind.into(), request_id.into()))
+        .and_then(|record| record.completed.clone())?
+    {
+        Outcome::Preparation(handle) => Some(preparation_response(&state, auth, &handle)),
+        Outcome::Session(session) => Some(session_response(&state, auth, &session)),
+        Outcome::Value(status, value) => Some(reply(status, value)),
+    }
+}
+
+async fn owned_session_and_preparation(
+    hearth: &Hearth,
+    auth: &Auth,
+    session_id: &str,
+) -> Result<(Session, Preparation), Box<Response<Body>>> {
+    let state = hearth.playback.neutral.lock().await;
+    let Some(session) = state.sessions.get(session_id) else {
+        return Err(Box::new(error(StatusCode::NOT_FOUND, "not_found")));
+    };
+    if session.owner != auth.owner {
+        return Err(Box::new(error(StatusCode::FORBIDDEN, "not_allowed")));
+    }
+    if session.closed {
+        return Err(Box::new(error(StatusCode::GONE, "session_closed")));
+    }
+    let prep = state.preparations.get(&session.preparation).expect("a session owns a preparation");
+    Ok((session.clone(), prep.clone()))
+}
+
+fn preparation_response(state: &State, auth: &Auth, handle: &str) -> Response<Body> {
+    let Some(prep) = state.preparations.get(handle) else { return error(StatusCode::NOT_FOUND, "not_found") };
+    if prep.owner != auth.owner {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let mut value = representation(prep, auth, None);
+    value["preparationHandle"] = json!(prep.handle);
+    value["jobId"] = json!(prep.job_id);
+    reply(StatusCode::OK, value)
+}
+
+fn session_response(state: &State, auth: &Auth, session_id: &str) -> Response<Body> {
+    let Some(session) = state.sessions.get(session_id) else {
+        return error(StatusCode::NOT_FOUND, "not_found");
+    };
+    if session.owner != auth.owner {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    if session.closed {
+        return error(StatusCode::GONE, "session_closed");
+    }
+    let prep = state.preparations.get(&session.preparation).expect("a session owns a preparation");
+    let mut value = representation(prep, auth, Some(session));
+    value["preparationHandle"] = json!(prep.handle);
+    value["jobId"] = json!(prep.job_id);
+    value["sessionId"] = json!(session.id);
+    value["continuityId"] = json!(session.continuity_id);
+    value["receiptId"] = json!(session.receipt_id);
+    reply(StatusCode::OK, value)
+}
+
+fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) -> Value {
+    let handle_closed = prep.closed && session.is_none();
+    let (availability, failure) = if handle_closed {
+        ("closed", None)
+    } else {
+        match &prep.result {
+            Prepared::Preparing { .. } => ("preparing", None),
+            Prepared::Ready(_) | Prepared::External(_) => ("ready", None),
+            Prepared::Failed(failure) => ("failed", Some(failure)),
+            Prepared::Unavailable(failure) => ("unavailable", Some(failure)),
+        }
+    };
+    let mut actions = if handle_closed { Vec::new() } else { vec!["close"] };
+    if session.is_some() && matches!(prep.result, Prepared::Ready(_)) {
+        actions.extend(["renew", "replace", "select_tracks"]);
+    }
+    if let Some(failure) = failure {
+        if failure.scope == "source" && session.is_some() {
+            actions.push("replace");
+        }
+        if failure.retry_at.is_none_or(|at| at <= now_ms()) {
+            actions.push("retry");
+        }
+    }
+    actions.retain(|action| auth.grant(action));
+    actions.sort_unstable();
+    actions.dedup();
+    let mut value = json!({
+        "allowedActions": actions,
+        "attempt": prep.attempt,
+        "availability": availability,
+        "progress": match &prep.result {
+            Prepared::Preparing { percent: Some(percent) } => json!({"percent":percent}),
+            Prepared::Ready(_) | Prepared::External(_) => json!({"percent":100}),
+            _ => Value::Null,
+        },
+        "selection": {"mode":prep.selection.mode,"sourceOptionId":prep.selection.source_option_id},
+        "v": 1,
+    });
+    if let Some(failure) = failure {
+        value["failure"] = json!({
+            "code":failure.code,
+            "displayText":failure.display,
+            "retryAt":failure.retry_at,
+            "scope":failure.scope,
+        });
+    }
+    if let Some(session) = session {
+        if let Some((url, expires)) = delivery_of(&prep.result) {
+            value["delivery"] = json!({"expiresAt":expires,"kind":session.delivery,"url":url});
+        }
+        value["tracks"] = tracks_of(&prep.result, session);
+    }
+    if let Prepared::External(external) = &prep.result {
+        value["externalAction"] = json!({"url":external.get("externalUrl")});
+    }
+    if prep.degraded {
+        value["healthNotices"] = json!([{"code":"service_degraded","displayText":"Playback is degraded."}]);
+    }
+    value.as_object_mut().expect("representation is an object").retain(|_, value| !value.is_null());
+    value
+}
+
+fn tracks_of(result: &Prepared, session: &Session) -> Value {
+    let Prepared::Ready(value) = result else { return empty_tracks(session) };
+    let expires = delivery_of(result).and_then(|delivery| delivery.1);
+    let audio = value
+        .get("session")
+        .and_then(|session| session.get("audioTracks"))
+        .or_else(|| value.get("audioTracks"))
+        .and_then(Value::as_array)
+        .map(|tracks| {
+            tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| {
+                    let language = track.get("language").and_then(Value::as_str).unwrap_or("und");
+                    let label = track.get("name").and_then(Value::as_str).unwrap_or(language);
+                    json!({"handle":track_handle("audio", tracks, index),"label":label,"language":language})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let subtitles = value
+        .get("session")
+        .and_then(|session| session.get("subtitles"))
+        .or_else(|| value.get("subtitles"))
+        .and_then(Value::as_array)
+        .map(|tracks| {
+            tracks
+                .iter()
+                .enumerate()
+                .map(|(index, track)| {
+                    let language = track.get("language").and_then(Value::as_str).unwrap_or("und");
+                    let label = track.get("name").and_then(Value::as_str).unwrap_or(language);
+                    let delivery = track.get("url").and_then(Value::as_str).map_or_else(
+                        || json!({"kind":"embedded"}),
+                        |url| json!({"expiresAt":expires,"format":"vtt","kind":"sidecar","url":url}),
+                    );
+                    json!({"delivery":delivery,"handle":track_handle("subtitle", tracks, index),"label":label,"language":language})
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let active_audio = active_handle(&audio, &session.requested_audio, "automatic");
+    let active_subtitle = active_handle(&subtitles, &session.requested_subtitle, "off");
+    json!({
+        "audio":audio,
+        "selection":{
+            "audio":{"active":active_audio,"fallback":session.requested_audio != "automatic" && active_audio.as_deref() != Some(&session.requested_audio),"requested":session.requested_audio},
+            "subtitle":{"active":active_subtitle,"fallback":!matches!(session.requested_subtitle.as_str(), "automatic" | "off") && active_subtitle.as_deref() != Some(&session.requested_subtitle),"requested":session.requested_subtitle},
+        },
+        "subtitles":subtitles,
+    })
+}
+
+fn empty_tracks(session: &Session) -> Value {
+    json!({"audio":[],"selection":{"audio":{"active":null,"fallback":false,"requested":session.requested_audio},"subtitle":{"active":null,"fallback":false,"requested":session.requested_subtitle}},"subtitles":[]})
+}
+
+fn active_handle(tracks: &[Value], requested: &str, automatic: &str) -> Option<String> {
+    if requested == "off" {
+        return None;
+    }
+    if requested != automatic
+        && tracks.iter().any(|track| track.get("handle").and_then(Value::as_str) == Some(requested))
+    {
+        return Some(requested.to_string());
+    }
+    tracks.first().and_then(|track| track.get("handle")).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn track_exists(result: &Prepared, kind: &str, handle: &str) -> bool {
+    if matches!((kind, handle), ("audio", "automatic") | ("subtitle", "automatic" | "off")) {
+        return true;
+    }
+    let dummy = Session {
+        owner: String::new(),
+        id: String::new(),
+        preparation: String::new(),
+        continuity_id: String::new(),
+        receipt_id: String::new(),
+        delivery: "lan".into(),
+        requested_audio: "automatic".into(),
+        requested_subtitle: "off".into(),
+        closed: false,
+    };
+    let tracks = tracks_of(result, &dummy);
+    let list = if kind == "audio" { "audio" } else { "subtitles" };
+    tracks[list].as_array().is_some_and(|tracks| {
+        tracks.iter().any(|track| track.get("handle").and_then(Value::as_str) == Some(handle))
+    })
+}
+
+fn source_tracks<'a>(result: &'a Prepared, kind: &str) -> Option<&'a [Value]> {
+    let Prepared::Ready(value) = result else { return None };
+    let name = if kind == "audio" { "audioTracks" } else { "subtitles" };
+    value
+        .get("session")
+        .and_then(|session| session.get(name))
+        .or_else(|| value.get(name))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+}
+
+fn track_handle(kind: &str, tracks: &[Value], index: usize) -> String {
+    let identity = |track: &Value| {
+        let language = track.get("language").and_then(Value::as_str).unwrap_or("und");
+        let label = track.get("name").and_then(Value::as_str).unwrap_or(language);
+        let codec = track.get("codec").and_then(Value::as_str).unwrap_or("");
+        format!("{language}\0{label}\0{codec}")
+    };
+    let key = identity(&tracks[index]);
+    let ordinal = tracks[..index].iter().filter(|track| identity(track) == key).count();
+    let stable = format!("{kind}\0{key}\0{ordinal}");
+    format!("{kind}_{:016x}", den_http::stable_hash(stable.as_bytes()))
+}
+
+fn track_index(result: &Prepared, kind: &str, handle: &str) -> Option<i64> {
+    if matches!(handle, "automatic" | "off") {
+        return None;
+    }
+    let tracks = source_tracks(result, kind)?;
+    let (index, track) =
+        tracks.iter().enumerate().find(|(index, _)| track_handle(kind, tracks, *index) == handle)?;
+    if kind == "audio" {
+        return index.try_into().ok();
+    }
+    track
+        .get("torboxTrack")
+        .or_else(|| track.get("fallbackTorboxTrack"))
+        .or_else(|| track.get("rendition"))
+        .and_then(Value::as_i64)
+}
+
+fn delivery_of(result: &Prepared) -> Option<(String, Option<u64>)> {
+    let Prepared::Ready(value) = result else { return None };
+    let url = value.get("url")?.as_str()?.to_owned();
+    let expires = value
+        .get("session")
+        .and_then(|session| session.get("expiresAt"))
+        .and_then(Value::as_u64)
+        .map(|seconds| seconds.saturating_mul(1000))
+        .or_else(|| value.get("_neutralExpiresAt").and_then(Value::as_u64));
+    Some((url, expires))
+}
+
+fn underlying_sid(result: &Prepared) -> Option<String> {
+    let Prepared::Ready(value) = result else { return None };
+    value.get("session")?.get("id")?.as_str().map(str::to_owned)
+}
+
+fn failure_of(result: &Prepared) -> Option<&Failure> {
+    match result {
+        Prepared::Failed(failure) | Prepared::Unavailable(failure) => Some(failure),
+        _ => None,
+    }
+}
+
+fn end_underlying(hearth: &Arc<Hearth>, result: &Prepared) {
+    let Prepared::Ready(value) = result else { return };
+    let Some(end) = value.get("session").and_then(|session| session.get("endUrl")).and_then(Value::as_str)
+    else {
+        return;
+    };
+    let end = end.to_string();
+    let hearth = hearth.clone();
+    tokio::spawn(async move {
+        let Ok(request) =
+            Request::builder().method(Method::DELETE).uri(&end).body(http_body_util::Empty::new())
+        else {
+            return;
+        };
+        if let Some(token) = end.strip_prefix("/den/_receipt/") {
+            let _ = super::receipt(&hearth, token, request).await;
+        } else if let Some(remux) = hearth.remux.clone() {
+            let _ = den_remux::handle_request(remux, request).await;
+        }
+    });
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+}
+
+fn valid_selection(selection: &Selection) -> bool {
+    match selection.mode.as_str() {
+        "automatic" => selection.source_option_id.is_none(),
+        "explicit" => selection.source_option_id.as_deref().is_some_and(valid_id),
+        _ => false,
+    }
+}
+
+fn id(prefix: &str) -> String {
+    let mut bytes = [0u8; 18];
+    getrandom::fill(&mut bytes).expect("the OS random source is unavailable");
+    format!("{prefix}_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |duration| duration.as_millis() as u64)
+}
+
+fn reply(status: StatusCode, value: Value) -> Response<Body> {
+    let mut response = den_http::json(status, &value, &[("cache-control", "no-store")]);
+    stamp(&mut response);
+    response
+}
+
+fn error(status: StatusCode, code: &str) -> Response<Body> {
+    reply(status, json!({"error":code,"v":1}))
+}
+
+fn unavailable(code: &'static str, scope: &'static str) -> Response<Body> {
+    reply(
+        StatusCode::OK,
+        json!({"allowedActions":[],"availability":"unavailable","failure":{"code":code,"displayText":"This source is unavailable.","scope":scope},"v":1}),
+    )
+}
+
+fn method_not_allowed(allow: &'static str) -> Response<Body> {
+    let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "bad_request");
+    response.headers_mut().insert("allow", HeaderValue::from_static(allow));
+    response
+}
+
+fn preflight() -> Response<Body> {
+    let mut response = Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header("access-control-allow-methods", "GET, POST, PUT, OPTIONS")
+        .header(
+            "access-control-allow-headers",
+            "content-type, x-den-playback-sessions, x-den-client, x-den-client-version, x-den-interface-locale",
+        )
+        .header("cache-control", "no-store")
+        .body(den_http::full(""))
+        .expect("static response");
+    stamp(&mut response);
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn auth() -> Auth {
+        Auth {
+            owner: "household".into(),
+            grants: PREPARE | START | RETRY | RENEW | REPLACE | SELECT_TRACKS | CLOSE | DELIVER_LAN,
+            minimum: 1,
+        }
+    }
+
+    fn sources(guest: bool) -> Sources<'static> {
+        Sources {
+            direct_config: Some("direct"),
+            scope_config: "scope",
+            remux_scout: Some("scout"),
+            remux_subtitles: None,
+            guest,
+        }
+    }
+
+    fn preparation(result: Prepared) -> Preparation {
+        Preparation {
+            owner: "household".into(),
+            handle: "prep-one".into(),
+            job_id: "job-one".into(),
+            content: Content { imdb: "tt0000001".into(), season: None, episode: None },
+            selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
+            result,
+            attempt: 2,
+            accepted_rechecks: 0,
+            running: false,
+            standalone_owner: false,
+            session_owners: 1,
+            closed: false,
+            degraded: false,
+        }
+    }
+
+    fn session() -> Session {
+        Session {
+            owner: "household".into(),
+            id: "session-one".into(),
+            preparation: "prep-one".into(),
+            continuity_id: "binge-one".into(),
+            receipt_id: "receipt-one".into(),
+            delivery: "lan".into(),
+            requested_audio: "automatic".into(),
+            requested_subtitle: "off".into(),
+            closed: false,
+        }
+    }
+
+    #[test]
+    fn explicit_selection_is_closed_and_never_automatic() {
+        assert!(valid_selection(&Selection { mode: "automatic".into(), source_option_id: None }));
+        assert!(valid_selection(&Selection {
+            mode: "explicit".into(),
+            source_option_id: Some("src_one".into())
+        }));
+        assert!(!valid_selection(&Selection { mode: "explicit".into(), source_option_id: None }));
+        assert!(!valid_selection(&Selection {
+            mode: "automatic".into(),
+            source_option_id: Some("src_one".into())
+        }));
+    }
+
+    #[test]
+    fn exact_issued_grant_subsets_control_operations_and_actions() {
+        let issued = |value: &'static str| {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert(GRANTS_HEADER, HeaderValue::from_static(value));
+            headers
+        };
+        let principal = |owner: &str, value: &'static str, guest| Auth {
+            owner: owner.into(),
+            grants: grants_for(&issued(value), sources(guest), true).expect("valid issued grants"),
+            minimum: 1,
+        };
+
+        let guest = principal("grant:guest", "close,deliver_lan,start", true);
+        assert!(guest.grant("start") && guest.grant("deliver_lan"));
+        assert!(!guest.grant("renew") && !guest.grant("deliver_remote"));
+        assert_eq!(
+            representation(&preparation(Prepared::Ready(json!({"url":"/media"}))), &guest, Some(&session()))
+                ["allowedActions"],
+            json!(["close"])
+        );
+
+        let receiver =
+            principal("receiver:living-room", "close,deliver_lan,renew,select_tracks,start", false);
+        assert!(!receiver.grant("replace"));
+        assert_eq!(
+            representation(
+                &preparation(Prepared::Ready(json!({"url":"/media"}))),
+                &receiver,
+                Some(&session())
+            )["allowedActions"],
+            json!(["close", "renew", "select_tracks"])
+        );
+
+        let member = principal("member:remote", "close,deliver_remote,renew,start", false);
+        assert!(member.grant("deliver_remote") && !member.grant("deliver_lan"));
+        assert_eq!(
+            representation(&preparation(Prepared::Ready(json!({"url":"/media"}))), &member, Some(&session()))
+                ["allowedActions"],
+            json!(["close", "renew"])
+        );
+
+        let local = Auth {
+            owner: "local".into(),
+            grants: grants_for(&hyper::HeaderMap::new(), sources(false), false).expect("install grants"),
+            minimum: 1,
+        };
+        assert!(local.grant("prepare") && local.grant("replace") && local.grant("deliver_lan"));
+        assert!(!local.grant("deliver_remote"));
+
+        assert!(grants_for(&issued("close,close"), sources(false), true).is_none());
+        assert!(grants_for(&issued("close,unknown"), sources(false), true).is_none());
+        assert_ne!(authority_owner("member:a", "install-a"), authority_owner("member:b", "install-a"));
+        assert_ne!(authority_owner("member:a", "install-a"), authority_owner("member:a", "install-b"));
+    }
+
+    #[test]
+    fn a_success_without_delivery_is_still_preparing() {
+        let result = prepared(Snapshot {
+            status: StatusCode::OK,
+            headers: hyper::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"progress":{"percent":42}}"#),
+        });
+        assert!(matches!(result, Prepared::Preparing { percent: Some(42) }));
+        let value = representation(&preparation(result), &auth(), None);
+        assert_eq!(value["availability"], "preparing");
+        assert_eq!(value["progress"], json!({"percent":42}));
+        assert_eq!(value["allowedActions"], json!(["close"]));
+
+        let mut adopted = preparation(Prepared::Ready(json!({"url":"/media"})));
+        adopted.closed = true;
+        assert_eq!(representation(&adopted, &auth(), None)["availability"], "closed");
+        assert_eq!(representation(&adopted, &auth(), Some(&session()))["availability"], "ready");
+    }
+
+    #[test]
+    fn a_retained_accepted_preparation_rechecks_once_and_becomes_ready_or_retryable() {
+        let accepted = prepared(Snapshot {
+            status: StatusCode::ACCEPTED,
+            headers: hyper::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"progress":{"percent":42}}"#),
+        });
+        assert!(matches!(accepted, Prepared::Preparing { percent: Some(42) }));
+
+        let mut retained = preparation(accepted.clone());
+        retained.running = false;
+        retained.accepted_rechecks = 0;
+        let mut state = State::default();
+        state.preparations.insert(retained.handle.clone(), retained);
+        state.mutations.insert(
+            (auth().owner, "prepare".into(), "request-one".into()),
+            Mutation {
+                input: Bytes::new(),
+                gate: Arc::new(Mutex::new(())),
+                completed: Some(Outcome::Preparation("prep-one".into())),
+                completed_at: Some(Instant::now()),
+            },
+        );
+        let recheck = reserve_accepted_recheck(&mut state, &auth(), "request-one")
+            .expect("the retained accepted result is rechecked");
+        assert_eq!(recheck.handle, "prep-one");
+        assert!(reserve_accepted_recheck(&mut state, &auth(), "request-one").is_none());
+
+        let ready = accepted_recheck_result(prepared(Snapshot {
+            status: StatusCode::OK,
+            headers: hyper::HeaderMap::new(),
+            body: Bytes::from_static(br#"{"url":"https://media.invalid/ready"}"#),
+        }));
+        assert!(matches!(ready, Prepared::Ready(_)));
+        state.preparations.get_mut(&recheck.handle).unwrap().result = ready;
+        assert!(matches!(state.preparations[&recheck.handle].result, Prepared::Ready(_)));
+
+        let still_accepted = accepted_recheck_result(accepted);
+        let failure = failure_of(&still_accepted).expect("a one-shot recheck cannot remain preparing");
+        assert_eq!((failure.code, failure.scope), ("temporarily_unavailable", "source"));
+        assert!(failure.retry_at.is_some());
+    }
+
+    #[test]
+    fn mutation_retention_is_bounded_but_sticky_during_the_replay_window() {
+        let now = Instant::now();
+        let old = now - MUTATION_REPLAY_FOR - Duration::from_secs(1);
+        let mut state = State::default();
+        for index in 0..MAX_MUTATIONS + 64 {
+            retain_mutations(&mut state, now);
+            let gate = Arc::new(Mutex::new(()));
+            state.mutations.insert(
+                ("owner".into(), "close".into(), format!("request-{index}")),
+                Mutation {
+                    input: Bytes::new(),
+                    gate,
+                    completed: Some(Outcome::Value(StatusCode::OK, json!({"closed":true}))),
+                    completed_at: Some(old),
+                },
+            );
+            assert!(state.mutations.len() <= MAX_MUTATIONS);
+        }
+
+        let gate = Arc::new(Mutex::new(()));
+        state.mutations.insert(
+            ("owner".into(), "close".into(), "fresh".into()),
+            Mutation {
+                input: Bytes::new(),
+                gate,
+                completed: Some(Outcome::Value(StatusCode::OK, json!({"closed":true}))),
+                completed_at: Some(now),
+            },
+        );
+        retain_mutations(&mut state, now + MUTATION_REPLAY_FOR);
+        assert!(state.mutations.keys().any(|key| key.2 == "fresh"));
+    }
+
+    #[test]
+    fn failure_actions_follow_scope_and_retry_time() {
+        let session = session();
+        let source = preparation(Prepared::Failed(Failure {
+            code: "temporarily_unavailable",
+            scope: "source",
+            display: "This source is temporarily unavailable.",
+            retry_at: Some(now_ms() + 60_000),
+        }));
+        assert_eq!(
+            representation(&source, &auth(), Some(&session))["allowedActions"],
+            json!(["close", "replace"])
+        );
+
+        let service = preparation(Prepared::Failed(Failure {
+            code: "service_unavailable",
+            scope: "service",
+            display: "Playback is temporarily unavailable.",
+            retry_at: Some(now_ms() + 60_000),
+        }));
+        assert_eq!(representation(&service, &auth(), Some(&session))["allowedActions"], json!(["close"]));
+    }
+
+    #[test]
+    fn logical_track_handles_survive_url_refresh_and_reordering() {
+        let one = Prepared::Ready(json!({
+            "url":"/media/old",
+            "_neutralExpiresAt":1000,
+            "audioTracks":[{"language":"en","name":"English"},{"language":"es","name":"Spanish"}],
+            "subtitles":[{"language":"es","name":"Spanish","url":"/sidecar/old"}]
+        }));
+        let first = tracks_of(&one, &session());
+        let audio = first["audio"][0]["handle"].as_str().unwrap().to_string();
+        let subtitle = first["subtitles"][0]["handle"].as_str().unwrap().to_string();
+
+        let mut selected = session();
+        selected.requested_audio = audio.clone();
+        selected.requested_subtitle = subtitle.clone();
+        let two = Prepared::Ready(json!({
+            "url":"/media/new",
+            "_neutralExpiresAt":2000,
+            "audioTracks":[{"language":"es","name":"Spanish"},{"language":"en","name":"English"}],
+            "subtitles":[{"language":"es","name":"Spanish","url":"/sidecar/new"}]
+        }));
+        let renewed = tracks_of(&two, &selected);
+        assert_eq!(renewed["selection"]["audio"]["requested"], audio);
+        assert_eq!(renewed["selection"]["audio"]["active"], audio);
+        assert_eq!(renewed["selection"]["subtitle"]["requested"], subtitle);
+        assert_eq!(renewed["selection"]["subtitle"]["active"], subtitle);
+        assert_eq!(renewed["subtitles"][0]["delivery"]["url"], "/sidecar/new");
+        assert_eq!(renewed["subtitles"][0]["delivery"]["expiresAt"], 2000);
+    }
+
+    #[test]
+    fn representation_keeps_attempt_selection_and_external_action_neutral() {
+        let external = preparation(Prepared::External(json!({
+            "externalUrl":"https://example.invalid/open"
+        })));
+        let value = representation(&external, &auth(), Some(&session()));
+        assert_eq!(value["attempt"], 2);
+        assert_eq!(value["selection"], json!({"mode":"explicit","sourceOptionId":"src_one"}));
+        assert_eq!(value["externalAction"]["url"], "https://example.invalid/open");
+        assert!(!value.to_string().contains("provider"));
+    }
+}

@@ -86,6 +86,62 @@ async fn response_bytes(response: Response<Body>) -> (StatusCode, HeaderMap, Byt
     (parts.status, parts.headers, bytes)
 }
 
+fn neutral_content_ref(segment: &str, imdb: &str) -> String {
+    let body = serde_json::json!({
+        "v": 1,
+        "c": den_scout::util::key_hash(segment),
+        "k": "movie",
+        "i": imdb,
+    });
+    format!(
+        "content_{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&body).unwrap())
+    )
+}
+
+async fn neutral_request(
+    hearth: &Arc<Hearth>,
+    method: Method,
+    segment: &str,
+    path: &str,
+    version: u64,
+    body: Option<serde_json::Value>,
+) -> Response<Body> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("/den/{segment}/playback{path}"))
+        .header("x-den-playback-sessions", "1")
+        .header("x-den-client", "web")
+        .header("x-den-client-version", version.to_string())
+        .header("x-den-interface-locale", "en-US");
+    let bytes = match body {
+        Some(body) => {
+            request = request.header("content-type", "application/json");
+            Bytes::from(serde_json::to_vec(&body).unwrap())
+        }
+        None => Bytes::new(),
+    };
+    handle(hearth.clone(), None, false, request.body(http_body_util::Full::new(bytes)).unwrap()).await
+}
+
+#[tokio::test]
+async fn neutral_playback_capability_enforces_the_coordinated_minimum() {
+    let hearth = playback_hearth();
+    let segment = plain(&config(0, &[SCOUT]));
+    let supported = neutral_request(&hearth, Method::GET, &segment, "/capabilities", 411, None).await;
+    assert_eq!(
+        json_of(supported).await,
+        serde_json::json!({"minimumClientVersion":411,"playbackSessions":1,"v":1})
+    );
+    let old = neutral_request(&hearth, Method::GET, &segment, "/capabilities", 410, None).await;
+    assert_eq!(old.status(), StatusCode::UPGRADE_REQUIRED);
+    let old = json_of(old).await;
+    assert_eq!(
+        (old["action"].as_str(), old["error"].as_str()),
+        (Some("reload"), Some("minimum_client_version"))
+    );
+}
+
 #[tokio::test]
 async fn an_admitted_install_registers_its_tv_over_the_private_controller_socket() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -663,7 +719,8 @@ async fn facade_early_answer_hearth(
                                     let body = serde_json::json!({"streams": [{
                                         "url": format!("{}/{segment}/p/{imdb}", crate::playback::DEN_ADDON_BASE),
                                         "attributes": {"cached": true, "codec": "h264", "label": "facade early success"},
-                                        "behaviorHints": {"filename": format!("facade-{imdb}.mkv")}
+                                        "behaviorHints": {"filename": format!("facade-{imdb}.mkv")},
+                                        "denSource": {"sourceOptionId":"src_exact"}
                                     }]});
                                     return Ok::<_, std::convert::Infallible>(
                                         Response::builder()
@@ -735,6 +792,243 @@ async fn facade_early_answer_hearth(
     remux.cfg.origin_aliases = vec![(crate::playback::DEN_SCOUT_ORIGIN.to_string(), origin)];
     remux.cfg.scratch_dir = scratch.path().to_path_buf();
     (hearth, scratch)
+}
+
+#[tokio::test]
+async fn neutral_session_reuses_one_remux_owner_and_keeps_its_control_identities() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&segment, calls.clone()).await;
+    let content_ref = neutral_content_ref(&segment, "tt0000072");
+    let start = serde_json::json!({
+        "contentRef":content_ref,
+        "continuityId":"binge-one",
+        "delivery":"lan",
+        "requestId":"start-one",
+        "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+        "v":1
+    });
+    let first = neutral_request(&hearth, Method::POST, &segment, "/sessions", 411, Some(start.clone())).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first = json_of(first).await;
+    assert_eq!(first["availability"], "ready", "{first}");
+    assert_eq!(first["continuityId"], "binge-one");
+    for identity in ["sessionId", "preparationHandle", "jobId", "receiptId"] {
+        assert!(first[identity].as_str().is_some_and(|value| !value.is_empty()), "{identity}: {first}");
+    }
+    assert_eq!(calls.lists.lock().unwrap().len(), 1, "one underlying preparation");
+
+    let replay = neutral_request(&hearth, Method::POST, &segment, "/sessions", 411, Some(start)).await;
+    let replay = json_of(replay).await;
+    for identity in ["sessionId", "preparationHandle", "jobId", "receiptId", "continuityId"] {
+        assert_eq!(replay[identity], first[identity], "{identity}");
+    }
+    assert_eq!(calls.lists.lock().unwrap().len(), 1, "replay created no session or job");
+
+    let session = first["sessionId"].as_str().unwrap();
+    let renewed = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        &format!("/sessions/{session}/renew"),
+        411,
+        Some(serde_json::json!({"requestId":"renew-one","v":1})),
+    )
+    .await;
+    let renewed = json_of(renewed).await;
+    for identity in ["sessionId", "preparationHandle", "jobId", "receiptId", "continuityId"] {
+        assert_eq!(renewed[identity], first[identity], "{identity}");
+    }
+
+    let closed = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        &format!("/sessions/{session}/close"),
+        411,
+        Some(serde_json::json!({"requestId":"close-one","v":1})),
+    )
+    .await;
+    assert_eq!(json_of(closed).await, serde_json::json!({"closed":true,"sessionId":session,"v":1}));
+    let closed_replay = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        &format!("/sessions/{session}/close"),
+        411,
+        Some(serde_json::json!({"requestId":"close-one","v":1})),
+    )
+    .await;
+    assert_eq!(json_of(closed_replay).await, serde_json::json!({"closed":true,"sessionId":session,"v":1}));
+}
+
+#[tokio::test]
+async fn neutral_immediate_start_bounds_a_legacy_accepted_result() {
+    let hearth = playback_hearth();
+    let segment = plain(&config(0, &[SCOUT]));
+    let request_id = "start-accepted";
+    let legacy_key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
+    hearth
+        .playback
+        .seed_playback_response_for_test(
+            "local",
+            &segment,
+            &legacy_key,
+            serde_json::json!({"imdb":"tt0000074","sourceOptionId":"src_exact"}),
+            (StatusCode::ACCEPTED, serde_json::json!({"progress":{"percent":42}})),
+        )
+        .await;
+
+    let response = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        "/sessions",
+        411,
+        Some(serde_json::json!({
+            "contentRef":neutral_content_ref(&segment, "tt0000074"),
+            "delivery":"lan",
+            "requestId":request_id,
+            "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+            "v":1
+        })),
+    )
+    .await;
+    let response = json_of(response).await;
+    assert_eq!(response["availability"], "failed", "{response}");
+    assert_eq!(response["attempt"], 1);
+    assert_eq!(response["failure"]["code"], "temporarily_unavailable");
+    assert!(response["allowedActions"].as_array().unwrap().iter().any(|action| action == "retry"));
+}
+
+#[tokio::test]
+async fn neutral_session_retry_bounds_a_legacy_accepted_result() {
+    let hearth = playback_hearth();
+    let segment = plain(&config(0, &[SCOUT]));
+    let legacy_request = serde_json::json!({"imdb":"tt0000075","sourceOptionId":"src_exact"});
+    for (request_id, status, body) in [
+        ("start-failed", StatusCode::NOT_FOUND, serde_json::json!({"error":"no_release"})),
+        ("retry-accepted", StatusCode::ACCEPTED, serde_json::json!({"progress":{"percent":67}})),
+    ] {
+        let legacy_key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
+        hearth
+            .playback
+            .seed_playback_response_for_test(
+                "local",
+                &segment,
+                &legacy_key,
+                legacy_request.clone(),
+                (status, body),
+            )
+            .await;
+    }
+
+    let started = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        "/sessions",
+        411,
+        Some(serde_json::json!({
+            "contentRef":neutral_content_ref(&segment, "tt0000075"),
+            "delivery":"lan",
+            "requestId":"start-failed",
+            "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+            "v":1
+        })),
+    )
+    .await;
+    let started = json_of(started).await;
+    assert_eq!(started["availability"], "unavailable", "{started}");
+    let session = started["sessionId"].as_str().unwrap();
+
+    let retried = neutral_request(
+        &hearth,
+        Method::POST,
+        &segment,
+        &format!("/sessions/{session}/retry"),
+        411,
+        Some(serde_json::json!({"requestId":"retry-accepted","v":1})),
+    )
+    .await;
+    let retried = json_of(retried).await;
+    assert_eq!(retried["availability"], "failed", "{retried}");
+    assert_eq!(retried["attempt"], 2);
+    assert_eq!(retried["failure"]["code"], "temporarily_unavailable");
+    assert!(retried["allowedActions"].as_array().unwrap().iter().any(|action| action == "retry"));
+}
+
+#[tokio::test]
+async fn neutral_preparation_is_recheckable_while_the_legacy_job_runs() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&segment, calls.clone()).await;
+    let prepare = serde_json::json!({
+        "contentRef":neutral_content_ref(&segment, "tt0000071"),
+        "requestId":"prepare-one",
+        "selection":{"mode":"explicit","sourceOptionId":"src_exact"},
+        "v":1
+    });
+
+    let first =
+        neutral_request(&hearth, Method::POST, &segment, "/preparations", 411, Some(prepare.clone())).await;
+    let first = json_of(first).await;
+    assert_eq!(first["availability"], "preparing", "{first}");
+    assert_eq!(first["progress"], serde_json::json!({"percent":0}));
+    assert_eq!(first["allowedActions"], serde_json::json!(["close"]));
+    let handle = first["preparationHandle"].clone();
+    let job = first["jobId"].clone();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), calls.cancelled_list_started.acquire())
+        .await
+        .expect("the retained legacy route started")
+        .unwrap()
+        .forget();
+    let replay =
+        neutral_request(&hearth, Method::POST, &segment, "/preparations", 411, Some(prepare.clone())).await;
+    let replay = json_of(replay).await;
+    assert_eq!(replay["availability"], "preparing", "{replay}");
+    assert_eq!(replay["preparationHandle"], handle);
+    assert_eq!(replay["jobId"], job);
+    assert_eq!(calls.lists.lock().unwrap().len(), 1, "a recheck did not restart preparation");
+
+    calls.cancelled_list_release.add_permits(1);
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let response =
+                neutral_request(&hearth, Method::POST, &segment, "/preparations", 411, Some(prepare.clone()))
+                    .await;
+            let response = json_of(response).await;
+            if response["availability"] != "preparing" {
+                break response;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the retained legacy route completed");
+    assert_eq!(ready["availability"], "ready", "{ready}");
+    assert_eq!(ready["selection"], serde_json::json!({"mode":"explicit","sourceOptionId":"src_exact"}));
+    assert_eq!(calls.lists.lock().unwrap().len(), 1);
+    assert_eq!(*calls.plays.lock().unwrap(), ["tt0000071"]);
+}
+
+#[tokio::test]
+async fn neutral_explicit_source_miss_is_not_replaced_by_automatic_ranking() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&segment, calls).await;
+    let start = serde_json::json!({
+        "contentRef":neutral_content_ref(&segment, "tt0000073"),
+        "delivery":"lan",
+        "requestId":"start-missing",
+        "selection":{"mode":"explicit","sourceOptionId":"src_missing"},
+        "v":1
+    });
+    let response = neutral_request(&hearth, Method::POST, &segment, "/sessions", 411, Some(start)).await;
+    let response = json_of(response).await;
+    assert_ne!(response["availability"], "ready", "{response}");
+    assert_eq!(response["failure"]["scope"], "source", "{response}");
 }
 
 #[tokio::test]

@@ -198,6 +198,10 @@ impl Scout {
         self.den.managed_hls(config, request).await
     }
 
+    pub fn open_content_ref(&self, config: &str, value: &str) -> Option<(String, Option<i64>, Option<i64>)> {
+        self.den.open_content_ref(config, value)
+    }
+
     /// How TorBox stands for the install a playback base URL names (`playback::DEN_ADDON_BASE` or
     /// `LEGACY_SCOUT_BASE` and its segment), read with the handler that serves that base to Remux.
     pub fn debrid_signal(&self, install: &str) -> Option<DebridSignal> {

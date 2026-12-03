@@ -23,6 +23,8 @@ use den_scout::handler::DebridSignal;
 
 use crate::{Body, Hearth};
 
+pub(crate) mod neutral;
+
 static LOG: den_http::log::LimitedLog = den_http::log::LimitedLog::new();
 
 /// A name that cannot resolve on the network. `inproc` registers the `/den` base and serves only the Scout and
@@ -200,6 +202,7 @@ pub struct Playback {
     metrics: Metrics,
     sidecars: Mutex<HashMap<String, SidecarSession>>,
     receipts: Mutex<HashMap<String, ReceiptSession>>,
+    neutral: Mutex<neutral::State>,
 }
 
 struct SidecarSession {
@@ -284,6 +287,7 @@ impl Playback {
             metrics: Metrics::default(),
             sidecars: Mutex::new(HashMap::new()),
             receipts: Mutex::new(HashMap::new()),
+            neutral: Mutex::new(neutral::State::default()),
         }
     }
 
@@ -445,6 +449,42 @@ impl Playback {
                         status: StatusCode::OK,
                         headers: HeaderMap::new(),
                         body: Bytes::from_static(br#"{"url":"should-not-replay"}"#),
+                    }),
+                )),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn seed_playback_response_for_test(
+        &self,
+        owner: &str,
+        config: &str,
+        key: &str,
+        request: Value,
+        response: (StatusCode, Value),
+    ) {
+        let (status, body) = response;
+        let (request, direct_failed, direct_only, subtitle_track, _) =
+            validate_request(request).expect("valid playback fixture");
+        let canonical = Bytes::from(
+            serde_json::to_vec(
+                &json!({"request": request, "directFailed": direct_failed, "directOnly": direct_only,
+                        "subtitleTrack": subtitle_track, "receiptTitle": Value::Null}),
+            )
+            .unwrap(),
+        );
+        self.records.lock().await.insert(
+            (owner.to_string(), config.to_string(), key.to_string()),
+            Record {
+                request: canonical,
+                gate: Arc::new(Mutex::new(())),
+                completed: Some((
+                    Instant::now(),
+                    ReplayState::Committed(Snapshot {
+                        status,
+                        headers: HeaderMap::new(),
+                        body: Bytes::from(serde_json::to_vec(&body).unwrap()),
                     }),
                 )),
             },
@@ -688,6 +728,7 @@ fn managed_request(
         audio,
         audio_track: integer("audioTrack")?,
         filename,
+        source_option_id: object.get("sourceOptionId").and_then(Value::as_str).map(str::to_owned),
         playable,
         // Both receiver paths fetch TorBox's managed playlist themselves. In particular, an AirPlay 2 TV is not
         // the iPhone whose WebKit capability report accompanies the request: TorBox serves HEVC in MPEG-TS, while

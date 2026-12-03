@@ -205,6 +205,16 @@ down for the install, the play is answered at once as Scout's play route answers
 `{"error":"debrid_down","service":"torbox","reason":…}` with `X-Den-Degraded: debrid_down` and `Retry-After` to the
 next recovery probe. While TorBox is slow, a failed play keeps its code and carries `X-Den-Degraded: debrid_slow`.
 
+The same switch exposes the neutral playback-sessions v1 facade under
+`/den/<config>/playback/capabilities`, `/playback/preparations` and `/playback/sessions`. Den-aware source
+presentation includes an opaque, config-scoped `contentRef` beside each stable `sourceOptionId`; clients echo
+those values and never receive provider, account, torrent or transport control fields. Every neutral request
+carries the four version/client/locale headers from
+[den-spec playback sessions v1](https://github.com/oxyc/den-spec/blob/main/wire/playback-sessions-v1.md).
+Hearth keeps preparation, job, session, continuity, receipt and expiring delivery identities separate while the
+existing managed-playback and Remux paths continue to own the actual work. The original exact
+`POST /den/<config>/playback` contract remains available during the coordinated client rollout.
+
 For a trusted Edge request carrying a playback-receipt capability, a successful direct or Remux answer replaces
 its end URL with a process-local `/den/_receipt/<capability>`. The player posts terminal position, duration and
 completion evidence there; Hearth timestamps and seals it to the household's published assistant dropbox key,

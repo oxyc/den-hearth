@@ -56,6 +56,8 @@ pub enum Route {
     Installed(String),
     /// `/den/<config>/playback`, with the config segment. Hearth chooses the delivery path.
     Playback(String),
+    /// A neutral playback-session operation beneath `/den/<config>/playback/`.
+    PlaybackSession(String, String),
     /// `/den/<config>/wanted`, with the config segment: the downloads Hearth keeps looking for (`wanted`).
     Wanted(String),
     /// `PUT /den/<config>/wake/target`: register this installed TV with the local wake controller.
@@ -114,6 +116,15 @@ pub fn route(path: &str) -> Route {
         ("", _) => Route::NotFound,
         (config, Some("manifest.json")) if third.is_none() => Route::Installed(config.to_string()),
         (config, Some("playback")) if third.is_none() => Route::Playback(config.to_string()),
+        (config, Some("playback")) => {
+            let mut rest = String::from("/");
+            rest.push_str(third.unwrap_or_default());
+            for segment in segments {
+                rest.push('/');
+                rest.push_str(segment);
+            }
+            Route::PlaybackSession(config.to_string(), rest)
+        }
         (config, Some("wanted")) if third.is_none() => Route::Wanted(config.to_string()),
         (config, Some("wake")) if third == Some("target") && segments.next().is_none() => {
             Route::WakeTarget(config.to_string())
@@ -316,6 +327,7 @@ impl Den {
             | Route::Sidecar(_, _)
             | Route::Receipt(_)
             | Route::Playback(_)
+            | Route::PlaybackSession(_, _)
             | Route::Wanted(_)
             | Route::WakeTarget(_)
             | Route::Scout(_)

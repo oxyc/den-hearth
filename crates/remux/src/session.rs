@@ -1169,7 +1169,7 @@ impl Session {
                 Ok(r) => return Ok((r, None)),
                 Err(e) => e,
             };
-        let list = scout::list(st.scout_via(), &self.source, &self.imdb, None, false, false)
+        let list = scout::list(st.scout_via(), &self.source, &self.imdb, None, false, false, false)
             .await
             .map_err(|e| format!("{first}; listing the title again: {}", e.detail))?;
         let again = list
@@ -1825,6 +1825,8 @@ pub struct Want<'a> {
     pub id: &'a str,
     /// The release to prefer, when it is playable here.
     pub filename: Option<&'a str>,
+    /// Exact source option selected from the neutral list.
+    pub source_option_id: Option<&'a str>,
     /// The scout install from the web app's library, accepted only on a `SCOUT_ORIGINS` origin: a full
     /// one, or — for a logged-in browser, presented with `REMUX_SCOUT_KEY` — a scope=availability one.
     /// Without it this service's own `SCOUT_INSTALL_URL` is used, for a logged-in browser only, which is
@@ -1915,42 +1917,61 @@ fn scout_base(st: &AppState, scout: Option<&str>) -> Result<String, ApiError> {
 }
 
 /// Scout's releases for `id`, ranked for the browser that sent `playable`, its refusals put in this API's terms.
+struct ScoutListOptions<'a> {
+    playable: Option<&'a Playable>,
+    early_answer: bool,
+    allow_cinema: bool,
+    source_option_id: Option<&'a str>,
+}
+
 async fn scout_list(
     st: &AppState,
     source: &scout::ScoutSource,
     id: &str,
     by_install: bool,
-    playable: Option<&Playable>,
-    early_answer: bool,
-    allow_cinema: bool,
+    options: ScoutListOptions<'_>,
 ) -> Result<Vec<scout::Stream>, ApiError> {
+    let ScoutListOptions { playable, early_answer, allow_cinema, source_option_id } = options;
     let secrets = [source.base.as_str()];
-    scout::list(st.scout_via(), source, id, playable, early_answer, allow_cinema).await.map_err(|e| {
-        match e.status {
-            // Out of scope: an availability-only install, which plays only with den-remux's key — sent for a
-            // logged-in browser alone.
-            Some(403) if by_install => api(
-                StatusCode::UNAUTHORIZED,
-                "not_logged_in",
-                "This scout install can't play on its own; log in with this browser's key.",
-            ),
-            // Scout would not open the install: revoked, out of scope, or not one of its own.
-            Some(status @ (400 | 403)) => {
-                crate::log_limited("scout_refused", || format!("scout: refused the install ({status})"));
-                api(
-                    StatusCode::FORBIDDEN,
-                    "scout_refused",
-                    "Scout refused this install: revoked, or one it can't open.",
-                )
-            }
-            _ => {
-                crate::log_limited("scout_list", || {
-                    format!("scout: {}", crate::redact::scrub(&e.detail, &secrets))
+    scout::list(st.scout_via(), source, id, playable, early_answer, allow_cinema, source_option_id.is_some())
+        .await
+        .map(|mut streams| {
+            if let Some(source_option_id) = source_option_id {
+                streams.retain(|stream| {
+                    stream
+                        .den_source
+                        .as_ref()
+                        .is_some_and(|source| source.source_option_id == source_option_id)
                 });
-                api(StatusCode::BAD_GATEWAY, "scout_unavailable", "Could not list releases.")
             }
-        }
-    })
+            streams
+        })
+        .map_err(|e| {
+            match e.status {
+                // Out of scope: an availability-only install, which plays only with den-remux's key — sent for a
+                // logged-in browser alone.
+                Some(403) if by_install => api(
+                    StatusCode::UNAUTHORIZED,
+                    "not_logged_in",
+                    "This scout install can't play on its own; log in with this browser's key.",
+                ),
+                // Scout would not open the install: revoked, out of scope, or not one of its own.
+                Some(status @ (400 | 403)) => {
+                    crate::log_limited("scout_refused", || format!("scout: refused the install ({status})"));
+                    api(
+                        StatusCode::FORBIDDEN,
+                        "scout_refused",
+                        "Scout refused this install: revoked, or one it can't open.",
+                    )
+                }
+                _ => {
+                    crate::log_limited("scout_list", || {
+                        format!("scout: {}", crate::redact::scrub(&e.detail, &secrets))
+                    });
+                    api(StatusCode::BAD_GATEWAY, "scout_unavailable", "Could not list releases.")
+                }
+            }
+        })
 }
 
 /// Whether the player takes HEVC as it is: by `playable`, else by `videoCodecs` (empty is both).
@@ -2059,7 +2080,14 @@ pub async fn releases(
     };
     let source = scout::ScoutSource { base: scout_base(st, scout)?, key };
     // Without a capability report no AV1 or VP9: nothing says the player decodes them.
-    let list = scout_list(st, &source, id, by_install, playable, false, false).await?;
+    let list = scout_list(
+        st,
+        &source,
+        id,
+        by_install,
+        ScoutListOptions { playable, early_answer: false, allow_cinema: false, source_option_id: None },
+    )
+    .await?;
     let candidates = scout::candidates(
         &list,
         None,
@@ -2479,6 +2507,7 @@ mod tests {
         let want = Want {
             id: "tt1",
             filename: None,
+            source_option_id: None,
             scout: None,
             audio: &[],
             audio_track: None,
@@ -2610,6 +2639,7 @@ mod tests {
             url: "http://scout/p/t1".into(),
             attributes: scout::Attributes::default(),
             hints: scout::Hints::default(),
+            den_source: None,
         };
         let key = opened_key("http://scout/c2VhbGVk", &s);
         assert!(!key.contains("c2VhbGVk"), "the install is named by its hash, never its URL: {key}");
@@ -2789,6 +2819,7 @@ mod tests {
         Want {
             id: "tt1",
             filename: None,
+            source_option_id: None,
             scout: None,
             audio: &[],
             audio_track: None,

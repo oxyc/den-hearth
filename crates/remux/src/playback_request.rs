@@ -16,6 +16,9 @@ pub struct PlaybackRequest {
     pub episode: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    /// Exact opaque source option from Scout's Den presentation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_option_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +81,13 @@ impl PlaybackRequest {
                 || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         }) {
             return Err("replaces is the sid of a session this browser or install started.");
+        }
+        if self.source_option_id.as_ref().is_some_and(|value| {
+            value.is_empty()
+                || value.len() > 128
+                || !value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        }) {
+            return Err("sourceOptionId must be one short opaque identifier.");
         }
         let short_tags = |values: Option<&Vec<String>>| {
             values.is_none_or(|values| values.len() <= 8 && values.iter().all(|value| value.len() <= 35))

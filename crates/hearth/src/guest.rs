@@ -125,6 +125,21 @@ where
             request,
         )
         .await
+    } else if let Some(playback_path) = path.strip_prefix("/playback/") {
+        let sources = playback_sources(&opened);
+        if sources.direct.is_none() && sources.remux_scout.is_none() {
+            return refused(StatusCode::BAD_REQUEST);
+        }
+        playback::neutral::handle_guest(
+            hearth,
+            sources.direct,
+            opened.personal.as_ref().map(|(segment, _)| segment.as_str()),
+            sources.remux_scout.as_deref(),
+            sources.subtitles.as_deref(),
+            &format!("/{playback_path}"),
+            request,
+        )
+        .await
     } else if let crate::den::Route::Sidecar(token, track) = crate::den::route(&path) {
         playback::sidecar(hearth, &token, track, request).await
     } else {
@@ -231,7 +246,7 @@ fn has_components(hearth: &Hearth, install: &den::Install) -> bool {
 
 fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option<Request<Full<Bytes>>> {
     let method = operation.method.parse::<Method>().ok()?;
-    if !matches!(method, Method::GET | Method::HEAD | Method::POST | Method::OPTIONS)
+    if !matches!(method, Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::OPTIONS)
         || operation.path.len() > 4096
         || !operation.path.starts_with('/')
         || operation.path.starts_with("//")
@@ -243,6 +258,9 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
     let allowed = match operation.path.as_str() {
         "/manifest.json" => matches!(method, Method::GET | Method::HEAD),
         "/playback" => matches!(method, Method::POST | Method::OPTIONS),
+        path if path.starts_with("/playback/") => {
+            matches!(method, Method::GET | Method::POST | Method::PUT | Method::OPTIONS)
+        }
         "/availability" => method == Method::POST,
         path if path.starts_with("/stream/") => matches!(method, Method::GET | Method::HEAD),
         path if path.starts_with("/subtitles/") || path.starts_with("/subtitle/") => {
@@ -251,7 +269,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         path if path.starts_with("/meta/") => matches!(method, Method::GET | Method::HEAD),
         _ => false,
     };
-    if !allowed || operation.body.is_some() != (method == Method::POST) {
+    if !allowed || operation.body.is_some() != matches!(method, Method::POST | Method::PUT) {
         return None;
     }
     let uri = match operation.query {
@@ -269,6 +287,11 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         "x-den-public-session",
         "x-den-playback-finalize",
         "x-den-playback-finalization",
+        "x-den-playback-sessions",
+        "x-den-playback-grants",
+        "x-den-client",
+        "x-den-client-version",
+        "x-den-interface-locale",
     ] {
         if let Some(value) = headers.get(name) {
             request = request.header(name, value);
@@ -509,6 +532,7 @@ mod tests {
     fn the_inner_operation_is_a_closed_bounded_surface() {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("idempotency-key", HeaderValue::from_static("attempt-1"));
+        headers.insert("x-den-playback-grants", HeaderValue::from_static("close,deliver_lan,start"));
         let operation = |method: &str, path: &str| Operation {
             method: method.into(),
             path: path.into(),
@@ -526,6 +550,8 @@ mod tests {
         ] {
             assert!(operation_request(&headers, operation(method, path)).is_some(), "{method} {path}");
         }
+        let neutral = operation_request(&headers, operation("POST", "/playback/sessions")).unwrap();
+        assert_eq!(neutral.headers()["x-den-playback-grants"], "close,deliver_lan,start");
         for (method, path) in
             [("GET", "/configure"), ("GET", "/play/ticket"), ("GET", "/../metrics"), ("DELETE", "/playback")]
         {
