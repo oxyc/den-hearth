@@ -156,6 +156,10 @@ impl Inner {
         fresh_limited: &mut bool,
     ) -> Resp {
         let start = Instant::now();
+        let source_presentation = match parse_source_presentation(req) {
+            Ok(request) => request,
+            Err(error) => return error.response(),
+        };
         let origin = self.public_origin(req);
         // audit #7 (collision-resistant key) + #8 (origin part) + #16 (key off the raw blob, decode later).
         let mut cache_key =
@@ -176,6 +180,12 @@ impl Inner {
             // Never let a recovery list hit or replace the strict list. The recovery response can contain a
             // camera recording; every ordinary request must continue to see the configured exclusion.
             cache_key.push_str(":allow-cinema");
+        }
+        if let Some(request) = &source_presentation {
+            // Display text is locale-specific. Key the exact requested locale even when this build falls back to
+            // English, as the presentation contract requires; client generations at or above v1 share the shape.
+            cache_key.push_str(":source-presentation-v1:");
+            cache_key.push_str(&key_hash(&request.interface_locale));
         }
         let list_key =
             ListKey { config_blob, sid, origin: &origin, cache_key: &cache_key, allow_cinema_recordings };
@@ -220,7 +230,7 @@ impl Inner {
                 return resp;
             }
             let key = format!("{cache_key}:debug");
-            let job = ListJob::new(config, list_key, client, rid(req));
+            let job = ListJob::new(config, list_key, client, source_presentation.clone(), rid(req));
             let res = match self.shared(key, self.clone().build_task(job, true)).await {
                 SharedBuild::Ready(res) => res,
                 SharedBuild::Busy => return list_build_busy(),
@@ -253,7 +263,8 @@ impl Inner {
                     // Its own flight: joining a plain build already running would hand back answers this
                     // request asked to skip.
                     let key = format!("{cache_key}:fresh");
-                    let job = ListJob::new(config, list_key, client, rid(req)).fresh();
+                    let job =
+                        ListJob::new(config, list_key, client, source_presentation.clone(), rid(req)).fresh();
                     let res = match self.shared(key, self.clone().build_task(job, false)).await {
                         SharedBuild::Ready(res) => res,
                         SharedBuild::Busy => return list_build_busy(),
@@ -341,7 +352,7 @@ impl Inner {
         //
         // An early-answer build is its own flight: a request that waits for every indexer must never be handed a
         // list that went out without one.
-        let job = ListJob::new(config, list_key, client, rid(req));
+        let job = ListJob::new(config, list_key, client, source_presentation.clone(), rid(req));
         let (job, flight) = if req.headers().get(X_DEN_EARLY_ANSWER).is_some_and(|v| v == "1") {
             (job.early(), format!("{cache_key}:early"))
         } else {
@@ -465,8 +476,12 @@ impl Inner {
         if usable && lock(&self.rebuilds).in_outage(cache_key, now) {
             return serve_held("cache;desc=stale_list");
         }
+        let source_presentation = match parse_source_presentation(req) {
+            Ok(request) => request,
+            Err(error) => return error.response(),
+        };
         let (client, _) = client_playable(req);
-        let job = ListJob::new(config, key, client, rid(req));
+        let job = ListJob::new(config, key, client, source_presentation.clone(), rid(req));
         let res = match self.shared(cache_key.to_owned(), self.clone().build_task(job, false)).await {
             SharedBuild::Ready(res) => res,
             SharedBuild::Busy => return list_build_busy(),
@@ -538,8 +553,11 @@ impl Inner {
             return;
         };
         let (client, _) = client_playable(req);
+        // The request was validated before the stale hit reached this path. Parsing again only carries the
+        // already-accepted presentation parameters into the detached refresh.
+        let source_presentation = parse_source_presentation(req).ok().flatten();
         let this = self.clone();
-        let job = ListJob::new(config, key, client, rid(req));
+        let job = ListJob::new(config, key, client, source_presentation, rid(req));
         let flight_key = cache_key.to_owned();
         spawn_background(self.deps.runtime.clone(), "stale list rebuild", async move {
             // The booking is released from the guard, so a panic cannot strand the key permanently.
@@ -1091,7 +1109,7 @@ impl Inner {
         list: RankedList,
         publication: Option<crate::publication::Publication>,
     ) -> BuildResult {
-        let ListJob { config, config_blob, sid, origin, cache_key, .. } = job;
+        let ListJob { config, config_blob, sid, origin, cache_key, source_presentation, .. } = job;
         let RankedList {
             ranked,
             truth,
@@ -1107,7 +1125,10 @@ impl Inner {
         let degraded = !degraded_reason.is_empty();
 
         let play_url = self.play_urls(config, config_blob, origin);
-        let out: Vec<StreamOut> = ranked.iter().map(|s| to_stremio_stream(s, sid, &*play_url)).collect();
+        let out: Vec<StreamOut> = ranked
+            .iter()
+            .map(|s| to_stremio_stream(s, sid, config_blob, &truth, source_presentation.as_ref(), &*play_url))
+            .collect();
         // A list missing one indexer's releases is worth serving and worth caching — just not for as long
         // as a complete one. Refusing to cache it at all put the full scrape and a fresh debrid fan-out on
         // every single request whenever one upstream was flaky, which is a worse answer than the slightly
@@ -1144,7 +1165,12 @@ impl Inner {
             expires_at: cached.then(|| whole_seconds(now + ttl)),
             coverage,
         };
-        let body = to_json(&StreamsResponse { streams: out, debug: dbg, den: env });
+        let body = to_json(&StreamsResponse {
+            streams: out,
+            source_presentation: source_presentation_advertisement(source_presentation.as_ref()),
+            debug: dbg,
+            den: env,
+        });
         let etag = etag_for(&body);
         let value = join_cached(scrape_complete, fresh_until, &etag, &body);
         if degraded {

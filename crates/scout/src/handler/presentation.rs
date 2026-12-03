@@ -1,6 +1,294 @@
-//! Stable HTTP and log presentation for queued playback answers.
+//! Stable HTTP presentation for source lists and queued playback answers.
 
 use super::*;
+
+const SOURCE_PRESENTATION_VERSION: i64 = 1;
+const MINIMUM_SOURCE_PRESENTATION_CLIENT: i64 = 1;
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SourcePresentationRequest {
+    pub(crate) interface_locale: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SourcePresentationAdvertisement {
+    version: i64,
+    minimum_client_version: i64,
+    interface_locale: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DenSource {
+    source_option_id: String,
+    readiness: Readiness,
+    actions: Vec<Action>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<SourceMedia>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Readiness {
+    Ready,
+    Preparing,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Play,
+    Prepare,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceMedia {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    container: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    video_codec: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    audio_codecs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_rate: Option<FrameRate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    languages: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct FrameRate {
+    numerator: i64,
+    denominator: i64,
+}
+
+pub(crate) struct PresentedSource {
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) den_source: DenSource,
+}
+
+pub(super) enum SourcePresentationError {
+    BadRequest,
+    UpgradeRequired,
+}
+
+impl SourcePresentationError {
+    pub(super) fn response(self) -> Resp {
+        match self {
+            SourcePresentationError::BadRequest => error(StatusCode::BAD_REQUEST, "bad_source_presentation"),
+            SourcePresentationError::UpgradeRequired => json_response(
+                StatusCode::UPGRADE_REQUIRED,
+                &json!({
+                    "error": "client_update_required",
+                    "version": SOURCE_PRESENTATION_VERSION,
+                    "minimumClientVersion": MINIMUM_SOURCE_PRESENTATION_CLIENT,
+                }),
+            ),
+        }
+    }
+}
+
+pub(super) fn parse_source_presentation(
+    req: &Request<Bytes>,
+) -> Result<Option<SourcePresentationRequest>, SourcePresentationError> {
+    let mut locale = None;
+    let mut client = None;
+    for (key, value) in
+        req.uri().query().into_iter().flat_map(|query| url::form_urlencoded::parse(query.as_bytes()))
+    {
+        match key.as_ref() {
+            "denInterfaceLocale" if locale.is_none() => locale = Some(value.into_owned()),
+            "denSourcePresentationClient" if client.is_none() => client = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    match (locale, client) {
+        (None, None) => Ok(None),
+        (Some(locale), Some(client)) if valid_locale(&locale) => {
+            let Ok(client) = client.parse::<i64>() else {
+                return Err(SourcePresentationError::BadRequest);
+            };
+            if !(0..=MAX_SAFE_INTEGER).contains(&client) {
+                return Err(SourcePresentationError::BadRequest);
+            }
+            if client < MINIMUM_SOURCE_PRESENTATION_CLIENT {
+                return Err(SourcePresentationError::UpgradeRequired);
+            }
+            Ok(Some(SourcePresentationRequest { interface_locale: locale }))
+        }
+        _ => Err(SourcePresentationError::BadRequest),
+    }
+}
+
+fn valid_locale(locale: &str) -> bool {
+    let mut parts = locale.split('-');
+    let Some(language) = parts.next() else { return false };
+    (2..=8).contains(&language.len())
+        && language.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (1..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+pub(super) fn source_presentation_advertisement(
+    request: Option<&SourcePresentationRequest>,
+) -> Option<SourcePresentationAdvertisement> {
+    request.map(|request| SourcePresentationAdvertisement {
+        version: SOURCE_PRESENTATION_VERSION,
+        minimum_client_version: MINIMUM_SOURCE_PRESENTATION_CLIENT,
+        interface_locale: request.interface_locale.clone(),
+    })
+}
+
+pub(super) fn source_option_id(config_blob: &str, sid: &StreamId, stream: &RawStream) -> String {
+    // The config digest scopes the identifier to this source authority. The release and file identity make it
+    // stable across list refreshes without using the freshly minted play URL or creating stored session state.
+    let identity = format!(
+        "{}\0{}\0{}\0{}\0{}\0{}",
+        key_hash(config_blob),
+        sid.imdb,
+        sid.season,
+        sid.episode,
+        stream.info_hash,
+        stream.file_idx.map_or_else(String::new, |index| index.to_string()),
+    );
+    format!("src_{}", key_hash(&identity))
+}
+
+pub(crate) fn source_presentation_fields(
+    request: &SourcePresentationRequest,
+    stream: &RawStream,
+    attributes: &crate::attributes::StreamAttributes,
+    truth: &CacheTruth,
+    source_option_id: String,
+) -> PresentedSource {
+    let readiness = readiness(stream);
+    let swedish =
+        request.interface_locale.split('-').next().is_some_and(|tag| tag.eq_ignore_ascii_case("sv"));
+    let name = if attributes.label == "Stream" {
+        if swedish { "Källa" } else { "Source" }.to_owned()
+    } else {
+        attributes.label.clone()
+    };
+    let mut description = Vec::new();
+    if let Some(service) = truth.held_by(&stream.info_hash).first().copied() {
+        description.push(service_name(service).to_owned());
+    }
+    if let Some(seeders) = stream.seeders {
+        let seeders = if swedish {
+            format!("{seeders} seedare")
+        } else if seeders == 1 {
+            "1 seeder".to_owned()
+        } else {
+            format!("{seeders} seeders")
+        };
+        description.push(seeders);
+    }
+    description.push(readiness_text(readiness, swedish).to_owned());
+
+    let actions = match readiness {
+        Readiness::Ready => vec![Action::Play],
+        Readiness::Unavailable => vec![Action::Prepare],
+        Readiness::Preparing | Readiness::Unknown => Vec::new(),
+    };
+    PresentedSource {
+        name,
+        description: description.join(" · "),
+        den_source: DenSource {
+            source_option_id,
+            readiness,
+            actions,
+            media: source_media(stream, attributes),
+        },
+    }
+}
+
+fn readiness(stream: &RawStream) -> Readiness {
+    if stream.cached {
+        Readiness::Ready
+    } else if stream.held {
+        Readiness::Preparing
+    } else if stream.cache_known {
+        Readiness::Unavailable
+    } else {
+        Readiness::Unknown
+    }
+}
+
+fn readiness_text(readiness: Readiness, swedish: bool) -> &'static str {
+    match (readiness, swedish) {
+        (Readiness::Ready, false) => "Ready",
+        (Readiness::Preparing, false) => "Preparing source",
+        (Readiness::Unavailable, false) => "Not available yet",
+        (Readiness::Unknown, false) => "Availability unknown",
+        (Readiness::Ready, true) => "Klar",
+        (Readiness::Preparing, true) => "Förbereder källan",
+        (Readiness::Unavailable, true) => "Inte tillgänglig ännu",
+        (Readiness::Unknown, true) => "Tillgänglighet okänd",
+    }
+}
+
+fn service_name(service: DebridService) -> &'static str {
+    match service {
+        DebridService::TorBox => "TorBox",
+        DebridService::RealDebrid => "Real-Debrid",
+        DebridService::Premiumize => "Premiumize",
+    }
+}
+
+fn source_media(stream: &RawStream, attributes: &crate::attributes::StreamAttributes) -> Option<SourceMedia> {
+    let container = crate::attributes::container_of_ref(stream);
+    let media = SourceMedia {
+        container: (!container.is_empty()).then(|| container.to_owned()),
+        video_codec: attributes.codec.clone(),
+        audio_codecs: attributes.audio_codec.iter().cloned().collect(),
+        frame_rate: rational_frame_rate(attributes.frame_rate),
+        languages: attributes.audio_languages.clone(),
+        size_bytes: attributes.size_bytes.filter(|size| *size >= 0),
+    };
+    (media.container.is_some()
+        || media.video_codec.is_some()
+        || !media.audio_codecs.is_empty()
+        || media.frame_rate.is_some()
+        || !media.languages.is_empty()
+        || media.size_bytes.is_some())
+    .then_some(media)
+}
+
+fn rational_frame_rate(rate: f64) -> Option<FrameRate> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    for (value, numerator, denominator) in
+        [(24000.0 / 1001.0, 24000, 1001), (30000.0 / 1001.0, 30000, 1001), (60000.0 / 1001.0, 60000, 1001)]
+    {
+        if (rate - value).abs() < 0.001 {
+            return Some(FrameRate { numerator, denominator });
+        }
+    }
+    let rounded = rate.round();
+    if (rate - rounded).abs() < 0.001 && rounded <= MAX_SAFE_INTEGER as f64 {
+        return Some(FrameRate { numerator: rounded as i64, denominator: 1 });
+    }
+    let numerator = (rate * 1000.0).round() as i64;
+    let denominator = 1000;
+    let divisor = gcd(numerator, denominator);
+    Some(FrameRate { numerator: numerator / divisor, denominator: denominator / divisor })
+}
+
+fn gcd(mut left: i64, mut right: i64) -> i64 {
+    while right != 0 {
+        (left, right) = (right, left % right);
+    }
+    left.max(1)
+}
 
 pub(crate) fn write_queued(
     target: &ResolveTarget,
