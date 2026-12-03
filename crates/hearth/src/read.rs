@@ -7,6 +7,7 @@ use blake2::{Blake2s256, Digest};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
 use hyper::{Method, Request, Response, StatusCode};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::application::{json as response_json, Hearth};
@@ -41,7 +42,64 @@ pub(crate) struct ApprovedContent {
     pub(crate) id: String,
 }
 
+/// The projection facts in Edge's authenticated overlay envelope. This type is deliberately distinct from
+/// `ProjectionContext`: deserializing an outer RPC does not grant authority until the overlay has authenticated
+/// Edge and calls `ProjectionContext::from_trusted`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProjectionInput {
+    interface_locale: String,
+    profile_id: String,
+    content_policy: ContentPolicyInput,
+    #[serde(default)]
+    kid_approvals: Vec<ApprovalInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContentPolicyInput {
+    maximum_age: Value,
+    unknown_ratings: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalInput {
+    namespace: String,
+    #[serde(rename = "type")]
+    kind: String,
+    id: String,
+}
+
 impl ProjectionContext {
+    pub(crate) fn from_trusted(input: ProjectionInput) -> Option<Self> {
+        let maximum_age = match input.content_policy.maximum_age {
+            Value::Null => None,
+            Value::Number(value) => Some(u8::try_from(value.as_u64()?).ok()?),
+            _ => return None,
+        };
+        let context = Self {
+            interface_locale: input.interface_locale,
+            profile_id: input.profile_id,
+            content_policy: ContentPolicy {
+                maximum_age,
+                unknown_ratings: input.content_policy.unknown_ratings,
+                revision: input.content_policy.revision,
+            },
+            kid_approvals: input
+                .kid_approvals
+                .into_iter()
+                .map(|approval| ApprovedContent {
+                    authority: approval.namespace,
+                    kind: approval.kind,
+                    id: approval.id,
+                })
+                .collect(),
+        };
+        context.valid().then_some(context)
+    }
+
     fn valid(&self) -> bool {
         valid_locale(&self.interface_locale)
             && !self.profile_id.is_empty()
@@ -51,19 +109,27 @@ impl ProjectionContext {
             && matches!(self.content_policy.unknown_ratings.as_str(), "allow" | "block")
             && !self.content_policy.revision.is_empty()
             && self.content_policy.revision.len() <= 128
+            && self.kid_approvals.iter().all(|approval| {
+                approval.authority.strip_prefix("addon:").is_some_and(|authority| {
+                    authority.len() == 32
+                        && authority.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                }) && !approval.kind.is_empty()
+                    && approval.kind.len() <= 128
+                    && !approval.id.is_empty()
+                    && approval.id.len() <= 4096
+            })
     }
 
     fn allows(&self, addon: &ReadAddon, item: &Value) -> bool {
-        let explicit_approval =
-            item.get("type").and_then(Value::as_str).zip(item.get("id").and_then(Value::as_str)).is_some_and(
-                |(kind, id)| {
-                    self.kid_approvals.contains(&ApprovedContent {
-                        authority: addon.authority.clone(),
-                        kind: kind.to_owned(),
-                        id: id.to_owned(),
-                    })
-                },
-            );
+        let explicit_approval = item
+            .get("type")
+            .and_then(Value::as_str)
+            .zip(item.get("id").and_then(Value::as_str))
+            .is_some_and(|(kind, id)| self.approves(addon, kind, id));
+        self.allows_with_approval(item, explicit_approval)
+    }
+
+    fn allows_with_approval(&self, item: &Value, explicit_approval: bool) -> bool {
         let request = json!({
             "op":"profile_policy_allows",
             "policy":{"maximumAge":self.content_policy.maximum_age,"unknownRatings":self.content_policy.unknown_ratings},
@@ -75,7 +141,19 @@ impl ProjectionContext {
             .and_then(|answer| answer.get("ok").and_then(Value::as_bool))
             .unwrap_or(false)
     }
+
+    fn approves(&self, addon: &ReadAddon, kind: &str, id: &str) -> bool {
+        self.kid_approvals.contains(&ApprovedContent {
+            authority: addon.authority.clone(),
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+        })
+    }
 }
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestReader(std::sync::Arc<dyn Reader>);
 
 pub(crate) fn capabilities(method: &Method, headers: &hyper::HeaderMap) -> Response<Body> {
     if *method == Method::OPTIONS {
@@ -101,6 +179,10 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    #[cfg(test)]
+    if let Some(reader) = req.extensions().get::<TestReader>().cloned() {
+        return stamped(handle_with(reader.0.as_ref(), hearth, config, operation, req).await);
+    }
     stamped(handle_with(&Network, hearth, config, operation, req).await)
 }
 
@@ -311,12 +393,17 @@ async fn item_resource(
     let id = locator.get("id").and_then(Value::as_str).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
     let arguments = arguments(request)?;
     resource_allowed(manifest, resource, ty, Some(id))?;
+    if resource != "meta" {
+        require_content_eligibility(reader, addon, manifest, request, context).await?;
+    }
     let answer = reader
         .get(addon, &[resource, ty, id], &encode_arguments(&arguments, &[]))
         .await
         .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
     match resource {
-        "meta" if !context.allows(addon, &answer["meta"]) => {
+        "meta"
+            if !context.allows_with_approval(&answer["meta"], request_approved(context, addon, request)) =>
+        {
             Err((StatusCode::NOT_FOUND, "content_not_available"))
         }
         "meta" => answer["meta"]
@@ -326,6 +413,50 @@ async fn item_resource(
         "stream" => Ok(project_streams(addon, request, &answer, context)),
         _ => Ok(project_subtitles(&answer, context)),
     }
+}
+
+/// Source and subtitle responses do not carry title maturity. Establish it from the addon's metadata before any
+/// locator, subtitle URL or external-open action leaves Hearth. A fully unrestricted policy needs no fact, and an
+/// exact Kid title approval is itself the profiles-v1 override; every other context fails closed if metadata cannot
+/// establish eligibility.
+async fn require_content_eligibility(
+    reader: &dyn Reader,
+    addon: &ReadAddon,
+    manifest: &Value,
+    request: &Value,
+    context: &ProjectionContext,
+) -> Result<(), (StatusCode, &'static str)> {
+    let content =
+        request.get("content").and_then(Value::as_object).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    let kind = content.get("type").and_then(Value::as_str).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    let id = content.get("id").and_then(Value::as_str).ok_or((StatusCode::BAD_REQUEST, "bad_request"))?;
+    if context.approves(addon, kind, id) {
+        return Ok(());
+    }
+    let unrestricted =
+        context.content_policy.maximum_age.is_none() && context.content_policy.unknown_ratings == "allow";
+    if resource_allowed(manifest, "meta", kind, Some(id)).is_err() {
+        return if unrestricted { Ok(()) } else { Err((StatusCode::NOT_FOUND, "content_not_available")) };
+    }
+    let Some(answer) = reader.get(addon, &["meta", kind, id], &[]).await else {
+        return if unrestricted { Ok(()) } else { Err((StatusCode::NOT_FOUND, "content_not_available")) };
+    };
+    let Some(meta) = answer.get("meta").filter(|meta| meta.is_object()) else {
+        return Err((StatusCode::BAD_GATEWAY, "bad_addon_response"));
+    };
+    if context.allows_with_approval(meta, false) {
+        Ok(())
+    } else {
+        Err((StatusCode::NOT_FOUND, "content_not_available"))
+    }
+}
+
+fn request_approved(context: &ProjectionContext, addon: &ReadAddon, request: &Value) -> bool {
+    request["content"]
+        .get("type")
+        .and_then(Value::as_str)
+        .zip(request["content"].get("id").and_then(Value::as_str))
+        .is_some_and(|(kind, id)| context.approves(addon, kind, id))
 }
 
 fn validate_identity(request: &Value, addon: &ReadAddon) -> Result<(), (StatusCode, &'static str)> {
@@ -956,7 +1087,8 @@ fn compatibility() -> Value {
     json!([
         {"feature":"catalog, pagination and search","support":"tested"},
         {"feature":"metadata, episode videos and inline streams","support":"tested"},
-        {"feature":"streams, subtitles and binge continuity","support":"tested"},
+        {"feature":"stream and subtitle projection with binge continuity","support":"tested"},
+        {"feature":"neutral playback dispatch for ordinary addon source locators","support":"recognized"},
         {"feature":"live channels and scheduled-video hints","support":"tested"},
         {"feature":"addon catalogs, player/library callbacks and EPG activity","support":"declared"}
     ])
@@ -965,7 +1097,7 @@ fn compatibility() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use base64::Engine;
     use http_body_util::Full;
@@ -1087,7 +1219,13 @@ mod tests {
         assert_eq!(streams["sources"][0]["subtitles"][0]["language"], "spa");
         assert_eq!(streams["sources"][0]["behavior"]["bingeGroup"], "stock-1080p");
         assert_eq!(streams["sources"][1]["legacyTitle"], "Legacy");
+        assert_eq!(streams["sources"][1]["readiness"], "ready");
+        assert_eq!(streams["sources"][1]["actions"], json!(["play"]));
         assert_eq!(streams["externalActions"][0]["kind"], "external");
+        assert!(compatibility().as_array().unwrap().iter().any(|feature| {
+            feature["feature"] == "neutral playback dispatch for ordinary addon source locators"
+                && feature["support"] == "recognized"
+        }));
 
         let tracks = project_subtitles(
             &json!({"subtitles":[{"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}]}),
@@ -1230,10 +1368,11 @@ mod tests {
                 "manifest.json" => Some(self.manifest.lock().unwrap().clone()),
                 "catalog/series/originals" => Some(json!({"metas":[{
                     "id":if arguments.iter().any(|pair| pair == &("skip".into(),"100".into())) { "stock:page-2" } else { "stock:shared" },
-                    "type":"series","name":"Harbor Lights"
+                    "type":"series","name":"Harbor Lights",
+                    "localized":{"sv-SE":{"name":"Hamnljus"}}
                 }]})),
                 "meta/series/stock:shared" => Some(json!({"meta":{
-                    "id":"stock:shared","type":"series","name":"Harbor Lights",
+                    "id":"stock:shared","type":"series","name":"Harbor Lights","minimumAge":16,
                     "behaviorHints":{"defaultVideoId":"stock:shared:live","isLive":true,"hasScheduledVideos":true},
                     "videos":[{"id":"stock:shared:live","title":"Harbor Live","isLive":true},{"id":"stock:shared:s1e2","title":"Storm","season":1,"episode":2}]
                 }})),
@@ -1241,6 +1380,8 @@ mod tests {
                     "name":"1080p","url":"https://media.invalid/live.m3u8",
                     "subtitles":[{"id":"embedded-es","lang":"spa","url":"https://media.invalid/es.vtt"}],
                     "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200}
+                },{
+                    "name":"Open guide","externalUrl":"https://watch.invalid/harbor"
                 }]})),
                 "subtitles/series/stock:shared:live" => Some(json!({"subtitles":[
                     {"id":"sub-es","lang":"spa","label":"Español [CC]","url":"https://subs.invalid/es.vtt"}
@@ -1304,6 +1445,200 @@ mod tests {
             fixture.calls.lock().unwrap().is_empty(),
             "no addon is fetched before trusted context exists"
         );
+    }
+
+    fn routed_fixture_hearth() -> (Arc<Hearth>, String) {
+        let (_, segment) = fixture_hearth();
+        let den = Den::new(None, false, Default::default(), None, "none");
+        let settings = || {
+            let mut settings = den_scout::deps::settings_from_env(|_| String::new());
+            settings.cache_dir = String::new();
+            settings
+        };
+        let mut hearth = Hearth::new(
+            Some(den_reel::AppState::new(den_reel::Config::from_env())),
+            Some(den_subtitles::AppState::new(den_subtitles::Config::from_env())),
+            Some(den_remux::AppState::new(den_remux::Config::from_env())),
+            Some(crate::scout::Scout::new(settings(), settings(), &den.scout)),
+            den,
+            Limits::default(),
+            Options::default(),
+        );
+        let state = Arc::get_mut(&mut hearth).unwrap();
+        let remux = Arc::get_mut(state.remux.as_mut().unwrap()).unwrap();
+        remux.cfg.public_session_proxy = Some("10.0.0.2".parse().unwrap());
+        remux.cfg.edge_secret = Some("edge-secret".into());
+        (hearth, segment)
+    }
+
+    fn projection(locale: &str, maximum_age: Option<u8>, unknown_ratings: &str, approvals: Value) -> Value {
+        json!({
+            "interfaceLocale":locale,
+            "profileId":if maximum_age.is_some() { "kid" } else { "owner" },
+            "contentPolicy":{
+                "maximumAge":maximum_age,
+                "unknownRatings":unknown_ratings,
+                "revision":if maximum_age.is_some() { "policy-9" } else { "policy-7" }
+            },
+            "kidApprovals":approvals
+        })
+    }
+
+    async fn routed_read(
+        hearth: &Arc<Hearth>,
+        segment: &str,
+        fixture: Arc<Fixture>,
+        projection_context: Value,
+        operation: &str,
+        operation_body: Value,
+    ) -> (StatusCode, Value) {
+        let body = json!({
+            "personal":segment,
+            "host":{},
+            "projectionContext":projection_context,
+            "request":{"method":"POST","path":format!("/read/{operation}"),"body":operation_body}
+        });
+        let reader: Arc<dyn Reader> = fixture;
+        let request = Request::post("/den/_guest")
+            .header("content-type", "application/json")
+            .header("x-den-edge-secret", "edge-secret")
+            .header("x-den-owner", "grant:deadbeef")
+            .header("x-den-read-resources", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-library-wire", "6")
+            // The authenticated projection envelope, not this outer client header, selects the locale.
+            .header("x-den-interface-locale", "en-US")
+            .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+            .extension(TestReader(reader))
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::handle(hearth.clone(), None, false, request).await;
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn trusted_guest_dispatch_carries_locale_and_exact_owner_kid_policy_to_read() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = routed_fixture_hearth();
+        let catalog = json!({
+            "authority":AUTHORITY,"catalogId":"originals","type":"series","arguments":{"country":"SE"}
+        });
+
+        let (status, owner) = routed_read(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            projection("sv-SE", None, "allow", json!([])),
+            "catalog",
+            catalog.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(owner["items"][0]["name"], "Hamnljus", "trusted locale reached read::handle");
+
+        let kid = projection("en-US", Some(12), "block", json!([]));
+        let (status, blocked_catalog) =
+            routed_read(&hearth, &segment, fixture.clone(), kid.clone(), "catalog", catalog.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(blocked_catalog["items"], json!([]), "unknown maturity is blocked in discovery");
+
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let metadata = json!({
+            "authority":AUTHORITY,"content":content,
+            "locator":{"addon":AUTHORITY,"type":"series","id":"stock:shared"},"arguments":{}
+        });
+        let (status, blocked_metadata) =
+            routed_read(&hearth, &segment, fixture.clone(), kid.clone(), "metadata", metadata.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(blocked_metadata["error"], "content_not_available");
+
+        let video = json!({"content":content,"id":"stock:shared:live"});
+        let item_request = |id: &str, arguments: Value| {
+            json!({
+                "authority":AUTHORITY,"content":content,"video":video,
+                "locator":{"addon":AUTHORITY,"type":"series","id":id},"arguments":arguments
+            })
+        };
+        for (operation, body) in [
+            ("sources", item_request("stock:shared:live", json!({"quality":["1080p","720p"]}))),
+            ("subtitles", item_request("stock:shared:live", json!({}))),
+        ] {
+            let (status, blocked) =
+                routed_read(&hearth, &segment, fixture.clone(), kid.clone(), operation, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{operation} bypassed title policy");
+            assert_eq!(blocked["error"], "content_not_available");
+        }
+        {
+            let calls = fixture.calls.lock().unwrap();
+            assert!(!calls.iter().any(|(path, _)| path == "stream/series/stock:shared:live"));
+            assert!(!calls.iter().any(|(path, _)| path == "subtitles/series/stock:shared:live"));
+        }
+
+        let approval = json!([{"namespace":AUTHORITY,"type":"series","id":"stock:shared"}]);
+        let approved_kid = projection("en-US", Some(12), "block", approval);
+        let (status, approved_catalog) =
+            routed_read(&hearth, &segment, fixture.clone(), approved_kid.clone(), "catalog", catalog).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved_catalog["items"][0]["identity"]["id"], "stock:shared");
+
+        let (status, approved_metadata) =
+            routed_read(&hearth, &segment, fixture.clone(), approved_kid.clone(), "metadata", metadata).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved_metadata["videos"][0]["identity"]["id"], "stock:shared:live");
+
+        let (status, approved_sources) = routed_read(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            approved_kid.clone(),
+            "sources",
+            item_request("stock:shared:live", json!({"quality":["1080p","720p"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved_sources["sources"][0]["readiness"], "ready");
+        assert_eq!(approved_sources["sources"][0]["actions"], json!(["play"]));
+        assert!(approved_sources["sources"][0].get("contentRef").is_none());
+        assert_eq!(approved_sources["externalActions"][0]["kind"], "external");
+
+        let (status, approved_subtitles) = routed_read(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            approved_kid,
+            "subtitles",
+            item_request("stock:shared:live", json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(approved_subtitles["tracks"][0]["id"], "sub-es");
+
+        let calls = fixture.calls.lock().unwrap();
+        assert!(calls.iter().any(|(path, _)| path == "meta/series/stock:shared"));
+        assert!(calls.iter().any(|(path, _)| path == "stream/series/stock:shared:live"));
+        assert!(calls.iter().any(|(path, _)| path == "subtitles/series/stock:shared:live"));
+    }
+
+    #[tokio::test]
+    async fn routed_public_read_cannot_promote_body_or_headers_into_projection_authority() {
+        let (hearth, segment) = routed_fixture_hearth();
+        let body = json!({"projectionContext":projection("en-US", None, "allow", json!([]))});
+        let request = Request::post(format!("/den/{segment}/read/addons"))
+            .header("x-den-read-resources", "1")
+            .header("x-den-client", "web")
+            .header("x-den-client-version", "411")
+            .header("x-den-library-wire", "6")
+            .header("x-den-interface-locale", "en-US")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+            .unwrap();
+        let response = crate::handle(hearth, None, false, request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["error"], "projection_context_required");
     }
 
     #[tokio::test]
