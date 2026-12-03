@@ -20,6 +20,7 @@ use crate::{playback, wanted, Body, Hearth};
 
 const MAX_COMMAND: usize = 256 << 10;
 const MAX_CUTOVER: usize = 64 << 20;
+const MAX_TARGET_REF: usize = 512;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MINIMUM_CLIENT_GENERATION: u64 = 1;
 
@@ -36,7 +37,11 @@ struct State {
     migration_receipts: Vec<Value>,
     commands: HashMap<String, StoredCommand>,
     execution: HashMap<String, Execution>,
+    content_associations: HashMap<String, ContentAssociation>,
+    scheduler_cursor: Option<String>,
     playback_owners: HashMap<String, Vec<String>>,
+    season_catalogs: HashMap<String, SeasonCatalog>,
+    season_catalog_replays: HashMap<String, StoredCatalogUpdate>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -61,8 +66,40 @@ struct Execution {
     running: bool,
     #[serde(default)]
     adoption: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operation_id: Option<String>,
     #[serde(default)]
     retry_at: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContentAssociation {
+    config: String,
+    imdb: String,
+    season: Option<u32>,
+    episode: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonCatalog {
+    revision: String,
+    config: String,
+    episodes: Vec<SeasonEpisode>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonEpisode {
+    target_ref: String,
+    availability: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredCatalogUpdate {
+    payload: Value,
+    result: Value,
 }
 
 pub struct Jobs {
@@ -77,6 +114,33 @@ impl Jobs {
         // reconciliation pass with the same identity instead of being stranded by a transient running bit.
         for execution in state.execution.values_mut() {
             execution.running = false;
+        }
+        // Neutral playback sessions are process-local and intentionally start empty. Their durable job ownership
+        // cannot be recovered after a restart, so retaining it would leave a request impossible to cancel.
+        let lost_playback_jobs: Vec<String> = state
+            .playback_owners
+            .iter()
+            .filter(|(_, owners)| !owners.is_empty())
+            .map(|(job_id, _)| job_id.clone())
+            .collect();
+        state.playback_owners.clear();
+        let orphaned: Vec<String> = state
+            .jobs
+            .iter()
+            .filter_map(|job| {
+                let job_id = job["jobId"].as_str()?;
+                let references: Vec<&Value> =
+                    state.references.iter().filter(|reference| reference["jobId"] == job_id).collect();
+                let cancelled_request = !references.is_empty()
+                    && references.iter().all(|reference| reference["status"] == "cancelled");
+                let lost_playback_only = references.is_empty()
+                    && lost_playback_jobs.iter().any(|lost_job_id| lost_job_id == job_id);
+                (cancelled_request || lost_playback_only).then(|| job_id.to_owned())
+            })
+            .collect();
+        let reconciled_at = now_ms();
+        for job_id in orphaned {
+            cancel_if_unowned(&mut state, &job_id, reconciled_at);
         }
         Self { state: Mutex::new(state), file }
     }
@@ -140,6 +204,7 @@ impl Jobs {
                 cancel_pending: false,
                 running: false,
                 adoption: false,
+                operation_id: Some(format!("job:{job_id}:attempt:1")),
                 retry_at: 0,
             },
         );
@@ -155,6 +220,34 @@ impl Jobs {
             .find(|job| job["jobId"] == job_id)
             .and_then(|job| job["state"].as_str())
             .map(str::to_owned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cancel_for_test(&self, job_id: &str, now: i64) {
+        let mut state = self.lock().clone();
+        let request_ids: Vec<String> = state
+            .references
+            .iter_mut()
+            .filter(|reference| reference["jobId"] == job_id && reference["status"] == "active")
+            .filter_map(|reference| {
+                reference["status"] = json!("cancelled");
+                reference["requestId"].as_str().map(str::to_owned)
+            })
+            .collect();
+        for request_id in request_ids {
+            if let Some(request) =
+                state.requests.iter_mut().find(|request| request["requestId"] == request_id)
+            {
+                request["status"] = json!("cancelled");
+            }
+        }
+        cancel_if_unowned(&mut state, job_id, now);
+        self.commit(state).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_execution_for_test(&self, job_id: &str) -> bool {
+        self.lock().execution.contains_key(job_id)
     }
 
     fn commit(&self, candidate: State) -> Result<(), ()> {
@@ -187,9 +280,7 @@ impl Jobs {
             return None;
         }
         let target_kind = if content.1.is_some() { "episode" } else { "film" };
-        let existing = state.jobs.iter().position(|job| {
-            job["target"] == json!({"kind":target_kind,"ref":content_ref}) && job["state"] != "cancelled"
-        });
+        let existing = reusable_job(&state, target_kind, content_ref, config, content);
         let job_id = if let Some(index) = existing {
             let job_id = state.jobs[index]["jobId"].as_str()?.to_owned();
             if let Some(execution) = state.execution.get_mut(&job_id) {
@@ -214,17 +305,21 @@ impl Jobs {
 
     pub fn settle_playback(&self, job_id: &str, outcome: &str, now: i64) {
         let mut state = self.lock().clone();
-        let Some(job) = state.jobs.iter_mut().find(|job| job["jobId"] == job_id) else { return };
+        let Some(index) = state.jobs.iter().position(|job| job["jobId"] == job_id) else { return };
         if let Some(execution) = state.execution.get_mut(job_id) {
             execution.running = false;
         }
+        if state.jobs[index]["state"] == "completed" && outcome != "completed" {
+            let _ = self.commit(state);
+            return;
+        }
         match outcome {
             "completed" => {
-                set_job_state(job, "completed", now);
+                set_job_state(&mut state.jobs[index], "completed", now);
                 complete_references(&mut state, job_id);
             }
-            "failed" => set_job_state(job, "failed", now),
-            _ => set_job_state(job, "active", now),
+            "failed" => set_job_state(&mut state.jobs[index], "failed", now),
+            _ => set_job_state(&mut state.jobs[index], "active", now),
         }
         let _ = self.commit(state);
     }
@@ -307,8 +402,71 @@ fn execution(
         cancel_pending: false,
         running: false,
         adoption: false,
+        operation_id: None,
         retry_at: 0,
     }
+}
+
+fn reusable_job(
+    state: &State,
+    target_kind: &str,
+    target_ref: &str,
+    config: &str,
+    content: &(String, Option<i64>, Option<i64>),
+) -> Option<usize> {
+    state
+        .jobs
+        .iter()
+        .position(|job| {
+            job["target"] == json!({"kind":target_kind,"ref":target_ref}) && job["state"] != "cancelled"
+        })
+        .or_else(|| {
+            state
+                .jobs
+                .iter()
+                .position(|job| reusable_job_matches(state, job, target_kind, target_ref, config, content))
+        })
+}
+
+fn reusable_job_matches(
+    state: &State,
+    job: &Value,
+    target_kind: &str,
+    target_ref: &str,
+    config: &str,
+    content: &(String, Option<i64>, Option<i64>),
+) -> bool {
+    job["state"] != "cancelled" && job_matches_content(state, job, target_kind, target_ref, config, content)
+}
+
+fn job_matches_content(
+    state: &State,
+    job: &Value,
+    target_kind: &str,
+    target_ref: &str,
+    config: &str,
+    content: &(String, Option<i64>, Option<i64>),
+) -> bool {
+    if job["target"]["kind"] != target_kind {
+        return false;
+    }
+    if job["target"]["ref"] == target_ref {
+        return true;
+    }
+    let Some(job_id) = job["jobId"].as_str() else { return false };
+    let season = content.1.and_then(|value| u32::try_from(value).ok());
+    let episode = content.2.and_then(|value| u32::try_from(value).ok());
+    state.content_associations.get(job_id).is_some_and(|association| {
+        association.config == config
+            && association.imdb == content.0
+            && association.season == season
+            && association.episode == episode
+    }) || state.execution.get(job_id).is_some_and(|execution| {
+        execution.config == config
+            && execution.item.imdb == content.0
+            && execution.item.season == season
+            && execution.item.episode == episode
+    })
 }
 
 fn opaque_id(prefix: &str) -> String {
@@ -319,6 +477,10 @@ fn opaque_id(prefix: &str) -> String {
 
 fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn valid_target_ref(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_TARGET_REF && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 fn now_ms() -> i64 {
@@ -485,11 +647,10 @@ async fn command(
     if object.get("cutoverId") != state.marker.as_ref().and_then(|marker| marker.get("cutoverId")) {
         return error(StatusCode::CONFLICT, "cutover_changed");
     }
-    let now = now_ms();
     let outcome = match object.get("type").and_then(Value::as_str) {
-        Some("start") => start_command(hearth, &mut state, config, object.get("arguments"), now),
-        Some("retry") => retry_command(&mut state, object.get("arguments"), now),
-        Some("cancel") => cancel_command(&mut state, object.get("arguments"), now),
+        Some("start") => start_command(hearth, &mut state, config, object.get("arguments")),
+        Some("retry") => retry_command(&mut state, object.get("arguments")),
+        Some("cancel") => cancel_command(&mut state, object.get("arguments")),
         _ => Err((StatusCode::BAD_REQUEST, json!({"error":"bad_command"}))),
     };
     let (status, mut result) = match outcome {
@@ -498,6 +659,9 @@ async fn command(
     };
     result["commandId"] = json!(command_id);
     result["denJobs"] = advertisement(&state);
+    if status == StatusCode::SERVICE_UNAVAILABLE && result["error"] == "season_catalog_unavailable" {
+        return json_response(status, result);
+    }
     state.commands.insert(
         command_id.to_owned(),
         StoredCommand { payload: command, status: status.as_u16(), result: result.clone() },
@@ -515,39 +679,40 @@ fn start_command(
     state: &mut State,
     config: &str,
     arguments: Option<&Value>,
-    now: i64,
 ) -> CommandResult {
     let arguments = arguments.and_then(Value::as_object).ok_or_else(bad_command)?;
     let kind = arguments.get("kind").and_then(Value::as_str).ok_or_else(bad_command)?;
     let target = arguments.get("target").and_then(Value::as_object).ok_or_else(bad_command)?;
     let target_kind = target.get("kind").and_then(Value::as_str).ok_or_else(bad_command)?;
-    let target_ref =
-        target.get("ref").and_then(Value::as_str).filter(|value| valid_id(value)).ok_or_else(bad_command)?;
+    let target_ref = target
+        .get("ref")
+        .and_then(Value::as_str)
+        .filter(|value| valid_target_ref(value))
+        .ok_or_else(bad_command)?;
     if kind != target_kind || !matches!(kind, "film" | "episode" | "season") {
         return Err(bad_command());
     }
-    let children: Vec<(String, String)> = if kind == "season" {
-        arguments
-            .get("episodes")
-            .and_then(Value::as_array)
-            .map(|episodes| {
-                episodes
-                    .iter()
-                    .filter_map(|episode| {
-                        let target = episode.as_object()?;
-                        if target.get("kind")?.as_str()? != "episode" {
-                            return None;
-                        }
-                        Some(("episode".to_owned(), target.get("ref")?.as_str()?.to_owned()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    let requested_at = command_time(arguments.get("requestedAt"))?;
+    let children: Vec<(String, String, String)> = if kind == "season" {
+        let catalog =
+            state.season_catalogs.get(target_ref).filter(|catalog| catalog.config == config).ok_or_else(
+                || {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error":"season_catalog_unavailable","retryable":true}),
+                    )
+                },
+            )?;
+        catalog
+            .episodes
+            .iter()
+            .map(|episode| ("episode".to_owned(), episode.target_ref.clone(), episode.availability.clone()))
+            .collect()
     } else {
-        vec![(kind.to_owned(), target_ref.to_owned())]
+        vec![(kind.to_owned(), target_ref.to_owned(), "executable".to_owned())]
     };
     let mut opened = Vec::new();
-    for (child_kind, child_ref) in &children {
+    for (child_kind, child_ref, _) in &children {
         let content = hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, child_ref));
         let valid_kind = content.as_ref().is_some_and(|(_, season, episode)| {
             (*child_kind == "film" && season.is_none() && episode.is_none())
@@ -561,34 +726,55 @@ fn start_command(
     let request_id = opaque_id("req");
     state.requests.push(json!({
         "requestId":request_id,"kind":kind,"target":{"kind":kind,"ref":target_ref},
-        "status":"active","requestedAt":now,
+        "status":"active","requestedAt":requested_at,
     }));
     let mut reference_ids = Vec::new();
     let mut job_ids = Vec::new();
-    for ((child_kind, child_ref), content) in children.into_iter().zip(opened) {
-        let existing = state.jobs.iter().position(|job| {
-            job["target"] == json!({"kind":child_kind,"ref":child_ref}) && job["state"] != "cancelled"
-        });
+    for ((child_kind, child_ref, availability), content) in children.into_iter().zip(opened) {
+        let existing = reusable_job(state, &child_kind, &child_ref, config, &content);
         let job_id = if let Some(index) = existing {
-            state.jobs[index]["jobId"].as_str().expect("stored job id").to_owned()
+            let job_id = state.jobs[index]["jobId"].as_str().expect("stored job id").to_owned();
+            if availability == "executable" && state.jobs[index]["state"] == "wanted" {
+                set_job_state(&mut state.jobs[index], "queued", requested_at);
+            }
+            state.execution.entry(job_id.clone()).or_insert_with(|| {
+                let mut execution = execution(config, &content, &child_ref, requested_at);
+                execution.operation_id = Some(format!(
+                    "job:{job_id}:attempt:{}",
+                    state.jobs[index]["attempt"].as_u64().unwrap_or(1)
+                ));
+                execution
+            });
+            job_id
         } else {
             let id = opaque_id("job");
-            state.jobs.push(job_record(&id, &child_kind, &child_ref, "queued", 1, now));
-            state.execution.insert(id.clone(), execution(config, &content, &child_ref, now));
+            let job_state = if availability == "wanted" { "wanted" } else { "queued" };
+            state.jobs.push(job_record(&id, &child_kind, &child_ref, job_state, 1, requested_at));
+            let mut execution = execution(config, &content, &child_ref, requested_at);
+            execution.operation_id = Some(format!("job:{id}:attempt:1"));
+            state.execution.insert(id.clone(), execution);
             id
         };
         let reference_id = opaque_id("ref");
+        let reference_status =
+            if state.jobs.iter().any(|job| job["jobId"] == job_id && job["state"] == "completed") {
+                "completed"
+            } else {
+                "active"
+            };
         state.references.push(json!({
-            "referenceId":reference_id,"requestId":request_id,"jobId":job_id,"status":"active",
+            "referenceId":reference_id,"requestId":request_id,"jobId":job_id,"status":reference_status,
         }));
         reference_ids.push(Value::String(reference_id));
         job_ids.push(Value::String(job_id));
     }
+    refresh_request_status(state, &request_id);
     Ok(json!({"requestId":request_id,"referenceIds":reference_ids,"jobIds":job_ids}))
 }
 
-fn retry_command(state: &mut State, arguments: Option<&Value>, now: i64) -> CommandResult {
+fn retry_command(state: &mut State, arguments: Option<&Value>) -> CommandResult {
     let arguments = arguments.and_then(Value::as_object).ok_or_else(bad_command)?;
+    let now = command_time(arguments.get("at"))?;
     let job_id = arguments.get("jobId").and_then(Value::as_str).ok_or_else(bad_command)?;
     let reference_id = arguments.get("referenceId").and_then(Value::as_str).ok_or_else(bad_command)?;
     if !state.references.iter().any(|reference| {
@@ -610,22 +796,26 @@ fn retry_command(state: &mut State, arguments: Option<&Value>, now: i64) -> Comm
     job["actions"] = actions("queued");
     job["updatedAt"] = json!(now);
     job.as_object_mut().expect("job object").remove("progress");
+    release_work_reference(state, job_id);
     if let Some(execution) = state.execution.get_mut(job_id) {
         execution.source_option_id = None;
         execution.release_identity = None;
         execution.item.in_flight.clear();
+        execution.operation_id = Some(format!("job:{job_id}:attempt:{attempt}"));
     }
-    Ok(json!({"job":job,"referenceId":reference_id}))
+    Ok(json!({"jobId":job_id,"attempt":attempt}))
 }
 
-fn cancel_command(state: &mut State, arguments: Option<&Value>, now: i64) -> CommandResult {
+fn cancel_command(state: &mut State, arguments: Option<&Value>) -> CommandResult {
     let arguments = arguments.and_then(Value::as_object).ok_or_else(bad_command)?;
+    let now = command_time(arguments.get("at"))?;
     let request_id = arguments.get("requestId").and_then(Value::as_str);
     let reference_id = arguments.get("referenceId").and_then(Value::as_str);
     if request_id.is_some() == reference_id.is_some() {
         return Err(bad_command());
     }
     let mut jobs = Vec::new();
+    let mut cancelled_references = Vec::new();
     if let Some(request_id) = request_id {
         let Some(request) = state.requests.iter_mut().find(|request| request["requestId"] == request_id)
         else {
@@ -638,6 +828,9 @@ fn cancel_command(state: &mut State, arguments: Option<&Value>, now: i64) -> Com
         {
             if reference["status"] == "active" {
                 reference["status"] = json!("cancelled");
+                if let Some(reference_id) = reference["referenceId"].as_str() {
+                    cancelled_references.push(reference_id.to_owned());
+                }
                 if let Some(job) = reference["jobId"].as_str() {
                     jobs.push(job.to_owned());
                 }
@@ -651,6 +844,7 @@ fn cancel_command(state: &mut State, arguments: Option<&Value>, now: i64) -> Com
         };
         if reference["status"] == "active" {
             reference["status"] = json!("cancelled");
+            cancelled_references.push(reference_id.to_owned());
             jobs.push(reference["jobId"].as_str().unwrap_or_default().to_owned());
         }
         let request_id = reference["requestId"].as_str().unwrap_or_default().to_owned();
@@ -668,10 +862,29 @@ fn cancel_command(state: &mut State, arguments: Option<&Value>, now: i64) -> Com
             }
         }
     }
+    let mut cancelled_jobs = Vec::new();
     for job_id in &jobs {
+        let before = state
+            .jobs
+            .iter()
+            .find(|job| job["jobId"] == *job_id)
+            .and_then(|job| job["state"].as_str())
+            .map(str::to_owned);
         cancel_if_unowned(state, job_id, now);
+        if before.as_deref() != Some("cancelled")
+            && state.jobs.iter().any(|job| job["jobId"] == *job_id && job["state"] == "cancelled")
+        {
+            cancelled_jobs.push(job_id.clone());
+        }
     }
-    Ok(json!({"requestId":request_id,"referenceId":reference_id,"jobIds":jobs}))
+    Ok(json!({"cancelledReferenceIds":cancelled_references,"cancelledJobIds":cancelled_jobs}))
+}
+
+fn command_time(value: Option<&Value>) -> Result<i64, (StatusCode, Value)> {
+    value
+        .and_then(Value::as_i64)
+        .filter(|value| (0..=9_007_199_254_740_991).contains(value))
+        .ok_or_else(bad_command)
 }
 
 fn cancel_if_unowned(state: &mut State, job_id: &str, now: i64) {
@@ -691,37 +904,51 @@ fn cancel_if_unowned(state: &mut State, job_id: &str, now: i64) {
     job["actions"] = json!([]);
     job["updatedAt"] = json!(now);
     job.as_object_mut().expect("job object").remove("progress");
-    if state
-        .work_references
-        .iter()
-        .any(|reference| reference["jobId"] == job_id && reference["status"] == "active")
-    {
-        if let Ok(released) = den_sync::hearth_jobs_release(&json!({
-            "jobId":job_id,"workReferences":state.work_references,
-        })) {
-            state.work_references = released["workReferences"].as_array().cloned().unwrap_or_default();
-            if released["result"]["cancelProviderWork"] == true {
-                let work_id = state
-                    .work_references
-                    .iter()
-                    .find(|reference| reference["jobId"] == job_id)
-                    .and_then(|reference| reference["workId"].as_str())
-                    .map(str::to_owned);
-                if let Some(work_id) = work_id {
-                    if let Some(work) = state.works.iter_mut().find(|work| work["workId"] == work_id) {
-                        work["state"] = json!("cancelled");
-                    }
-                }
-                if let Some(execution) = state.execution.get_mut(job_id) {
-                    execution.cancel_pending = true;
-                }
-            } else {
-                state.execution.remove(job_id);
+    if let Some(execution) = state.execution.get(job_id) {
+        state.content_associations.insert(
+            job_id.to_owned(),
+            ContentAssociation {
+                config: execution.config.clone(),
+                imdb: execution.item.imdb.clone(),
+                season: execution.item.season,
+                episode: execution.item.episode,
+            },
+        );
+    }
+    if let Some(cancel_provider_work) = release_work_reference(state, job_id) {
+        if cancel_provider_work {
+            if let Some(execution) = state.execution.get_mut(job_id) {
+                execution.cancel_pending = true;
             }
+        } else {
+            state.execution.remove(job_id);
         }
     } else if let Some(execution) = state.execution.get_mut(job_id) {
         execution.cancel_pending = true;
     }
+}
+
+/// Release this job's selected provider work without discarding the job's durable wanted intent. The caller
+/// decides whether the last-owner result means a provider cancellation is still necessary.
+fn release_work_reference(state: &mut State, job_id: &str) -> Option<bool> {
+    let work_id = state
+        .work_references
+        .iter()
+        .find(|reference| reference["jobId"] == job_id && reference["status"] == "active")?["workId"]
+        .as_str()?
+        .to_owned();
+    let released = den_sync::hearth_jobs_release(&json!({
+        "jobId":job_id,"workReferences":state.work_references,
+    }))
+    .ok()?;
+    state.work_references = released["workReferences"].as_array().cloned().unwrap_or_default();
+    let cancel_provider_work = released["result"]["cancelProviderWork"] == true;
+    if cancel_provider_work {
+        if let Some(work) = state.works.iter_mut().find(|work| work["workId"] == work_id) {
+            work["state"] = json!("cancelled");
+        }
+    }
+    Some(cancel_provider_work)
 }
 
 fn bad_command() -> (StatusCode, Value) {
@@ -784,10 +1011,241 @@ where
         Ok(value) => value,
         Err((status, code)) => return error(status, code),
     };
+    if action == "commit"
+        && state.execution.values().any(|execution| {
+            hearth.den.open(&execution.config).ok().is_none_or(|install| !install.members.contains(&"scout"))
+        })
+    {
+        return error(StatusCode::BAD_REQUEST, "bad_provider_handoff");
+    }
     if hearth.jobs.commit(state).is_err() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "jobs_not_durable");
     }
     json_response(StatusCode::OK, value)
+}
+
+/// Trusted household control registers the ordered episode knowledge that a contract-only season command reads.
+/// The public command can therefore remain exactly hearth-jobs-v1 while later catalog revisions expand only
+/// requests whose original kind was `season`.
+pub async fn season_catalog<B>(hearth: &Arc<Hearth>, req: Request<B>) -> Response<Body>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, request_body) = req.into_parts();
+    let owner = parts.headers.get("x-den-owner").and_then(|value| value.to_str().ok());
+    if !playback::trusted_edge(hearth, &parts) || !owner.is_some_and(den_remux::is_grant_owner) {
+        return den_http::not_found();
+    }
+    if parts.method != Method::POST || !json_content_type(&parts.headers) {
+        return error(StatusCode::BAD_REQUEST, "bad_season_catalog");
+    }
+    let Some(bytes) = body(request_body, MAX_COMMAND).await else {
+        return error(StatusCode::BAD_REQUEST, "bad_season_catalog");
+    };
+    let Ok(input) = serde_json::from_slice::<Value>(&bytes) else {
+        return error(StatusCode::BAD_REQUEST, "bad_season_catalog");
+    };
+    let mut state = hearth.jobs.lock().clone();
+    let response = apply_season_catalog(&mut state, &input, |config, target| {
+        hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, target))
+    });
+    let value = match response {
+        Ok(value) => value,
+        Err((status, code)) => return error(status, code),
+    };
+    if hearth.jobs.commit(state).is_err() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "jobs_not_durable");
+    }
+    json_response(StatusCode::OK, value)
+}
+
+fn apply_season_catalog<F>(
+    state: &mut State,
+    input: &Value,
+    mut open: F,
+) -> Result<Value, (StatusCode, &'static str)>
+where
+    F: FnMut(&str, &str) -> Option<(String, Option<i64>, Option<i64>)>,
+{
+    let object = input.as_object().ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    let exact = ["target", "revision", "previousRevision", "config", "episodes", "at"];
+    if object.len() != exact.len() || exact.iter().any(|key| !object.contains_key(*key)) {
+        return Err((StatusCode::BAD_REQUEST, "bad_season_catalog"));
+    }
+    let target = object["target"].as_object().ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    if target.len() != 2 || target["kind"] != "season" {
+        return Err((StatusCode::BAD_REQUEST, "bad_season_catalog"));
+    }
+    let target_ref = target["ref"]
+        .as_str()
+        .filter(|value| valid_target_ref(value))
+        .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    let revision = object["revision"]
+        .as_str()
+        .filter(|value| valid_id(value))
+        .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    let previous = match &object["previousRevision"] {
+        Value::Null => None,
+        Value::String(value) if valid_id(value) => Some(value.as_str()),
+        _ => return Err((StatusCode::BAD_REQUEST, "bad_season_catalog")),
+    };
+    let config = object["config"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    let at = object["at"]
+        .as_i64()
+        .filter(|value| (0..=9_007_199_254_740_991).contains(value))
+        .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    let replay_key = format!("{target_ref}\n{revision}");
+    if let Some(stored) = state.season_catalog_replays.get(&replay_key) {
+        return if stored.payload == *input {
+            Ok(stored.result.clone())
+        } else {
+            Err((StatusCode::CONFLICT, "season_catalog_revision_conflict"))
+        };
+    }
+    let current = state.season_catalogs.get(target_ref).map(|catalog| catalog.revision.as_str());
+    if current != previous {
+        return Err((StatusCode::CONFLICT, "season_catalog_changed"));
+    }
+    let episodes = object["episodes"].as_array().ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+    if episodes.is_empty() || episodes.len() > wanted::MAX_ITEMS {
+        return Err((StatusCode::BAD_REQUEST, "bad_season_catalog"));
+    }
+    let mut catalog_episodes = Vec::with_capacity(episodes.len());
+    let mut opened = HashMap::new();
+    for episode in episodes {
+        let episode = episode.as_object().ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+        if episode.len() != 2 || !episode.contains_key("target") || !episode.contains_key("availability") {
+            return Err((StatusCode::BAD_REQUEST, "bad_season_catalog"));
+        }
+        let episode_target = episode["target"]
+            .as_object()
+            .filter(|target| target.len() == 2 && target["kind"] == "episode")
+            .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+        let episode_ref = episode_target["ref"]
+            .as_str()
+            .filter(|value| valid_target_ref(value))
+            .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+        let availability = episode["availability"]
+            .as_str()
+            .filter(|value| matches!(*value, "executable" | "wanted"))
+            .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+        if opened.contains_key(episode_ref) {
+            return Err((StatusCode::BAD_REQUEST, "bad_season_catalog"));
+        }
+        let content = open(config, episode_ref)
+            .filter(|(_, season, episode)| season.is_some() && episode.is_some())
+            .ok_or((StatusCode::BAD_REQUEST, "bad_season_catalog"))?;
+        opened.insert(episode_ref.to_owned(), content);
+        catalog_episodes.push(SeasonEpisode {
+            target_ref: episode_ref.to_owned(),
+            availability: availability.to_owned(),
+        });
+    }
+    state.season_catalogs.insert(
+        target_ref.to_owned(),
+        SeasonCatalog {
+            revision: revision.to_owned(),
+            config: config.to_owned(),
+            episodes: catalog_episodes.clone(),
+        },
+    );
+
+    let request_ids: Vec<String> = state
+        .requests
+        .iter()
+        .filter(|request| {
+            request["kind"] == "season"
+                && request["target"] == json!({"kind":"season","ref":target_ref})
+                && request["status"] != "cancelled"
+        })
+        .filter_map(|request| request["requestId"].as_str().map(str::to_owned))
+        .collect();
+    let mut appended_reference_ids = Vec::new();
+    let mut appended_job_ids = Vec::new();
+    for request_id in request_ids {
+        let appended = expand_season_request(state, &request_id, config, &catalog_episodes, &opened, at);
+        appended_reference_ids.extend(appended.0);
+        appended_job_ids.extend(appended.1);
+    }
+    let result = json!({
+        "target":{"kind":"season","ref":target_ref},
+        "revision":revision,
+        "appendedReferenceIds":appended_reference_ids,
+        "appendedJobIds":appended_job_ids,
+    });
+    state
+        .season_catalog_replays
+        .insert(replay_key, StoredCatalogUpdate { payload: input.clone(), result: result.clone() });
+    Ok(result)
+}
+
+fn expand_season_request(
+    state: &mut State,
+    request_id: &str,
+    config: &str,
+    episodes: &[SeasonEpisode],
+    opened: &HashMap<String, (String, Option<i64>, Option<i64>)>,
+    at: i64,
+) -> (Vec<String>, Vec<String>) {
+    let mut reference_ids = Vec::new();
+    let mut job_ids = Vec::new();
+    for episode in episodes {
+        let Some(content) = opened.get(&episode.target_ref) else { continue };
+        let already_referenced = state
+            .references
+            .iter()
+            .filter(|reference| reference["requestId"] == request_id)
+            .filter_map(|reference| {
+                let job_id = reference["jobId"].as_str()?;
+                state.jobs.iter().find(|job| job["jobId"] == job_id)
+            })
+            .any(|job| job_matches_content(state, job, "episode", &episode.target_ref, config, content));
+        if already_referenced {
+            continue;
+        }
+        let existing = reusable_job(state, "episode", &episode.target_ref, config, content);
+        let job_id = if let Some(index) = existing {
+            let job_id = state.jobs[index]["jobId"].as_str().expect("stored job id").to_owned();
+            if episode.availability == "executable" && state.jobs[index]["state"] == "wanted" {
+                set_job_state(&mut state.jobs[index], "queued", at);
+            }
+            if !state.execution.contains_key(&job_id) {
+                let mut run = execution(config, content, &episode.target_ref, at);
+                let attempt = state.jobs[index]["attempt"].as_u64().unwrap_or(1);
+                run.operation_id = Some(format!("job:{job_id}:attempt:{attempt}"));
+                state.execution.insert(job_id.clone(), run);
+            }
+            job_id
+        } else {
+            let job_id = opaque_id("job");
+            let job_state = if episode.availability == "wanted" { "wanted" } else { "queued" };
+            state.jobs.push(job_record(&job_id, "episode", &episode.target_ref, job_state, 1, at));
+            let mut run = execution(config, content, &episode.target_ref, at);
+            run.operation_id = Some(format!("job:{job_id}:attempt:1"));
+            state.execution.insert(job_id.clone(), run);
+            job_id
+        };
+        let reference_id = opaque_id("ref");
+        let reference_status =
+            if state.jobs.iter().any(|job| job["jobId"] == job_id && job["state"] == "completed") {
+                "completed"
+            } else {
+                "active"
+            };
+        state.references.push(json!({
+            "referenceId":reference_id,"requestId":request_id,"jobId":job_id,"status":reference_status,
+        }));
+        reference_ids.push(reference_id);
+        job_ids.push(job_id);
+    }
+    if !reference_ids.is_empty() {
+        refresh_request_status(state, request_id);
+    }
+    (reference_ids, job_ids)
 }
 
 fn begin_cutover(state: &mut State, input: &Value) -> Result<Value, (StatusCode, &'static str)> {
@@ -865,15 +1323,17 @@ fn commit_cutover(
         "legacy_fence_not_acknowledged" => (StatusCode::CONFLICT, "legacy_fence_not_acknowledged"),
         _ => (StatusCode::BAD_REQUEST, "bad_conversion"),
     })?;
-    state.marker = Some(converted["marker"].clone());
-    state.requests = array(&converted, "requests")?;
-    state.references = array(&converted, "references")?;
-    state.jobs = array(&converted, "jobs")?;
-    state.works = array(&converted, "works")?;
-    state.work_references = array(&converted, "workReferences")?;
-    state.adoptions = array(&converted, "adoptions")?;
-    state.migration_receipts = array(&converted, "migrationReceipts")?;
-    install_migration_execution(state, input);
+    let mut candidate = state.clone();
+    candidate.marker = Some(converted["marker"].clone());
+    candidate.requests = array(&converted, "requests")?;
+    candidate.references = array(&converted, "references")?;
+    candidate.jobs = array(&converted, "jobs")?;
+    candidate.works = array(&converted, "works")?;
+    candidate.work_references = array(&converted, "workReferences")?;
+    candidate.adoptions = array(&converted, "adoptions")?;
+    candidate.migration_receipts = array(&converted, "migrationReceipts")?;
+    install_migration_execution(&mut candidate, input)?;
+    *state = candidate;
     Ok(json!({"marker":state.marker,"migrationReceipts":state.migration_receipts}))
 }
 
@@ -881,46 +1341,157 @@ fn array(value: &Value, key: &str) -> Result<Vec<Value>, (StatusCode, &'static s
     value[key].as_array().cloned().ok_or((StatusCode::BAD_REQUEST, "bad_conversion"))
 }
 
-/// Optional private execution hints accompany the exact frozen snapshot. They are never passed to Core or exposed
-/// in migration receipts. Each hint names an existing legacy row and carries the old durable `/wanted` search
-/// input, which has no temporary URL or provider polling state.
-fn install_migration_execution(state: &mut State, input: &Value) {
-    let Some(hints) = input["wantedItems"].as_array() else { return };
-    for hint in hints {
-        let (Some(source), Some(config), Ok(item)) = (
-            hint["sourceName"].as_str(),
-            hint["config"].as_str(),
-            serde_json::from_value::<wanted::Item>(hint["item"].clone()),
-        ) else {
+/// The trusted handoff supplies the private install capability and the provider's stable search coordinates. Every
+/// classification, work join and operation id is rebuilt from Core's converted receipt plus the exact frozen row;
+/// the handoff item must name that same row and target. Every live converted job must have one handoff before
+/// activation.
+fn install_migration_execution(state: &mut State, input: &Value) -> Result<(), (StatusCode, &'static str)> {
+    let handoffs =
+        input["providerHandoffs"].as_array().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+    let mut handoffs_by_source = HashMap::new();
+    for handoff in handoffs {
+        let object = handoff.as_object().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        if object.len() != 3
+            || !object.contains_key("sourceName")
+            || !object.contains_key("config")
+            || !object.contains_key("item")
+        {
+            return Err((StatusCode::BAD_REQUEST, "bad_provider_handoff"));
+        }
+        let source = object["sourceName"]
+            .as_str()
+            .filter(|value| valid_id(value))
+            .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        let config = object["config"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        let item = serde_json::from_value::<wanted::Item>(object["item"].clone())
+            .map_err(|_| (StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        if handoffs_by_source.insert(source.to_owned(), (config.to_owned(), item)).is_some() {
+            return Err((StatusCode::BAD_REQUEST, "bad_provider_handoff"));
+        }
+    }
+    let rows = input["legacyRows"].as_array().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+    let activated_at =
+        input["activatedAt"].as_i64().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+    for receipt in state.migration_receipts.clone() {
+        let classification = receipt["classification"].as_str().unwrap_or_default();
+        if !matches!(classification, "queued" | "active" | "wanted") {
             continue;
-        };
-        let Some(job_id) = state
-            .migration_receipts
+        }
+        let source =
+            receipt["sourceName"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        let (config, item) =
+            handoffs_by_source.remove(source).ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        let row = rows
             .iter()
-            .find(|receipt| receipt["sourceName"] == source)
-            .and_then(|receipt| receipt["jobId"].as_str())
-            .map(str::to_owned)
-        else {
-            continue;
+            .find(|row| row["name"] == source)
+            .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+        let mut item = migration_item(row, item, activated_at)?;
+        let release_identity = if matches!(classification, "queued" | "active") {
+            Some(migration_release_identity(row)?)
+        } else {
+            None
         };
-        let adoption = state
-            .migration_receipts
-            .iter()
-            .any(|receipt| receipt["sourceName"] == source && !receipt["adoptionId"].is_null());
+        if let Some(identity) = &release_identity {
+            item.in_flight = vec![identity.clone()];
+        }
+        let job_id =
+            receipt["jobId"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?.to_owned();
+        let adoption = classification == "active";
+        let operation_id = if adoption {
+            let work_id =
+                receipt["workId"].as_str().ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+            state
+                .adoptions
+                .iter()
+                .find(|adoption| adoption["workId"] == work_id)
+                .and_then(|adoption| adoption["operationId"].as_str())
+                .map(str::to_owned)
+                .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?
+        } else if let Some(work_id) = receipt["workId"].as_str() {
+            format!("start:{work_id}")
+        } else {
+            format!("job:{job_id}:attempt:1")
+        };
         state.execution.insert(
             job_id,
             Execution {
-                config: config.to_owned(),
+                config,
                 item,
                 source_option_id: None,
-                release_identity: None,
+                release_identity,
                 cancel_pending: false,
                 running: false,
                 adoption,
+                operation_id: Some(operation_id),
                 retry_at: 0,
             },
         );
     }
+    if !handoffs_by_source.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "bad_provider_handoff"));
+    }
+    Ok(())
+}
+
+fn migration_stamped<'a>(row: &'a Value, name: &str) -> Option<&'a Value> {
+    row["values"][name]["value"].as_object()?.values().next()
+}
+
+fn migration_item(
+    row: &Value,
+    mut item: wanted::Item,
+    activated_at: i64,
+) -> Result<wanted::Item, (StatusCode, &'static str)> {
+    let source = row["name"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("download:"))
+        .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+    let title = migration_stamped(row, "title")
+        .and_then(Value::as_str)
+        .and_then(|title| serde_json::from_str::<Value>(title).ok())
+        .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+    let parts: Vec<&str> = source.split(':').collect();
+    let (season, episode) = match parts.as_slice() {
+        ["movie", _, "-1", "-1"] => (None, None),
+        ["tv", _, season, episode] => (
+            Some(season.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad_provider_handoff"))?),
+            Some(episode.parse().map_err(|_| (StatusCode::BAD_REQUEST, "bad_provider_handoff"))?),
+        ),
+        _ => return Err((StatusCode::BAD_REQUEST, "bad_provider_handoff")),
+    };
+    let expected_media_type = if season.is_some() { "tv" } else { "movie" };
+    if item.key != source
+        || item.season != season
+        || item.episode != episode
+        || title["mediaType"] != expected_media_type
+        || (season.is_some()
+            && (title["season"].as_u64() != season.map(u64::from)
+                || title["episode"].as_u64() != episode.map(u64::from)))
+    {
+        return Err((StatusCode::BAD_REQUEST, "bad_provider_handoff"));
+    }
+    let queued_at = migration_stamped(row, "queuedAt")
+        .and_then(Value::as_i64)
+        .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))?;
+    item.air_date = title["airDate"].as_i64().or(item.air_date);
+    item.tried.clear();
+    item.retries = 0;
+    item.since = activated_at;
+    item.queued_at = Some(queued_at);
+    item.in_flight.clear();
+    item.valid().then_some(item).ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))
+}
+
+fn migration_release_identity(row: &Value) -> Result<String, (StatusCode, &'static str)> {
+    migration_stamped(row, "release")
+        .and_then(Value::as_str)
+        .and_then(|release| serde_json::from_str::<Value>(release).ok())
+        .and_then(|release| release["identity"].as_str().map(str::to_owned))
+        .filter(|identity| !identity.is_empty())
+        .ok_or((StatusCode::BAD_REQUEST, "bad_provider_handoff"))
 }
 
 /// One bounded scheduler pass. Work is reserved durably before any provider call, and every outcome commits before
@@ -933,7 +1504,13 @@ pub async fn tick(hearth: &Arc<Hearth>, now: i64) {
     let selected = {
         let mut state = hearth.jobs.lock().clone();
         let mut selected = None;
-        for job in &state.jobs {
+        let start = state
+            .scheduler_cursor
+            .as_deref()
+            .and_then(|cursor| state.jobs.iter().position(|job| job["jobId"] == cursor))
+            .map_or(0, |index| (index + 1) % state.jobs.len().max(1));
+        for offset in 0..state.jobs.len() {
+            let job = &state.jobs[(start + offset) % state.jobs.len()];
             let Some(job_id) = job["jobId"].as_str() else { continue };
             let Some(execution) = state.execution.get(job_id) else { continue };
             let schedulable = match job["state"].as_str() {
@@ -946,35 +1523,47 @@ pub async fn tick(hearth: &Arc<Hearth>, now: i64) {
                 break;
             }
         }
-        if let Some(job_id) = &selected {
-            let adoption = if let Some(execution) = state.execution.get_mut(job_id) {
+        let selected = selected.map(|job_id| {
+            state.scheduler_cursor = Some(job_id.clone());
+            let adoption = if let Some(execution) = state.execution.get_mut(&job_id) {
                 execution.running = true;
                 execution.adoption
             } else {
                 false
             };
-            if adoption {
-                if let Some(work_id) = state
+            let adoption_run = if adoption {
+                state
                     .work_references
                     .iter()
-                    .find(|reference| reference["jobId"] == *job_id)
+                    .find(|reference| reference["jobId"] == job_id)
                     .and_then(|reference| reference["workId"].as_str())
-                    .map(str::to_owned)
-                {
-                    if let Some(adoption) = state
-                        .adoptions
-                        .iter_mut()
-                        .find(|adoption| adoption["workId"] == work_id && adoption["state"] != "consumed")
-                    {
-                        adoption["state"] = json!("in_flight");
-                    }
-                }
-            }
-            let _ = hearth.jobs.commit(state);
+                    .and_then(|work_id| {
+                        state.adoptions.iter_mut().find(|adoption| adoption["workId"] == work_id)
+                    })
+                    .map(|adoption| {
+                        if adoption["state"] == "consumed" {
+                            AdoptionRun::Reconcile(adoption["response"].clone())
+                        } else {
+                            adoption["state"] = json!("in_flight");
+                            AdoptionRun::Perform(
+                                adoption["operationId"].as_str().unwrap_or_default().to_owned(),
+                            )
+                        }
+                    })
+                    .unwrap_or(AdoptionRun::None)
+            } else {
+                AdoptionRun::None
+            };
+            Selected { job_id, adoption: adoption_run }
+        });
+        if selected.is_some() && hearth.jobs.commit(state).is_err() {
+            None
+        } else {
+            selected
         }
-        selected
     };
-    let Some(job_id) = selected else { return };
+    let Some(selected) = selected else { return };
+    let job_id = selected.job_id;
     let execution = hearth.jobs.lock().execution.get(&job_id).cloned();
     let Some(execution) = execution else { return };
     let outcome = if execution.cancel_pending {
@@ -996,18 +1585,62 @@ pub async fn tick(hearth: &Arc<Hearth>, now: i64) {
     } else {
         ScheduleOutcome::Search
     };
+    let mut adoption_response = None;
     let outcome = if matches!(outcome, ScheduleOutcome::Search) {
-        match wanted::start_preparation(hearth, &execution.config, &execution.item).await {
+        let operation_id = execution.operation_id.as_deref().unwrap_or(&job_id);
+        let started = if let Some(identity) = execution.release_identity.as_deref() {
+            let (operation_id, add) = match &selected.adoption {
+                AdoptionRun::Perform(operation_id) => (operation_id.as_str(), true),
+                AdoptionRun::Reconcile(response) => {
+                    adoption_response = Some(response.clone());
+                    (operation_id, false)
+                }
+                AdoptionRun::None => (operation_id, true),
+            };
+            wanted::start_converted_preparation(
+                hearth,
+                &execution.config,
+                &execution.item,
+                identity,
+                operation_id,
+                add,
+            )
+            .await
+        } else {
+            wanted::start_preparation(hearth, &execution.config, &execution.item, operation_id).await
+        };
+        match started {
             wanted::PreparationStart::Started { identity, source_option_id } => {
+                if let AdoptionRun::Perform(operation_id) = &selected.adoption {
+                    adoption_response = Some(json!({
+                        "decision":"adopted","providerOperationId":operation_id,
+                    }));
+                }
                 ScheduleOutcome::Started { identity, source_option_id }
             }
-            wanted::PreparationStart::Nothing => ScheduleOutcome::Wanted,
+            wanted::PreparationStart::Nothing => {
+                if matches!(selected.adoption, AdoptionRun::Perform(_)) {
+                    adoption_response = Some(json!({"decision":"unavailable"}));
+                }
+                ScheduleOutcome::Wanted
+            }
             wanted::PreparationStart::Unanswered => ScheduleOutcome::Unanswered,
         }
     } else {
         outcome
     };
-    settle_schedule(hearth, &job_id, outcome, now);
+    settle_schedule(hearth, &job_id, outcome, adoption_response, now);
+}
+
+struct Selected {
+    job_id: String,
+    adoption: AdoptionRun,
+}
+
+enum AdoptionRun {
+    None,
+    Perform(String),
+    Reconcile(Value),
 }
 
 enum ScheduleOutcome {
@@ -1020,8 +1653,19 @@ enum ScheduleOutcome {
     Cancelled,
 }
 
-fn settle_schedule(hearth: &Hearth, job_id: &str, outcome: ScheduleOutcome, now: i64) {
+fn settle_schedule(
+    hearth: &Hearth,
+    job_id: &str,
+    outcome: ScheduleOutcome,
+    adoption_response: Option<Value>,
+    now: i64,
+) {
     let mut state = hearth.jobs.lock().clone();
+    if matches!(&outcome, ScheduleOutcome::Wanted) {
+        // The selected release disappeared. Relinquish that work partition now, while retaining the job and
+        // its wanted retry schedule so a later release can join the correct shared partition.
+        release_work_reference(&mut state, job_id);
+    }
     let mut attach_work_identity = None;
     let Some(execution) = state.execution.get_mut(job_id) else { return };
     execution.running = false;
@@ -1039,7 +1683,7 @@ fn settle_schedule(hearth: &Hearth, job_id: &str, outcome: ScheduleOutcome, now:
             execution.source_option_id = Some(source_option_id);
             execution.item.in_flight = vec![identity];
             set_job_state(job, "active", now);
-            consume_adoption(&mut state, job_id);
+            consume_adoption(&mut state, job_id, adoption_response.as_ref());
         }
         ScheduleOutcome::Active => {
             execution.retry_at = now.saturating_add(15_000);
@@ -1048,14 +1692,20 @@ fn settle_schedule(hearth: &Hearth, job_id: &str, outcome: ScheduleOutcome, now:
         ScheduleOutcome::Completed => {
             set_job_state(job, "completed", now);
             complete_references(&mut state, job_id);
-            consume_adoption(&mut state, job_id);
+            consume_adoption(&mut state, job_id, adoption_response.as_ref());
         }
         ScheduleOutcome::Wanted => {
             execution.retry_at = 0;
             execution.item.retries += 1;
             execution.item.since = now;
+            execution.source_option_id = None;
+            execution.release_identity = None;
+            execution.adoption = false;
+            let attempt = job["attempt"].as_u64().unwrap_or(1);
+            execution.operation_id =
+                Some(format!("job:{job_id}:attempt:{attempt}:search:{}", execution.item.retries));
             set_job_state(job, "wanted", now);
-            consume_adoption(&mut state, job_id);
+            consume_adoption(&mut state, job_id, adoption_response.as_ref());
         }
         ScheduleOutcome::Unanswered => {
             // Keep the neutral state; the next bounded pass retries. No provider polling answer is persisted.
@@ -1132,7 +1782,24 @@ fn complete_references(state: &mut State, job_id: &str) {
     }
 }
 
-fn consume_adoption(state: &mut State, job_id: &str) {
+fn refresh_request_status(state: &mut State, request_id: &str) {
+    let status = if state
+        .references
+        .iter()
+        .any(|reference| reference["requestId"] == request_id && reference["status"] == "active")
+    {
+        "active"
+    } else {
+        "completed"
+    };
+    if let Some(request) = state.requests.iter_mut().find(|request| request["requestId"] == request_id) {
+        if request["status"] != "cancelled" {
+            request["status"] = json!(status);
+        }
+    }
+}
+
+fn consume_adoption(state: &mut State, job_id: &str, response: Option<&Value>) {
     let work = state
         .work_references
         .iter()
@@ -1141,6 +1808,9 @@ fn consume_adoption(state: &mut State, job_id: &str) {
     let Some(work) = work else { return };
     if let Some(adoption) = state.adoptions.iter_mut().find(|adoption| adoption["workId"] == work) {
         adoption["state"] = json!("consumed");
+        if let Some(response) = response {
+            adoption["response"] = response.clone();
+        }
     }
 }
 
@@ -1219,6 +1889,26 @@ mod tests {
         })
     }
 
+    fn live_row(name: &str, identity: &str) -> Value {
+        let episode = name.rsplit(':').next().unwrap();
+        json!({
+            "kind":"set","schema":2,"name":name,"values":{
+                "title":{"value":{"string":format!("{{\"episode\":{episode},\"mediaId\":1399,\"mediaType\":\"tv\",\"season\":2}}")},"at":[100,0,"device"]},
+                "queuedAt":{"value":{"int":100},"at":[100,0,"device"]},
+                "release":{"value":{"string":format!("{{\"identity\":\"{identity}\",\"label\":\"pack\",\"url\":\"/p/ticket\"}}")},"at":[100,0,"device"]}
+            }
+        })
+    }
+
+    fn provider_handoff(source_name: &str, episode: u32) -> Value {
+        let key = source_name.strip_prefix("download:").unwrap();
+        json!({
+            "sourceName":source_name,
+            "config":"config",
+            "item":{"key":key,"imdb":"tt0001399","season":2,"episode":episode,"since":0}
+        })
+    }
+
     fn begin_input() -> Value {
         json!({"action":"begin","minimumClientGeneration":1})
     }
@@ -1228,6 +1918,7 @@ mod tests {
             "action":"commit","cutoverId":cutover_id,"legacySnapshotRevision":"revision-one",
             "legacyLeaseRow":lease(),"legacyRows":[wanted_row()],"probeReceipts":[],
             "discardedStoredFields":["lease","retries"],"activatedAt":200,
+            "providerHandoffs":[provider_handoff("download:tv:1399:2:2", 2)],
         })
     }
 
@@ -1267,6 +1958,113 @@ mod tests {
         let replay = commit_cutover(&mut state, &cutover_id, &commit_input(&cutover_id)).unwrap();
         assert_eq!(replay, first);
         assert_eq!(state.jobs[0]["jobId"], job_id);
+    }
+
+    #[test]
+    fn frozen_conversion_requires_and_derives_every_live_execution_handoff() {
+        let mut state = frozen();
+        let cutover_id = state.marker.as_ref().unwrap()["cutoverId"].as_str().unwrap().to_owned();
+        let queued = live_row("download:tv:1399:2:1", "shared-pack");
+        let active = live_row("download:tv:1399:2:3", "shared-pack");
+        let wanted = wanted_row();
+        let mut input = json!({
+            "action":"commit","cutoverId":cutover_id,"legacySnapshotRevision":"revision-live",
+            "legacyLeaseRow":lease(),"legacyRows":[queued,active,wanted],
+            "probeReceipts":[{"rowName":"download:tv:1399:2:3","operationId":"probe-one","observedAt":150,"answer":{"kind":"preparing"}}],
+            "discardedStoredFields":["lease"],"activatedAt":200,
+            "providerHandoffs":[
+                provider_handoff("download:tv:1399:2:1", 1),
+                provider_handoff("download:tv:1399:2:2", 2),
+                provider_handoff("download:tv:1399:2:3", 3)
+            ]
+        });
+        let mut rejected = state.clone();
+        commit_cutover(&mut state, &cutover_id, &input).unwrap();
+        assert_eq!(state.execution.len(), 3);
+        let by_source = |source: &str| {
+            state
+                .migration_receipts
+                .iter()
+                .find(|receipt| receipt["sourceName"] == source)
+                .and_then(|receipt| receipt["jobId"].as_str())
+                .unwrap()
+        };
+        let queued = &state.execution[by_source("download:tv:1399:2:1")];
+        assert_eq!(queued.release_identity.as_deref(), Some("shared-pack"));
+        assert_eq!(queued.item.imdb, "tt0001399");
+        assert!(queued.operation_id.as_deref().is_some_and(|id| id.starts_with("start:work_")));
+        let active_job = by_source("download:tv:1399:2:3").to_owned();
+        let active = &state.execution[&active_job];
+        assert!(active.adoption);
+        let adoption = state.adoptions.first().unwrap();
+        assert_eq!(active.operation_id.as_deref(), adoption["operationId"].as_str());
+        assert!(state.execution[by_source("download:tv:1399:2:2")].release_identity.is_none());
+
+        input["providerHandoffs"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            commit_cutover(&mut rejected, &cutover_id, &input),
+            Err((StatusCode::BAD_REQUEST, "bad_provider_handoff"))
+        );
+        assert_eq!(phase(&rejected), "freezing");
+
+        adoption_recovery_round_trip(state, &active_job);
+    }
+
+    fn adoption_recovery_round_trip(mut state: State, job_id: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("jobs.json");
+        let jobs = Jobs::new(Some(file.clone()));
+        let operation = state.adoptions[0]["operationId"].clone();
+        state.adoptions[0]["state"] = json!("in_flight");
+        state.execution.get_mut(job_id).unwrap().running = true;
+        jobs.commit(state).unwrap();
+
+        let restarted = Jobs::new(Some(file.clone()));
+        let mut state = restarted.lock().clone();
+        assert_eq!(state.adoptions[0]["state"], "in_flight");
+        assert_eq!(state.adoptions[0]["operationId"], operation);
+        assert!(!state.execution[job_id].running);
+        let response = json!({"decision":"adopted","providerOperationId":"provider-pack"});
+        consume_adoption(&mut state, job_id, Some(&response));
+        restarted.commit(state).unwrap();
+
+        let replay = Jobs::new(Some(file));
+        assert_eq!(replay.lock().adoptions[0]["response"], response);
+        assert_eq!(replay.lock().adoptions[0]["state"], "consumed");
+    }
+
+    #[test]
+    fn retry_and_shared_cancel_match_the_normative_command_results() {
+        let mut state = State {
+            requests: vec![
+                json!({"requestId":"req-a","kind":"episode","target":{"kind":"episode","ref":"content-shared"},"status":"active","requestedAt":1}),
+                json!({"requestId":"req-b","kind":"episode","target":{"kind":"episode","ref":"content-shared"},"status":"active","requestedAt":2}),
+            ],
+            references: vec![
+                json!({"referenceId":"ref-a","requestId":"req-a","jobId":"job-shared","status":"active"}),
+                json!({"referenceId":"ref-b","requestId":"req-b","jobId":"job-shared","status":"active"}),
+            ],
+            jobs: vec![job_record("job-shared", "episode", "content-shared", "failed", 1, 1)],
+            execution: HashMap::from([(
+                "job-shared".into(),
+                execution("config", &("tt0000001".into(), Some(1), Some(1)), "content-shared", 1),
+            )]),
+            ..State::default()
+        };
+        assert_eq!(
+            retry_command(&mut state, Some(&json!({"jobId":"job-shared","referenceId":"ref-a","at":20}))),
+            Ok(json!({"jobId":"job-shared","attempt":2}))
+        );
+        set_job_state(&mut state.jobs[0], "active", 21);
+        assert_eq!(
+            cancel_command(&mut state, Some(&json!({"referenceId":"ref-a","at":30}))),
+            Ok(json!({"cancelledReferenceIds":["ref-a"],"cancelledJobIds":[]}))
+        );
+        assert_eq!(state.jobs[0]["state"], "active");
+        assert_eq!(
+            cancel_command(&mut state, Some(&json!({"referenceId":"ref-b","at":40}))),
+            Ok(json!({"cancelledReferenceIds":["ref-b"],"cancelledJobIds":["job-shared"]}))
+        );
     }
 
     #[tokio::test]
@@ -1318,6 +2116,52 @@ mod tests {
     }
 
     #[test]
+    fn changing_release_rebinds_shared_work_before_cancellation() {
+        let mut first = execution("config", &("tt1".into(), Some(1), Some(1)), "content-one", 1);
+        first.release_identity = Some("release-a".into());
+        let mut second = execution("config", &("tt1".into(), Some(1), Some(2)), "content-two", 1);
+        second.release_identity = Some("release-b".into());
+        let mut state = State {
+            marker: Some(json!({"phase":"active"})),
+            jobs: vec![
+                job_record("job-one", "episode", "content-one", "active", 1, 1),
+                job_record("job-two", "episode", "content-two", "active", 1, 1),
+            ],
+            works: vec![
+                json!({"workId":"work-a","state":"active"}),
+                json!({"workId":"work-b","state":"active"}),
+            ],
+            work_references: vec![
+                json!({"workReferenceId":"wref-one-a","workId":"work-a","jobId":"job-one","status":"active"}),
+                json!({"workReferenceId":"wref-two-b","workId":"work-b","jobId":"job-two","status":"active"}),
+            ],
+            execution: HashMap::from([("job-one".into(), first), ("job-two".into(), second)]),
+            ..State::default()
+        };
+
+        assert_eq!(release_work_reference(&mut state, "job-one"), Some(true));
+        assert!(state.execution.contains_key("job-one"), "releasing a vanished release lost wanted intent");
+        state.execution.get_mut("job-one").unwrap().release_identity = Some("release-b".into());
+        attach_work(&mut state, "job-one", "release-b");
+
+        let rebound = state
+            .work_references
+            .iter()
+            .find(|reference| reference["jobId"] == "job-one" && reference["status"] == "active")
+            .unwrap();
+        assert_eq!(rebound["workId"], "work-b");
+        cancel_if_unowned(&mut state, "job-one", 2);
+        assert_eq!(state.works[1]["state"], "active");
+        assert!(!state.execution.contains_key("job-one"), "cancelling the rebound job scheduled provider B");
+        assert!(state.execution.contains_key("job-two"));
+        assert!(state.work_references.iter().any(|reference| {
+            reference["jobId"] == "job-two"
+                && reference["workId"] == "work-b"
+                && reference["status"] == "active"
+        }));
+    }
+
+    #[test]
     fn playback_owner_keeps_a_job_alive_after_its_request_is_cancelled() {
         let mut state = State {
             marker: Some(json!({"phase":"active"})),
@@ -1333,5 +2177,204 @@ mod tests {
         state.playback_owners.clear();
         cancel_if_unowned(&mut state, "job-one", 3);
         assert_eq!(state.jobs[0]["state"], "cancelled");
+    }
+
+    #[test]
+    fn restart_drops_dead_playback_owners_so_the_request_can_cancel() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("hearth-jobs.json");
+        let jobs = Jobs::new(Some(file.clone()));
+        jobs.commit(State {
+            marker: Some(json!({"phase":"active"})),
+            requests: vec![json!({
+                "requestId":"req-one","kind":"film","target":{"kind":"film","ref":"content-one"},
+                "status":"active","requestedAt":1
+            })],
+            references: vec![json!({
+                "referenceId":"ref-one","requestId":"req-one","jobId":"job-one","status":"active"
+            })],
+            jobs: vec![job_record("job-one", "film", "content-one", "failed", 1, 1)],
+            execution: HashMap::from([(
+                "job-one".into(),
+                execution("config", &("tt0000001".into(), None, None), "content-one", 1),
+            )]),
+            playback_owners: HashMap::from([("job-one".into(), vec!["session:lost".into()])]),
+            ..State::default()
+        })
+        .unwrap();
+
+        let restarted = Jobs::new(Some(file));
+        let mut state = restarted.lock().clone();
+        assert!(state.playback_owners.is_empty());
+        assert_eq!(
+            cancel_command(&mut state, Some(&json!({"referenceId":"ref-one","at":2}))),
+            Ok(json!({"cancelledReferenceIds":["ref-one"],"cancelledJobIds":["job-one"]}))
+        );
+        assert_eq!(state.jobs[0]["state"], "cancelled");
+        assert!(!matches!(state.jobs[0]["state"].as_str(), Some("active" | "failed")));
+    }
+
+    #[test]
+    fn restart_cancels_only_the_job_orphaned_by_a_dead_playback_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("hearth-jobs.json");
+        let jobs = Jobs::new(Some(file.clone()));
+        jobs.commit(State {
+            marker: Some(json!({"phase":"active"})),
+            requests: vec![
+                json!({
+                    "requestId":"req-orphaned","kind":"film",
+                    "target":{"kind":"film","ref":"content-orphaned"},
+                    "status":"cancelled","requestedAt":1
+                }),
+                json!({
+                    "requestId":"req-live","kind":"film","target":{"kind":"film","ref":"content-live"},
+                    "status":"active","requestedAt":1
+                }),
+            ],
+            references: vec![
+                json!({
+                    "referenceId":"ref-orphaned","requestId":"req-orphaned",
+                    "jobId":"job-orphaned","status":"cancelled"
+                }),
+                json!({
+                    "referenceId":"ref-live","requestId":"req-live","jobId":"job-live","status":"active"
+                }),
+            ],
+            jobs: vec![
+                job_record("job-orphaned", "film", "content-orphaned", "active", 1, 1),
+                job_record("job-live", "film", "content-live", "active", 1, 1),
+            ],
+            execution: HashMap::from([
+                (
+                    "job-orphaned".into(),
+                    execution("config", &("tt0000001".into(), None, None), "content-orphaned", 1),
+                ),
+                (
+                    "job-live".into(),
+                    execution("config", &("tt0000002".into(), None, None), "content-live", 1),
+                ),
+            ]),
+            playback_owners: HashMap::from([("job-orphaned".into(), vec!["session:lost".into()])]),
+            ..State::default()
+        })
+        .unwrap();
+
+        let restarted = Jobs::new(Some(file));
+        let state = restarted.lock();
+        assert!(state.playback_owners.is_empty());
+        assert_eq!(
+            state.jobs.iter().find(|job| job["jobId"] == "job-orphaned").unwrap()["state"],
+            "cancelled"
+        );
+        assert_eq!(state.jobs.iter().find(|job| job["jobId"] == "job-live").unwrap()["state"], "active");
+        assert!(state.execution["job-orphaned"].cancel_pending);
+        assert!(!state.execution["job-live"].cancel_pending);
+    }
+
+    #[test]
+    fn restart_cancels_a_failed_playback_only_job_with_no_request_reference() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("hearth-jobs.json");
+        let jobs = Jobs::new(Some(file.clone()));
+        jobs.commit(State { marker: Some(json!({"phase":"active"})), ..State::default() }).unwrap();
+
+        let job_id = jobs
+            .claim_playback(
+                "config",
+                "content-playback-only",
+                &("tt0000003".into(), None, None),
+                "session:lost",
+                1,
+            )
+            .unwrap();
+        jobs.settle_playback(&job_id, "failed", 2);
+        {
+            let state = jobs.lock();
+            assert!(state.requests.is_empty());
+            assert!(state.references.is_empty());
+            assert_eq!(state.jobs[0]["state"], "failed");
+            assert_ne!(state.jobs[0]["actions"], json!([]));
+        }
+
+        let restarted = Jobs::new(Some(file));
+        let state = restarted.lock();
+        assert!(state.playback_owners.is_empty());
+        assert!(state.requests.is_empty());
+        assert!(state.references.is_empty());
+        assert_eq!(state.jobs[0]["state"], "cancelled");
+        assert_eq!(state.jobs[0]["actions"], json!([]));
+    }
+
+    #[test]
+    fn playback_joins_a_converted_content_owner_before_cancellation() {
+        let mut converted = execution("config", &("tt0001399".into(), Some(2), Some(2)), "tv:1399:2:2", 1);
+        converted.release_identity = Some("shared-pack".into());
+        let jobs = Jobs::new(None);
+        jobs.commit(State {
+            marker: Some(json!({"phase":"active"})),
+            requests: vec![json!({
+                "requestId":"req-converted","kind":"episode",
+                "target":{"kind":"episode","ref":"legacy-content:tv:1399:2:2"},
+                "status":"active","requestedAt":1
+            })],
+            references: vec![json!({
+                "referenceId":"ref-converted","requestId":"req-converted",
+                "jobId":"job-converted","status":"active"
+            })],
+            jobs: vec![job_record("job-converted", "episode", "legacy-content:tv:1399:2:2", "active", 1, 1)],
+            works: vec![json!({"workId":"work-converted","state":"active"})],
+            work_references: vec![json!({
+                "workReferenceId":"wref-converted","workId":"work-converted",
+                "jobId":"job-converted","status":"active"
+            })],
+            execution: HashMap::from([("job-converted".into(), converted)]),
+            ..State::default()
+        })
+        .unwrap();
+
+        let claimed = jobs.claim_playback(
+            "config",
+            "content_current_scout_ref",
+            &("tt0001399".into(), Some(2), Some(2)),
+            "session:playback",
+            2,
+        );
+        assert_eq!(claimed.as_deref(), Some("job-converted"));
+
+        let mut state = jobs.lock().clone();
+        assert_eq!(
+            cancel_command(&mut state, Some(&json!({"referenceId":"ref-converted","at":3}))),
+            Ok(json!({"cancelledReferenceIds":["ref-converted"],"cancelledJobIds":[]}))
+        );
+        assert_eq!(state.jobs[0]["state"], "active");
+        assert_eq!(state.works[0]["state"], "active");
+        assert!(state
+            .work_references
+            .iter()
+            .any(|reference| { reference["jobId"] == "job-converted" && reference["status"] == "active" }));
+        assert_eq!(state.playback_owners["job-converted"], ["session:playback"]);
+    }
+
+    #[test]
+    fn successful_playback_retry_settles_the_same_failed_durable_job() {
+        let jobs = Jobs::new(None);
+        let state = State {
+            requests: vec![json!({
+                "requestId":"req-one","kind":"film","target":{"kind":"film","ref":"content-one"},
+                "status":"active","requestedAt":1
+            })],
+            references: vec![json!({
+                "referenceId":"ref-one","requestId":"req-one","jobId":"job-one","status":"active"
+            })],
+            jobs: vec![job_record("job-one", "film", "content-one", "failed", 1, 1)],
+            ..State::default()
+        };
+        jobs.commit(state).unwrap();
+        jobs.settle_playback("job-one", "completed", 2);
+        let settled = jobs.lock();
+        assert_eq!(settled.jobs[0]["state"], "completed");
+        assert_eq!(settled.references[0]["status"], "completed");
+        assert_eq!(settled.requests[0]["status"], "completed");
     }
 }

@@ -173,7 +173,7 @@ pub fn classify(target: &Target, method: &Method) -> Class {
             Route::Reel(path) => classify(&Target::Reel(path.clone()), method),
             Route::Playback(_) => bulk(None),
             Route::Wanted(_) => bulk(None),
-            Route::Jobs(_, _) | Route::JobsCutover => bulk(None),
+            Route::Jobs(_, _) | Route::JobsCutover | Route::JobsSeasonCatalog => bulk(None),
             Route::WakeTarget(_) => bulk(None),
             Route::Read(_, _) => bulk(None),
             Route::Guest => bulk(None),
@@ -492,6 +492,7 @@ mod tests {
         assert_eq!(target("/den/CFG/manifest.json"), Target::Den(Route::Installed("CFG".into())));
         assert_eq!(target("/den/CFG/playback"), Target::Den(Route::Playback("CFG".into())));
         assert_eq!(target("/den/_internal/jobs/cutover"), Target::Den(Route::JobsCutover));
+        assert_eq!(target("/den/_internal/jobs/season-catalog"), Target::Den(Route::JobsSeasonCatalog));
         assert_eq!(target("/den/CFG/jobs"), Target::Den(Route::Jobs("CFG".into(), "/".into())));
         assert_eq!(
             target("/den/CFG/jobs/commands/cmd-1"),

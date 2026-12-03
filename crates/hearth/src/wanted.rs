@@ -86,7 +86,7 @@ pub struct Item {
 }
 
 impl Item {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         let short = |s: &str, max: usize| !s.is_empty() && s.len() <= max;
         let language = |l: &Option<String>| l.as_deref().is_none_or(|l| short(l, 16));
         short(&self.key, 64)
@@ -189,7 +189,12 @@ pub trait Finder: Send + Sync {
         series: bool,
     ) -> Fut<'a, Option<Value>>;
     /// The status Scout answered the add of the release at `url` with.
-    fn add<'a>(&'a self, hearth: &'a Hearth, url: &'a str) -> Fut<'a, StatusCode>;
+    fn add<'a>(
+        &'a self,
+        hearth: &'a Hearth,
+        url: &'a str,
+        operation_id: Option<&'a str>,
+    ) -> Fut<'a, StatusCode>;
 }
 
 /// Scout, through the combined addon's handler: the lists and tickets a client gets.
@@ -222,12 +227,21 @@ impl Finder for InProcess {
         })
     }
 
-    fn add<'a>(&'a self, hearth: &'a Hearth, url: &'a str) -> Fut<'a, StatusCode> {
+    fn add<'a>(
+        &'a self,
+        hearth: &'a Hearth,
+        url: &'a str,
+        operation_id: Option<&'a str>,
+    ) -> Fut<'a, StatusCode> {
         Box::pin(async move {
             let (Some(scout), Some(path)) = (hearth.scout.as_ref(), ticket_path(url)) else {
                 return StatusCode::BAD_REQUEST;
             };
-            match Request::get(format!("{path}?prefetch=1")).body(Empty::<Bytes>::new()) {
+            let mut request = Request::get(format!("{path}?prefetch=1"));
+            if let Some(operation_id) = operation_id {
+                request = request.header("idempotency-key", operation_id);
+            }
+            match request.body(Empty::<Bytes>::new()) {
                 Ok(req) => scout.serve_den(req).await.status(),
                 Err(_) => StatusCode::BAD_REQUEST,
             }
@@ -498,7 +512,7 @@ impl Wanted {
             };
         };
         let url = stream["url"].as_str().unwrap_or_default();
-        let status = self.finder.add(hearth, url).await;
+        let status = self.finder.add(hearth, url, None).await;
         if status.is_success() || status.is_redirection() {
             Outcome::Started(Started { at: 0, identity, candidates, stream })
         } else {
@@ -725,7 +739,12 @@ pub(crate) fn preparation_due(item: &Item, now: i64) -> bool {
     retry(&tracked, now).is_some_and(|(due, _, _)| due)
 }
 
-pub(crate) async fn start_preparation(hearth: &Hearth, config: &str, item: &Item) -> PreparationStart {
+pub(crate) async fn start_preparation(
+    hearth: &Hearth,
+    config: &str,
+    item: &Item,
+    operation_id: &str,
+) -> PreparationStart {
     let finder = hearth.wanted.finder.as_ref();
     let tracked = Tracked {
         item: item.clone(),
@@ -747,9 +766,49 @@ pub(crate) async fn start_preparation(hearth: &Hearth, config: &str, item: &Item
         return PreparationStart::Unanswered;
     };
     let Some(url) = stream["url"].as_str() else { return PreparationStart::Unanswered };
-    let status = finder.add(hearth, url).await;
+    let status = finder.add(hearth, url, Some(operation_id)).await;
     if status.is_success() || status.is_redirection() {
         PreparationStart::Started { identity, source_option_id }
+    } else {
+        PreparationStart::Unanswered
+    }
+}
+
+/// Reconcile or start the exact release frozen into a converted work partition. The stable operation id reaches
+/// Scout on every transport retry, so provider de-duplication and Hearth's durable adoption record name one call.
+pub(crate) async fn start_converted_preparation(
+    hearth: &Hearth,
+    config: &str,
+    item: &Item,
+    release_identity: &str,
+    operation_id: &str,
+    add: bool,
+) -> PreparationStart {
+    let finder = hearth.wanted.finder.as_ref();
+    let Some(answer) = finder.streams(hearth, config, &item.stream_id(), item.season.is_some()).await else {
+        return PreparationStart::Unanswered;
+    };
+    if !complete(&answer) {
+        return PreparationStart::Unanswered;
+    }
+    let Some(stream) = answer["streams"].as_array().and_then(|streams| {
+        streams.iter().find(|stream| {
+            let Some(url) = stream["url"].as_str() else { return false };
+            identity(url, stream["behaviorHints"]["filename"].as_str()) == release_identity
+        })
+    }) else {
+        return PreparationStart::Nothing;
+    };
+    let Some(source_option_id) = stream["denSource"]["sourceOptionId"].as_str().map(str::to_owned) else {
+        return PreparationStart::Unanswered;
+    };
+    if !add {
+        return PreparationStart::Started { identity: release_identity.to_owned(), source_option_id };
+    }
+    let Some(url) = stream["url"].as_str() else { return PreparationStart::Unanswered };
+    let status = finder.add(hearth, url, Some(operation_id)).await;
+    if status.is_success() || status.is_redirection() {
+        PreparationStart::Started { identity: release_identity.to_owned(), source_option_id }
     } else {
         PreparationStart::Unanswered
     }
