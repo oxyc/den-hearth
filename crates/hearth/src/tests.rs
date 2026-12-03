@@ -1,7 +1,7 @@
 use super::*;
 use hyper::Method;
 
-mod den_addon;
+pub(crate) mod den_addon;
 mod outage_recovery;
 mod wanted_downloads;
 

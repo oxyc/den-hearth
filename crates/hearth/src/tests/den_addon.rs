@@ -1263,7 +1263,7 @@ async fn edge_playback(hearth: &Arc<Hearth>, segment: &str, key: &str, body: Val
     handle(hearth.clone(), None, false, request).await
 }
 
-struct FacadeScoutCalls {
+pub(crate) struct FacadeScoutCalls {
     lists: std::sync::Mutex<Vec<(String, Option<String>)>>,
     plays: std::sync::Mutex<Vec<String>>,
     cancelled_list_started: tokio::sync::Semaphore,
@@ -1284,7 +1284,7 @@ impl Default for FacadeScoutCalls {
 /// A production-shaped `/playback` fixture: the facade rewrites into the real Remux handler, while only Scout's
 /// list/play boundary is replaced. The fake records what Remux asked, rather than reading the facade request itself,
 /// so losing or changing the viewer header before `Want::early_answer` makes the assertion fail.
-async fn facade_early_answer_hearth(
+pub(crate) async fn facade_early_answer_hearth(
     segment: &str,
     calls: Arc<FacadeScoutCalls>,
 ) -> (Arc<Hearth>, tempfile::TempDir) {

@@ -1290,7 +1290,7 @@ where
 
 /// All sources that can change a guest playback answer belong to its replay scope. Keeping the tuple encoded
 /// rather than concatenated prevents one segment boundary from being confused for another.
-fn guest_scope(
+pub(crate) fn guest_scope(
     personal: Option<&str>,
     host_scout: Option<&str>,
     effective_subtitles: Option<&str>,
