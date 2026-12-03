@@ -123,10 +123,14 @@ impl ProjectionContext {
             && !self.content_policy.revision.is_empty()
             && self.content_policy.revision.len() <= 128
             && self.kid_approvals.iter().all(|approval| {
-                approval.authority.strip_prefix("addon:").is_some_and(|authority| {
-                    authority.len() == 32
-                        && authority.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                }) && !approval.kind.is_empty()
+                (approval.authority == "tmdb"
+                    || approval.authority.strip_prefix("addon:").is_some_and(|authority| {
+                        authority.len() == 32
+                            && authority
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+                    }))
+                    && !approval.kind.is_empty()
                     && approval.kind.len() <= 128
                     && !approval.id.is_empty()
                     && approval.id.len() <= 4096
@@ -1177,19 +1181,10 @@ pub(crate) async fn resolve_job_target(
         .get("namespace")
         .and_then(Value::as_str)
         .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
-    let addon = install
-        .addons
-        .iter()
-        .find(|addon| addon.authority == namespace)
-        .ok_or((StatusCode::NOT_FOUND, "content_not_available"))?;
     #[cfg(test)]
     let reader: &dyn Reader = fixture.map_or(&Network, |reader| reader.0.as_ref());
     #[cfg(not(test))]
     let reader: &dyn Reader = &Network;
-    let manifest = reader
-        .get(addon, &["manifest.json"], &[])
-        .await
-        .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
     let ty = content
         .get("type")
         .and_then(Value::as_str)
@@ -1198,24 +1193,61 @@ pub(crate) async fn resolve_job_target(
         .get("id")
         .and_then(Value::as_str)
         .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
-    resource_allowed(&manifest, "meta", ty, Some(id))?;
-    let answer = reader
-        .get(addon, &["meta", ty, id], &[])
-        .await
-        .ok_or((StatusCode::BAD_GATEWAY, "addon_unavailable"))?;
-    let raw_meta = answer
-        .get("meta")
-        .filter(|meta| meta.is_object())
-        .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
-    if !context.allows_with_approval(raw_meta, context.approves(addon, ty, id)) {
+    let neutral_tmdb = namespace == "tmdb";
+    let (addon_ty, addon_id) = if neutral_tmdb {
+        let addon_ty = match ty {
+            "movie" => "movie",
+            "tv" => "series",
+            _ => return Err((StatusCode::BAD_REQUEST, "bad_target_resolution")),
+        };
+        if id.is_empty() || id.len() > 9 || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err((StatusCode::BAD_REQUEST, "bad_target_resolution"));
+        }
+        (addon_ty, format!("tmdb:{id}"))
+    } else {
+        (ty, id.to_owned())
+    };
+    let candidates = install
+        .addons
+        .iter()
+        .filter(|addon| neutral_tmdb || addon.authority == namespace)
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
         return Err((StatusCode::NOT_FOUND, "content_not_available"));
     }
-    let meta = localized(raw_meta, context);
-    if meta.get("type").and_then(Value::as_str) != Some(ty)
-        || meta.get("id").and_then(Value::as_str) != Some(id)
-    {
-        return Err((StatusCode::BAD_GATEWAY, "bad_addon_response"));
+    let mut selected = None;
+    for addon in candidates {
+        let Some(manifest) = reader.get(addon, &["manifest.json"], &[]).await else { continue };
+        if resource_allowed(&manifest, "meta", addon_ty, Some(&addon_id)).is_err() {
+            continue;
+        }
+        let Some(answer) = reader.get(addon, &["meta", addon_ty, &addon_id], &[]).await else {
+            continue;
+        };
+        let Some(raw_meta) = answer.get("meta").filter(|meta| meta.is_object()) else { continue };
+        if raw_meta.get("type").and_then(Value::as_str) != Some(addon_ty)
+            || raw_meta.get("id").and_then(Value::as_str) != Some(addon_id.as_str())
+        {
+            continue;
+        }
+        let approved = if neutral_tmdb {
+            context.kid_approvals.contains(&ApprovedContent {
+                authority: namespace.to_owned(),
+                kind: ty.to_owned(),
+                id: id.to_owned(),
+            })
+        } else {
+            context.approves(addon, ty, id)
+        };
+        if context.allows_with_approval(raw_meta, approved) {
+            selected = Some((addon, manifest, raw_meta.clone()));
+            break;
+        }
     }
+    let Some((addon, manifest, raw_meta)) = selected else {
+        return Err((StatusCode::NOT_FOUND, "content_not_available"));
+    };
+    let meta = localized(&raw_meta, context);
     let mut presentation = job_presentation(&meta, None, context)?;
     let kind = request["kind"].as_str().unwrap_or_default();
     let videos = meta["videos"].as_array().cloned().unwrap_or_default();
@@ -1236,9 +1268,21 @@ pub(crate) async fn resolve_job_target(
         let video_id = request["video"]["id"]
             .as_str()
             .ok_or((StatusCode::BAD_REQUEST, "bad_target_resolution"))?;
-        match videos.into_iter().find(|video| video["id"] == video_id) {
+        let default_video = meta["behaviorHints"]["defaultVideoId"].as_str();
+        match videos.into_iter().find(|video| {
+            video["id"] == video_id
+                || (neutral_tmdb
+                    && if ty == "movie" {
+                        video_id == "movie" && default_video == video["id"].as_str()
+                    } else {
+                        neutral_episode_matches(video, video_id)
+                    })
+        }) {
             Some(video) => vec![video],
-            None if kind == "film" && video_id == id => vec![json!({"id":video_id})],
+            None if default_video == Some(video_id) => vec![json!({"id":video_id})],
+            None if kind == "film" && (video_id == id || (neutral_tmdb && video_id == "movie")) => {
+                vec![json!({"id":default_video.unwrap_or(&addon_id)})]
+            }
             None => return Err((StatusCode::NOT_FOUND, "content_not_available")),
         }
     };
@@ -1249,12 +1293,24 @@ pub(crate) async fn resolve_job_target(
         let video_id = video["id"]
             .as_str()
             .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
-        let identity = video_identity(&content, video_id);
+        let identity = if kind != "season" {
+            request["video"].clone()
+        } else if neutral_tmdb {
+            let season = video["season"]
+                .as_u64()
+                .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
+            let episode = video["episode"]
+                .as_u64()
+                .ok_or((StatusCode::BAD_GATEWAY, "bad_addon_response"))?;
+            video_identity(&content, &format!("episode:{season}:{episode}"))
+        } else {
+            video_identity(&content, video_id)
+        };
         let item_presentation = job_presentation(&meta, Some(&video), context)?;
         let content_ref = if video.get("available").and_then(Value::as_bool) == Some(false) {
             None
         } else {
-            job_content_ref(reader, hearth, config, addon, &manifest, ty, video_id, &raw_video).await
+            job_content_ref(reader, hearth, config, addon, &manifest, addon_ty, video_id, &raw_video).await
         };
         resolved.push(JobVideo { video: identity, presentation: item_presentation, content_ref });
     }
@@ -1268,6 +1324,14 @@ pub(crate) async fn resolve_job_target(
         den_http::stable_hash(serde_json::to_string(&revision_input).expect("job catalog serializes").as_bytes())
     );
     Ok(JobTarget { presentation, videos: resolved, revision })
+}
+
+fn neutral_episode_matches(video: &Value, id: &str) -> bool {
+    let mut parts = id.split(':');
+    matches!(parts.next(), Some("episode"))
+        && parts.next().and_then(|part| part.parse::<u64>().ok()) == video["season"].as_u64()
+        && parts.next().and_then(|part| part.parse::<u64>().ok()) == video["episode"].as_u64()
+        && parts.next().is_none()
 }
 
 fn job_presentation(
@@ -1621,8 +1685,8 @@ mod tests {
     fn fixture_manifest() -> Value {
         json!({
             "id":"org.example.stock","version":"2.4.0","name":"Stock Addon","description":"Original",
-            "types":["series"],"idPrefixes":["stock:"],
-            "resources":["catalog",{"name":"meta","types":["series"],"idPrefixes":["stock:"]},{"name":"stream","types":["series"]},"subtitles",{"name":"calendar-sync","types":["series"]}],
+            "types":["series","movie"],"idPrefixes":["stock:","tmdb:"],
+            "resources":["catalog",{"name":"meta","types":["series","movie"],"idPrefixes":["stock:","tmdb:"]},{"name":"stream","types":["series","movie"]},"subtitles",{"name":"calendar-sync","types":["series"]}],
             "catalogs":[{"type":"series","id":"originals","name":"Original series","extra":[{"name":"search"},{"name":"skip"},{"name":"country","isRequired":true}]}],
             "behaviorHints":{"configurable":true,"configurationRequired":true},
             "config":[{"key":"token","type":"password","title":"Token","required":true}],
@@ -1839,12 +1903,16 @@ mod tests {
     }
 
     fn fixture_managed_episode_ref(episode: i64) -> String {
+        fixture_managed_episode_ref_at(1, episode)
+    }
+
+    fn fixture_managed_episode_ref_at(season: i64, episode: i64) -> String {
         let body = json!({
             "v":1,
             "c":den_scout::util::key_hash(&fixture_managed_segment()),
             "k":"series",
             "i":"tt0000999",
-            "s":1,
+            "s":season,
             "e":episode
         });
         format!(
@@ -1899,6 +1967,17 @@ mod tests {
                     "localized":{"es-UY":{"name":"Luces del puerto"}},
                     "videos":self.manifest.lock().unwrap()["jobVideos"].clone()
                 }})),
+                "meta/series/tmdb:1399" => Some(json!({"meta":{
+                    "id":"tmdb:1399","type":"series","name":"Rebecka Martinsson","minimumAge":12,
+                    "videos":[
+                        {"id":"tmdb:1399:2:1","title":"Episode 1","season":2,"episode":1},
+                        {"id":"tmdb:1399:2:2","title":"Episode 2","season":2,"episode":2,"available":false}
+                    ]
+                }})),
+                "meta/series/stock:default" => Some(json!({"meta":{
+                    "id":"stock:default","type":"series","name":"One-off special",
+                    "behaviorHints":{"defaultVideoId":"stock:default:only"}
+                }})),
                 "meta/series/stock:retained-locator"
                     if arguments.iter().any(|pair| pair == &("edition".into(), "director".into())) =>
                 {
@@ -1928,8 +2007,37 @@ mod tests {
                     }
                 }]})),
                 "stream/series/stock:jobs:s1e2" | "stream/series/stock:jobs:s1e3" => {
-                    Some(json!({"streams":[]}))
+                    let episode = path.rsplit_once("s1e").and_then(|(_, episode)| episode.parse::<i64>().ok())?;
+                    let available = self.manifest.lock().unwrap()["jobVideos"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|video| video["id"] == format!("stock:jobs:s1e{episode}"))
+                        .and_then(|video| video["available"].as_bool())
+                        .unwrap_or(false);
+                    Some(if available {
+                        json!({"streams":[{"name":"Managed episode","denSource":{
+                            "sourceOptionId":format!("src_jobs_s1e{episode}"),
+                            "contentRef":fixture_managed_episode_ref(episode),
+                            "readiness":"ready","actions":["play"]
+                        }}]})
+                    } else {
+                        json!({"streams":[]})
+                    })
                 },
+                "stream/series/tmdb:1399:2:1" => Some(json!({"streams":[{
+                    "name":"Managed episode","denSource":{
+                        "sourceOptionId":"src_tmdb_s2e1","contentRef":fixture_managed_episode_ref_at(2, 1),
+                        "readiness":"ready","actions":["play"]
+                    }
+                }]})),
+                "stream/series/tmdb:1399:2:2" => Some(json!({"streams":[]})),
+                "stream/series/stock:default:only" => Some(json!({"streams":[{
+                    "name":"Managed special","denSource":{
+                        "sourceOptionId":"src_default","contentRef":fixture_managed_episode_ref(1),
+                        "readiness":"ready","actions":["play"]
+                    }
+                }]})),
                 "stream/series/stock:recovering" if occurrence == 2 => None,
                 "stream/series/stock:recovering" => Some(json!({"streams":[fixture_managed_stream()]})),
                 "stream/series/stock:transition" => Some(json!({"streams":[{
@@ -2114,6 +2222,153 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jobs_resolve_neutral_tmdb_season_without_client_identity_translation() {
+        let fixture = Arc::new(Fixture {
+            manifest: Mutex::new(fixture_manifest()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":"tmdb","type":"tv","id":"1399"});
+        let group = json!({"content":content,"id":"season:2"});
+        let (status, resolved) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"season","content":content,"group":group})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resolved}");
+        assert_eq!(resolved["descriptor"]["content"], content);
+        assert_eq!(resolved["descriptor"]["group"], group);
+
+        let (status, started) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-tmdb-season","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"season","target":resolved["target"],"requestedAt":1}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(started["jobIds"].as_array().unwrap().len(), 2);
+        let (_, request) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture,
+            "en-US",
+            "GET",
+            &format!("/jobs/requests/{}", started["requestId"].as_str().unwrap()),
+            None,
+        )
+        .await;
+        let video_ids = request["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["video"]["id"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(video_ids, vec!["episode:2:1", "episode:2:2"]);
+        assert!(request["targets"].as_array().unwrap().iter().all(|target| {
+            target["content"]["namespace"] == "tmdb"
+        }));
+    }
+
+    #[tokio::test]
+    async fn jobs_resolve_exact_default_video_when_metadata_has_no_videos_array() {
+        let fixture = Arc::new(Fixture {
+            manifest: Mutex::new(fixture_manifest()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:default"});
+        let video = json!({"content":content,"id":"stock:default:only"});
+        let (status, resolved) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":video})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resolved}");
+        assert_eq!(resolved["descriptor"]["video"], video);
+        assert!(fixture
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "stream/series/stock:default:only"));
+    }
+
+    #[tokio::test]
+    async fn jobs_repeat_resolution_reconciles_existing_wanted_job_without_second_start() {
+        let fixture = Arc::new(Fixture {
+            manifest: Mutex::new(fixture_manifest()),
+            calls: Mutex::new(Vec::new()),
+        });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:jobs"});
+        let video = json!({"content":content,"id":"stock:jobs:s1e2"});
+        let (_, first) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":video})),
+        )
+        .await;
+        let (_, started) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs",
+            Some(json!({
+                "commandId":"jobs-later-source","cutoverId":"test-cutover","type":"start",
+                "arguments":{"kind":"episode","target":first["target"],"requestedAt":1}
+            })),
+        )
+        .await;
+        let job_id = started["jobIds"][0].as_str().unwrap().to_owned();
+        assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("wanted"));
+        fixture.manifest.lock().unwrap()["jobVideos"][1]["available"] = json!(true);
+
+        let (status, repeated) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture,
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"episode","content":content,"video":video})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{repeated}");
+        assert_eq!(repeated["target"], first["target"]);
+        assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("queued"));
+        assert!(hearth.jobs.has_execution_for_test(&job_id));
+    }
+
+    #[tokio::test]
     async fn jobs_resolve_empty_sources_catalogs_and_read_neutral_durable_targets() {
         let fixture = Arc::new(Fixture {
             manifest: Mutex::new(fixture_manifest()),
@@ -2263,6 +2518,41 @@ mod tests {
         .await;
         assert_eq!(request_read["records"]["jobs"].as_array().unwrap().len(), 3, "{request_read}");
         assert_eq!(request_read["targets"].as_array().unwrap().len(), 4, "{request_read}");
+
+        fixture.manifest.lock().unwrap()["jobVideos"][2]["available"] = json!(true);
+        let (status, reconciled_season) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "POST",
+            "/jobs/targets/resolve",
+            Some(json!({"kind":"season","content":content,"group":group})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reconciled_season}");
+        let (_, reconciled_request) = routed_jobs(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "en-US",
+            "GET",
+            &format!("/jobs/requests/{season_request}"),
+            None,
+        )
+        .await;
+        let episode_three = reconciled_request["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["video"]["id"] == "stock:jobs:s1e3")
+            .unwrap()["target"]["ref"]
+            .as_str()
+            .unwrap();
+        assert!(reconciled_request["records"]["jobs"].as_array().unwrap().iter().any(|job| {
+            job["target"]["ref"] == episode_three && job["state"] == "queued"
+        }));
+        assert_eq!(reconciled_request["records"]["references"].as_array().unwrap().len(), 3);
 
         let (_, job_read) = routed_jobs(
             &hearth,

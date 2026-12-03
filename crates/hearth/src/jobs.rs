@@ -1042,6 +1042,7 @@ async fn resolve_target(
                 .flatten(),
         },
     );
+    reconcile_registered_target(hearth, &mut state, &target_ref, now_ms());
     if kind == "season" {
         let mut episodes = Vec::with_capacity(discovery.videos.len());
         for video in discovery.videos {
@@ -1075,6 +1076,7 @@ async fn resolve_target(
                     content_ref: video.content_ref,
                 },
             );
+            reconcile_registered_target(hearth, &mut state, &child_ref, now_ms());
             episodes.push(SeasonEpisode {
                 target_ref: child_ref,
                 availability: if available { "executable" } else { "wanted" }.to_owned(),
@@ -1107,6 +1109,35 @@ fn upsert_target(state: &mut State, target_ref: &str, mut candidate: TargetRegis
         candidate.presentations = presentations;
     }
     state.targets.insert(target_ref.to_owned(), candidate);
+}
+
+/// A repeated authoritative resolve is also the durable reconciliation pass for prior wanted intent. When a
+/// managed source appears later, the existing job adopts it in place; the client does not allocate another request
+/// or start command and season references keep pointing at the same job.
+fn reconcile_registered_target(hearth: &Hearth, state: &mut State, target_ref: &str, at: i64) {
+    let Some(registration) = state.targets.get(target_ref).cloned() else { return };
+    let Some(content_ref) = registration.content_ref.as_deref() else { return };
+    let Some(content) = hearth.scout.as_ref().and_then(|scout| {
+        scout.open_content_ref(&registration.config, content_ref)
+    }) else {
+        return;
+    };
+    let jobs = state
+        .jobs
+        .iter_mut()
+        .filter(|job| job["target"]["ref"] == target_ref && job["state"] == "wanted")
+        .filter_map(|job| {
+            set_job_state(job, "queued", at);
+            Some((job["jobId"].as_str()?.to_owned(), job["attempt"].as_u64().unwrap_or(1)))
+        })
+        .collect::<Vec<_>>();
+    for (job_id, attempt) in jobs {
+        state.execution.entry(job_id.clone()).or_insert_with(|| {
+            let mut run = execution(&registration.config, &content, content_ref, at);
+            run.operation_id = Some(format!("job:{job_id}:attempt:{attempt}"));
+            run
+        });
+    }
 }
 
 fn install_resolved_catalog(
