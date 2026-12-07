@@ -361,3 +361,12 @@ fn normalize_sources_refuses_what_go_does_not_read_as_a_plain_https_url() {
         "Go keeps the link as it was written when the scheme is upper-case"
     );
 }
+
+#[tokio::test]
+async fn activity_and_manifest_delivery_classify_ssrf_refusal_as_terminal() {
+    use crate::sources::{new_source_client, ActivityDelivery, ManifestDelivery};
+    let client = new_source_client();
+    let loopback = url::Url::parse("https://127.0.0.1/manifest.json").expect("valid url");
+    assert_eq!(client.deliver_activity(loopback.clone()).await, ActivityDelivery::Terminal);
+    assert!(matches!(client.fetch_manifest(loopback).await, ManifestDelivery::Terminal));
+}

@@ -207,7 +207,7 @@ impl SourceClient {
         let response = match self.do_request(request).await {
             Ok(response) => response,
             Err(err) => {
-                return if is_permission_denied(&*err) {
+                return if is_ssrf_refusal(&*err) {
                     ManifestDelivery::Terminal
                 } else {
                     ManifestDelivery::Retryable
@@ -260,7 +260,7 @@ impl SourceClient {
                 }
             }
             Err(err) => {
-                if is_permission_denied(&*err) {
+                if is_ssrf_refusal(&*err) {
                     ActivityDelivery::Terminal
                 } else {
                     ActivityDelivery::Retryable
@@ -270,9 +270,8 @@ impl SourceClient {
     }
 }
 
-fn is_permission_denied(err: &(dyn std::error::Error + 'static)) -> bool {
-    err.downcast_ref::<std::io::Error>()
-        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+fn is_ssrf_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<io::Error>().is_some_and(|io| io.to_string() == ERR_NOT_PUBLIC)
 }
 
 /// Outcome of delivering one Stremio activity request without leaking household addon URLs.

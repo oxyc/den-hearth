@@ -285,15 +285,26 @@ impl Activity {
         self.state.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn commit(&self, candidate: State) {
+    /// Serialize every in-place state update and its atomic disk write under the mutex so
+    /// concurrent events, settings changes, and delivery completions can never clobber one another
+    /// or leave a queue stuck in `running`.
+    fn mutate<R>(&self, f: impl FnOnce(&mut State) -> (R, bool)) -> R {
+        let mut state = self.lock();
+        let (result, persist) = f(&mut state);
+        if persist {
+            self.persist_locked(&state);
+        }
+        result
+    }
+
+    fn persist_locked(&self, state: &State) {
         if let Some(file) = &self.file {
-            if let Ok(bytes) = serde_json::to_vec(&candidate) {
+            if let Ok(bytes) = serde_json::to_vec(state) {
                 if let Err(error) = write_private(file, &bytes) {
                     eprintln!("activity: couldn't persist {}: {error}", file.display());
                 }
             }
         }
-        *self.lock() = candidate;
     }
 }
 
@@ -426,36 +437,54 @@ fn handle_settings(
     }
     let is_mutation = request.addon.is_some() || request.scope.is_some() || request.enabled.is_some();
     if let Some(ctx) = context {
-        if is_visitor(&ctx.profile_id) {
+        if ctx.role.as_deref() == Some("visitor") || is_visitor(&ctx.profile_id) {
             return response_json(StatusCode::FORBIDDEN, &json!({"error":"visitor_disallowed"}));
         }
-        let restricted =
-            ctx.content_policy.maximum_age.is_some() || ctx.content_policy.unknown_ratings == "block";
-        if restricted && (is_mutation || request.profile_id != ctx.profile_id) {
+        let cross_profile = request.profile_id != ctx.profile_id;
+        let allowed = match ctx.role.as_deref() {
+            Some("owner") => true,
+            Some("adult") => !cross_profile,
+            Some("kid") => !is_mutation && !cross_profile,
+            Some(_) => false,
+            None => {
+                // Backward-compatible fallback when an older Edge caller omits `role`.
+                let restricted = ctx.content_policy.maximum_age.is_some()
+                    || ctx.content_policy.unknown_ratings == "block";
+                !restricted || (!is_mutation && !cross_profile)
+            }
+        };
+        if !allowed {
             return response_json(StatusCode::FORBIDDEN, &json!({"error":"profile_forbidden"}));
         }
     }
 
     let household = household_key(config, install);
     if !is_mutation {
-        let state = hearth.activity.lock();
-        let settings: Vec<Value> = install
-            .addons
-            .iter()
-            .map(|addon| {
-                let key = queue_key(&household, &request.profile_id, &addon.authority);
-                let digest = url_digest(&addon.url);
-                let (player, library) = match state.consents.get(&key) {
-                    Some(record) if record.config_digest == digest => (record.player, record.library),
-                    _ => (ScopeConsent::default(), ScopeConsent::default()),
-                };
-                json!({
-                    "addon": addon.authority,
-                    "player": player,
-                    "library": library,
+        let settings = hearth.activity.mutate(|state| {
+            let changed = reconcile_install_locked(state, &household, &install.addons);
+            let settings: Vec<Value> = install
+                .addons
+                .iter()
+                .map(|addon| {
+                    let key = queue_key(&household, &request.profile_id, &addon.authority);
+                    let digest = url_digest(&addon.url);
+                    let (player, library) = match state.consents.get(&key) {
+                        Some(record) if record.config_digest == digest => (record.player, record.library),
+                        Some(record) => (
+                            ScopeConsent { enabled: false, ..record.player },
+                            ScopeConsent { enabled: false, ..record.library },
+                        ),
+                        None => (ScopeConsent::default(), ScopeConsent::default()),
+                    };
+                    json!({
+                        "addon": addon.authority,
+                        "player": player,
+                        "library": library,
+                    })
                 })
-            })
-            .collect();
+                .collect();
+            (settings, changed)
+        });
         return response_json(
             StatusCode::OK,
             &json!({"v":1,"profileId":request.profile_id,"settings":settings}),
@@ -469,46 +498,55 @@ fn handle_settings(
         return response_json(StatusCode::BAD_REQUEST, &json!({"error":"bad_addon"}));
     }
     let Some(addon) = install.addons.iter().find(|addon| addon.authority == addon_id) else {
+        hearth.activity.mutate(|state| ((), reconcile_install_locked(state, &household, &install.addons)));
         return response_json(StatusCode::NOT_FOUND, &json!({"error":"addon_not_found"}));
     };
     let digest = url_digest(&addon.url);
     let key = queue_key(&household, &request.profile_id, &addon.authority);
 
-    let mut state = hearth.activity.lock().clone();
-    let record = state.consents.entry(key.clone()).or_insert_with(|| ConsentRecord {
-        household: household.clone(),
-        profile_id: request.profile_id.clone(),
-        addon: addon.authority.clone(),
-        config_digest: digest.clone(),
-        player: ScopeConsent::default(),
-        library: ScopeConsent::default(),
-    });
-    if record.config_digest != digest {
-        // Reconfigured addon: disable both scopes before applying the new explicit setting.
-        record.config_digest = digest.clone();
-        record.player.enabled = false;
-        record.library.enabled = false;
-    }
-    let target = record.scope_mut(scope);
-    target.generation = target.generation.saturating_add(1);
-    target.enabled = enabled;
-    if enabled {
-        target.enabled_at = now;
-    }
-    let updated = record.clone();
-
-    // Immediately drop queued non-running events that became ineligible under the updated consent.
-    if let Some(queue) = state.queues.get_mut(&key) {
-        let is_running = state.running.contains(&key);
-        let mut retained = VecDeque::with_capacity(queue.len());
-        for (index, item) in queue.drain(..).enumerate() {
-            if (is_running && index == 0) || updated.is_eligible(&item.event, &item.config_digest) {
-                retained.push_back(item);
+    let updated = hearth.activity.mutate(|state| {
+        let mut changed = reconcile_install_locked(state, &household, &install.addons);
+        let record = state.consents.entry(key.clone()).or_insert_with(|| ConsentRecord {
+            household: household.clone(),
+            profile_id: request.profile_id.clone(),
+            addon: addon.authority.clone(),
+            config_digest: digest.clone(),
+            player: ScopeConsent::default(),
+            library: ScopeConsent::default(),
+        });
+        let mut reconfigured = false;
+        if record.config_digest != digest {
+            // Reconfigured addon: disable both scopes before applying the new explicit setting.
+            record.config_digest = digest.clone();
+            if record.player.enabled {
+                record.player.generation = record.player.generation.saturating_add(1);
+                record.player.enabled = false;
             }
+            if record.library.enabled {
+                record.library.generation = record.library.generation.saturating_add(1);
+                record.library.enabled = false;
+            }
+            reconfigured = true;
+            changed = true;
         }
-        *queue = retained;
-    }
-    hearth.activity.commit(state);
+        let target = record.scope_mut(scope);
+        // Repeat of an identical enabled/disabled state on the same config is idempotent so retries
+        // cannot advance generation or invalidate in-flight events.
+        if reconfigured || target.enabled != enabled || (enabled && target.generation == 0) {
+            target.generation = target.generation.saturating_add(1);
+            target.enabled = enabled;
+            if enabled {
+                target.enabled_at = now;
+            }
+            changed = true;
+        }
+        let updated = record.clone();
+
+        if changed {
+            drain_ineligible_locked(state, &key, &updated);
+        }
+        (updated, changed)
+    });
 
     response_json(
         StatusCode::OK,
@@ -538,60 +576,58 @@ async fn handle_event(
         return response_json(status, &json!({"error":code}));
     }
     if let Some(ctx) = context {
-        if is_visitor(&ctx.profile_id) {
+        if ctx.role.as_deref() == Some("visitor") || is_visitor(&ctx.profile_id) {
             return response_json(StatusCode::FORBIDDEN, &json!({"error":"visitor_disallowed"}));
         }
         if event.profile_id != ctx.profile_id {
             return response_json(StatusCode::FORBIDDEN, &json!({"error":"profile_mismatch"}));
         }
     }
+    let household = household_key(config, install);
     if event.policy_allowed == Some(false) {
+        hearth.activity.mutate(|state| ((), reconcile_install_locked(state, &household, &install.addons)));
         return response_json(
             StatusCode::OK,
             &json!({"v":1,"eventId":event.event_id,"status":"settled","reason":"policy_disallowed"}),
         );
     }
     let Some(addon) = install.addons.iter().find(|addon| addon.authority == event.addon) else {
+        hearth.activity.mutate(|state| ((), reconcile_install_locked(state, &household, &install.addons)));
         return response_json(
             StatusCode::OK,
             &json!({"v":1,"eventId":event.event_id,"status":"settled","reason":"addon_removed"}),
         );
     };
 
-    let household = household_key(config, install);
     let digest = url_digest(&addon.url);
     let key = queue_key(&household, &event.profile_id, &event.addon);
     let event_id = event.event_id.clone();
 
-    let enqueue = {
-        let mut state = hearth.activity.lock().clone();
+    enum EnqueueResult {
+        Duplicate,
+        Settled(&'static str),
+        Queued,
+    }
+
+    let result = hearth.activity.mutate(|state| {
+        let mut changed = reconcile_install_locked(state, &household, &install.addons);
         if state
             .seen
             .get(&key)
             .is_some_and(|seen| seen.iter().any(|entry| entry.event_id == event.event_id))
         {
-            return response_json(
-                StatusCode::OK,
-                &json!({"v":1,"eventId":event_id,"status":"duplicate"}),
-            );
+            return (EnqueueResult::Duplicate, changed);
         }
         if now > event.occurred_at.saturating_add(MAXIMUM_AGE_MS) {
             record_seen(&mut state.seen, &key, &event.event_id, now);
-            hearth.activity.commit(state);
-            return response_json(
-                StatusCode::OK,
-                &json!({"v":1,"eventId":event_id,"status":"settled","reason":"expired"}),
-            );
+            return (EnqueueResult::Settled("expired"), true);
         }
         let eligible = state
             .consents
             .get(&key)
             .is_some_and(|consent| consent.is_eligible(&event, &digest));
         if !eligible {
-            return response_json(
-                StatusCode::OK,
-                &json!({"v":1,"eventId":event_id,"status":"settled","reason":"ineligible"}),
-            );
+            return (EnqueueResult::Settled("ineligible"), changed);
         }
 
         record_seen(&mut state.seen, &key, &event.event_id, now);
@@ -611,23 +647,31 @@ async fn handle_event(
             attempts: 0,
             next_attempt_at: now,
         });
-        hearth.activity.commit(state);
-        true
-    };
+        changed = true;
+        (EnqueueResult::Queued, changed)
+    });
 
-    if enqueue {
-        if let Some(sender) = sender {
-            tick_queue_with(sender.as_ref(), hearth, &key, now).await;
-        } else {
-            let hearth = hearth.clone();
-            let key = key.clone();
-            tokio::spawn(async move {
-                tick_queue_with(&NetworkSender, &hearth, &key, now).await;
-            });
+    match result {
+        EnqueueResult::Duplicate => {
+            response_json(StatusCode::OK, &json!({"v":1,"eventId":event_id,"status":"duplicate"}))
+        }
+        EnqueueResult::Settled(reason) => response_json(
+            StatusCode::OK,
+            &json!({"v":1,"eventId":event_id,"status":"settled","reason":reason}),
+        ),
+        EnqueueResult::Queued => {
+            if let Some(sender) = sender {
+                tick_queue_with(sender.as_ref(), hearth, &key, now).await;
+            } else {
+                let hearth = hearth.clone();
+                let key = key.clone();
+                tokio::spawn(async move {
+                    tick_queue_with(&NetworkSender, &hearth, &key, now).await;
+                });
+            }
+            response_json(StatusCode::ACCEPTED, &json!({"v":1,"eventId":event_id,"status":"queued"}))
         }
     }
-
-    response_json(StatusCode::ACCEPTED, &json!({"v":1,"eventId":event_id,"status":"queued"}))
 }
 
 /// Pure Stremio adapter mapping (`spec/wire/activity-events-v1.md` §4).
@@ -723,52 +767,57 @@ async fn tick_queue_with(sender: &dyn Sender, hearth: &Arc<Hearth>, key: &str, n
 }
 
 fn claim_head(hearth: &Arc<Hearth>, key: &str, now: u64) -> Option<(QueuedEvent, ReadAddon)> {
-    let mut state = hearth.activity.lock().clone();
-    if state.running.contains(key) {
-        return None;
-    }
-    let mut changed = false;
-    loop {
-        let front = state.queues.get(key).and_then(VecDeque::front).cloned()?;
-        if now > front.event.occurred_at.saturating_add(MAXIMUM_AGE_MS) {
-            state.queues.get_mut(key)?.pop_front();
-            changed = true;
-            continue;
+    hearth.activity.mutate(|state| {
+        if state.running.contains(key) {
+            return (None, false);
         }
-        let consent_ok = state
-            .consents
-            .get(key)
-            .is_some_and(|consent| consent.is_eligible(&front.event, &front.config_digest));
-        if !consent_ok {
-            state.queues.get_mut(key)?.pop_front();
-            changed = true;
-            continue;
-        }
-        let addon = hearth
-            .den
-            .open(&front.sealed_config)
-            .ok()
-            .and_then(|install| install.addons.into_iter().find(|a| a.authority == front.event.addon))
-            .filter(|addon| url_digest(&addon.url) == front.config_digest);
-        let Some(addon) = addon else {
-            state.queues.get_mut(key)?.pop_front();
-            changed = true;
-            continue;
-        };
-        if front.next_attempt_at > now {
-            if changed {
-                hearth.activity.commit(state);
+        let mut changed = false;
+        loop {
+            let Some(front) = state.queues.get(key).and_then(VecDeque::front).cloned() else {
+                if state.queues.get(key).is_some_and(VecDeque::is_empty) {
+                    state.queues.remove(key);
+                    changed = true;
+                }
+                return (None, changed);
+            };
+            if now > front.event.occurred_at.saturating_add(MAXIMUM_AGE_MS) {
+                if let Some(queue) = state.queues.get_mut(key) {
+                    queue.pop_front();
+                }
+                changed = true;
+                continue;
             }
-            return None;
+            let consent_ok = state
+                .consents
+                .get(key)
+                .is_some_and(|consent| consent.is_eligible(&front.event, &front.config_digest));
+            if !consent_ok {
+                if let Some(queue) = state.queues.get_mut(key) {
+                    queue.pop_front();
+                }
+                changed = true;
+                continue;
+            }
+            let addon = hearth
+                .den
+                .open(&front.sealed_config)
+                .ok()
+                .and_then(|install| install.addons.into_iter().find(|a| a.authority == front.event.addon))
+                .filter(|addon| url_digest(&addon.url) == front.config_digest);
+            let Some(addon) = addon else {
+                if let Some(queue) = state.queues.get_mut(key) {
+                    queue.pop_front();
+                }
+                changed = true;
+                continue;
+            };
+            if front.next_attempt_at > now {
+                return (None, changed);
+            }
+            state.running.insert(key.to_owned());
+            return (Some((front, addon)), changed);
         }
-        state.running.insert(key.to_owned());
-        if changed {
-            hearth.activity.commit(state);
-        } else {
-            *hearth.activity.lock() = state;
-        }
-        return Some((front, addon));
-    }
+    })
 }
 
 async fn deliver_one(sender: &dyn Sender, addon: &ReadAddon, event: &ActivityEvent) -> DispatchOutcome {
@@ -803,49 +852,111 @@ fn finish_head(
     outcome: DispatchOutcome,
     now: u64,
 ) -> bool {
-    let mut state = hearth.activity.lock().clone();
-    state.running.remove(key);
-    let mut advance = false;
-    if let Some(queue) = state.queues.get_mut(key) {
-        if queue.front().is_some_and(|head| head.event.event_id == event_id) {
-            match outcome {
-                DispatchOutcome::Delivered | DispatchOutcome::Terminal => {
-                    queue.pop_front();
-                    advance = true;
-                }
-                #[cfg(test)]
-                DispatchOutcome::Offline => {
-                    // Offline detection does not consume an HTTP attempt.
-                    if let Some(head) = queue.front_mut() {
-                        head.next_attempt_at = now.saturating_add(OFFLINE_RECHECK_MS);
+    hearth.activity.mutate(|state| {
+        state.running.remove(key);
+        let mut advance = false;
+        let mut changed = false;
+        if let Some(queue) = state.queues.get_mut(key) {
+            if queue.front().is_some_and(|head| head.event.event_id == event_id) {
+                changed = true;
+                match outcome {
+                    DispatchOutcome::Delivered | DispatchOutcome::Terminal => {
+                        queue.pop_front();
+                        advance = true;
                     }
-                }
-                DispatchOutcome::Retryable => {
-                    if let Some(head) = queue.front_mut() {
-                        head.attempts += 1;
-                        let expires_at = head.event.occurred_at.saturating_add(MAXIMUM_AGE_MS);
-                        if head.attempts < MAX_ATTEMPTS {
-                            let next = now.saturating_add(RETRY_DELAYS_MS[head.attempts]);
-                            if next <= expires_at {
-                                head.next_attempt_at = next;
+                    #[cfg(test)]
+                    DispatchOutcome::Offline => {
+                        // Offline detection does not consume an HTTP attempt.
+                        if let Some(head) = queue.front_mut() {
+                            head.next_attempt_at = now.saturating_add(OFFLINE_RECHECK_MS);
+                        }
+                    }
+                    DispatchOutcome::Retryable => {
+                        if let Some(head) = queue.front_mut() {
+                            head.attempts += 1;
+                            let expires_at = head.event.occurred_at.saturating_add(MAXIMUM_AGE_MS);
+                            if head.attempts < MAX_ATTEMPTS {
+                                let next = now.saturating_add(RETRY_DELAYS_MS[head.attempts]);
+                                if next <= expires_at {
+                                    head.next_attempt_at = next;
+                                } else {
+                                    queue.pop_front();
+                                    advance = true;
+                                }
                             } else {
                                 queue.pop_front();
                                 advance = true;
                             }
-                        } else {
-                            queue.pop_front();
-                            advance = true;
                         }
                     }
                 }
             }
+            if queue.is_empty() {
+                state.queues.remove(key);
+                changed = true;
+            }
         }
-        if queue.is_empty() {
-            state.queues.remove(key);
+        (advance, changed)
+    })
+}
+
+/// Whenever Hearth observes a household's current `install.addons`, disable consent and drop queued
+/// non-running retries for any addon in that household that was removed or reconfigured to a new URL.
+fn reconcile_install_locked(state: &mut State, household: &str, addons: &[ReadAddon]) -> bool {
+    let mut changed = false;
+    let affected_keys: Vec<(String, Option<String>)> = state
+        .consents
+        .iter()
+        .filter(|(_, record)| record.household == household)
+        .filter_map(|(key, record)| {
+            match addons.iter().find(|addon| addon.authority == record.addon) {
+                Some(addon) => {
+                    let current = url_digest(&addon.url);
+                    (record.config_digest != current).then(|| (key.clone(), Some(current)))
+                }
+                None => (!record.config_digest.is_empty()
+                    || record.player.enabled
+                    || record.library.enabled
+                    || state.queues.contains_key(key))
+                .then(|| (key.clone(), None)),
+            }
+        })
+        .collect();
+
+    for (key, next_digest) in affected_keys {
+        if let Some(record) = state.consents.get_mut(&key) {
+            if record.player.enabled {
+                record.player.generation = record.player.generation.saturating_add(1);
+                record.player.enabled = false;
+            }
+            if record.library.enabled {
+                record.library.generation = record.library.generation.saturating_add(1);
+                record.library.enabled = false;
+            }
+            record.config_digest = next_digest.unwrap_or_default();
+            let snapshot = record.clone();
+            drain_ineligible_locked(state, &key, &snapshot);
+            changed = true;
         }
     }
-    hearth.activity.commit(state);
-    advance
+    changed
+}
+
+fn drain_ineligible_locked(state: &mut State, key: &str, consent: &ConsentRecord) {
+    let is_running = state.running.contains(key);
+    if let Some(queue) = state.queues.get_mut(key) {
+        let mut retained = VecDeque::with_capacity(queue.len());
+        for (index, item) in queue.drain(..).enumerate() {
+            if (is_running && index == 0) || consent.is_eligible(&item.event, &item.config_digest) {
+                retained.push_back(item);
+            }
+        }
+        if retained.is_empty() {
+            state.queues.remove(key);
+        } else {
+            *queue = retained;
+        }
+    }
 }
 
 fn validate_event(event: &ActivityEvent) -> Result<(), (StatusCode, &'static str)> {
@@ -1585,6 +1696,7 @@ mod tests {
         let kid_ctx = ProjectionContext {
             interface_locale: "en".into(),
             profile_id: "kid-1".into(),
+            role: Some("kid".into()),
             content_policy: ContentPolicy {
                 maximum_age: Some(12),
                 unknown_ratings: "block".into(),
@@ -1711,5 +1823,160 @@ mod tests {
             handle(&hearth, &config, "events", post_request(&ev2, Some(terminal_sender.clone()), None)).await;
         assert_eq!(terminal_sender.calls().len(), 1);
         assert!(!hearth.activity.lock().queues.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn reconfigured_addon_drains_queued_retries_and_owner_role_overrides_age_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hearth-activity.json");
+        let hearth = test_hearth(Some(file.clone()));
+        let cfg_v1 = plain_config(IID_A, &[(HEX_A, "https://addon-a.example")]);
+        let cfg_v2 = plain_config(IID_A, &[(HEX_A, "https://addon-a-new.example")]);
+        let key = queue_key(&format!("iid:{IID_A}"), "owner", ADDON_A);
+
+        // Owner with a maturity ceiling can still manage own and Kid activity settings via role="owner".
+        let owner_with_ceiling = ProjectionContext {
+            interface_locale: "en".into(),
+            profile_id: "owner".into(),
+            role: Some("owner".into()),
+            content_policy: ContentPolicy {
+                maximum_age: Some(13),
+                unknown_ratings: "block".into(),
+                revision: "r1".into(),
+            },
+            kid_approvals: HashSet::new(),
+        };
+        let (st, first) = read_json(
+            handle(
+                &hearth,
+                &cfg_v1,
+                "settings",
+                post_request(
+                    &json!({"profileId":"owner","addon":ADDON_A,"scope":"library","enabled":true}),
+                    None,
+                    Some(owner_with_ceiling.clone()),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(first["library"]["generation"], 1);
+
+        // Repeating the identical enabled setting is idempotent (no spurious generation bump).
+        let (_, repeat) = read_json(
+            handle(
+                &hearth,
+                &cfg_v1,
+                "settings",
+                post_request(
+                    &json!({"profileId":"owner","addon":ADDON_A,"scope":"library","enabled":true}),
+                    None,
+                    Some(owner_with_ceiling.clone()),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(repeat["library"]["generation"], 1);
+
+        // Owner with maturity ceiling can also manage Kid's settings; Kid with loosened policy cannot mutate.
+        let (kid_managed_st, _) = read_json(
+            handle(
+                &hearth,
+                &cfg_v1,
+                "settings",
+                post_request(
+                    &json!({"profileId":"kid-1","addon":ADDON_A,"scope":"library","enabled":true}),
+                    None,
+                    Some(owner_with_ceiling),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(kid_managed_st, StatusCode::OK);
+
+        let loosened_kid = ProjectionContext {
+            interface_locale: "en".into(),
+            profile_id: "kid-1".into(),
+            role: Some("kid".into()),
+            content_policy: ContentPolicy {
+                maximum_age: None,
+                unknown_ratings: "allow".into(),
+                revision: "r2".into(),
+            },
+            kid_approvals: HashSet::new(),
+        };
+        let (kid_mut_st, _) = read_json(
+            handle(
+                &hearth,
+                &cfg_v1,
+                "settings",
+                post_request(
+                    &json!({"profileId":"owner","addon":ADDON_A,"scope":"library","enabled":false}),
+                    None,
+                    Some(loosened_kid),
+                ),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(kid_mut_st, StatusCode::FORBIDDEN);
+
+        // Queue a pending retry under cfg_v1, then observe cfg_v2 (reconfigured URL): queued item must drain
+        // so ticks never fire to the old addon URL.
+        let offline = MockSender::new(full_manifest(), [DispatchOutcome::Offline, DispatchOutcome::Delivered]);
+        let ev = json!({
+            "v":1,"eventId":"pending-before-reconfig","profileId":"owner","addon":ADDON_A,"kind":"save",
+            "occurredAt":now_ms().saturating_add(5),"content":{"namespace":ADDON_A,"type":"series","id":"stock:shared"},
+            "locator":{"type":"series","contentId":"stock:shared"},"consentGeneration":1
+        });
+        let (enq_st, _) =
+            read_json(handle(&hearth, &cfg_v1, "events", post_request(&ev, Some(offline.clone()), None)).await)
+                .await;
+        assert_eq!(enq_st, StatusCode::ACCEPTED);
+        assert_eq!(hearth.activity.lock().queues[&key].len(), 1);
+
+        // Reading settings with cfg_v2 reconciles the household: disables old consent and drains queued retries.
+        let (_, listed) = read_json(
+            handle(&hearth, &cfg_v2, "settings", post_request(&json!({"profileId":"owner"}), None, None)).await,
+        )
+        .await;
+        assert_eq!(listed["settings"][0]["library"]["enabled"], false);
+        assert!(!hearth.activity.lock().queues.contains_key(&key));
+
+        tick_with(offline.as_ref(), &hearth, now_ms().saturating_add(60_000)).await;
+        assert!(offline.calls().is_empty(), "reconfigured addon must never receive queued retries for old URL");
+
+        // Re-enable on cfg_v2, queue an event, then advance past 24h expiry: claim_head must persist empty queue.
+        let (_, reenabled) = read_json(
+            handle(
+                &hearth,
+                &cfg_v2,
+                "settings",
+                post_request(
+                    &json!({"profileId":"owner","addon":ADDON_A,"scope":"library","enabled":true}),
+                    None,
+                    None,
+                ),
+            )
+            .await,
+        )
+        .await;
+        let gen = reenabled["library"]["generation"].as_u64().unwrap();
+        let t_expire = now_ms().saturating_add(5);
+        let ev_expire = json!({
+            "v":1,"eventId":"will-expire","profileId":"owner","addon":ADDON_A,"kind":"save",
+            "occurredAt":t_expire,"content":{"namespace":ADDON_A,"type":"series","id":"stock:shared"},
+            "locator":{"type":"series","contentId":"stock:shared"},"consentGeneration":gen
+        });
+        let _ = handle(&hearth, &cfg_v2, "events", post_request(&ev_expire, Some(offline.clone()), None)).await;
+        tick_with(offline.as_ref(), &hearth, t_expire + MAXIMUM_AGE_MS + 1).await;
+        let reloaded = test_hearth(Some(file));
+        assert!(
+            !reloaded.activity.lock().queues.contains_key(&key),
+            "expired empty queue must be persisted as removed"
+        );
     }
 }
