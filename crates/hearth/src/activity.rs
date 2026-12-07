@@ -274,10 +274,8 @@ impl Activity {
     pub(crate) fn summary(&self) -> String {
         let state = self.lock();
         let queued: usize = state.queues.values().map(VecDeque::len).sum();
-        let persisted = self
-            .file
-            .as_ref()
-            .map_or_else(|| "ram only".to_owned(), |path| path.display().to_string());
+        let persisted =
+            self.file.as_ref().map_or_else(|| "ram only".to_owned(), |path| path.display().to_string());
         format!("activity: {} consent(s), {} queued ({persisted})", state.consents.len(), queued)
     }
 
@@ -448,8 +446,8 @@ fn handle_settings(
             Some(_) => false,
             None => {
                 // Backward-compatible fallback when an older Edge caller omits `role`.
-                let restricted = ctx.content_policy.maximum_age.is_some()
-                    || ctx.content_policy.unknown_ratings == "block";
+                let restricted =
+                    ctx.content_policy.maximum_age.is_some() || ctx.content_policy.unknown_ratings == "block";
                 !restricted || (!is_mutation && !cross_profile)
             }
         };
@@ -611,10 +609,7 @@ async fn handle_event(
 
     let result = hearth.activity.mutate(|state| {
         let mut changed = reconcile_install_locked(state, &household, &install.addons);
-        if state
-            .seen
-            .get(&key)
-            .is_some_and(|seen| seen.iter().any(|entry| entry.event_id == event.event_id))
+        if state.seen.get(&key).is_some_and(|seen| seen.iter().any(|entry| entry.event_id == event.event_id))
         {
             return (EnqueueResult::Duplicate, changed);
         }
@@ -622,10 +617,7 @@ async fn handle_event(
             record_seen(&mut state.seen, &key, &event.event_id, now);
             return (EnqueueResult::Settled("expired"), true);
         }
-        let eligible = state
-            .consents
-            .get(&key)
-            .is_some_and(|consent| consent.is_eligible(&event, &digest));
+        let eligible = state.consents.get(&key).is_some_and(|consent| consent.is_eligible(&event, &digest));
         if !eligible {
             return (EnqueueResult::Settled("ineligible"), changed);
         }
@@ -833,11 +825,9 @@ async fn deliver_one(sender: &dyn Sender, addon: &ReadAddon, event: &ActivityEve
     {
         return DispatchOutcome::Terminal;
     }
-    let Some(url) = crate::read::resource_url(
-        addon,
-        &[mapped.resource, &mapped.kind_type, &mapped.id],
-        &mapped.extra,
-    ) else {
+    let Some(url) =
+        crate::read::resource_url(addon, &[mapped.resource, &mapped.kind_type, &mapped.id], &mapped.extra)
+    else {
         return DispatchOutcome::Terminal;
     };
     sender.send(addon, url).await
@@ -845,13 +835,7 @@ async fn deliver_one(sender: &dyn Sender, addon: &ReadAddon, event: &ActivityEve
 
 /// Settles or reschedules the head of `key`. Returns `true` when the head settled and the next
 /// queued event may be attempted immediately.
-fn finish_head(
-    hearth: &Arc<Hearth>,
-    key: &str,
-    event_id: &str,
-    outcome: DispatchOutcome,
-    now: u64,
-) -> bool {
+fn finish_head(hearth: &Arc<Hearth>, key: &str, event_id: &str, outcome: DispatchOutcome, now: u64) -> bool {
     hearth.activity.mutate(|state| {
         state.running.remove(key);
         let mut advance = false;
@@ -908,18 +892,16 @@ fn reconcile_install_locked(state: &mut State, household: &str, addons: &[ReadAd
         .consents
         .iter()
         .filter(|(_, record)| record.household == household)
-        .filter_map(|(key, record)| {
-            match addons.iter().find(|addon| addon.authority == record.addon) {
-                Some(addon) => {
-                    let current = url_digest(&addon.url);
-                    (record.config_digest != current).then(|| (key.clone(), Some(current)))
-                }
-                None => (!record.config_digest.is_empty()
-                    || record.player.enabled
-                    || record.library.enabled
-                    || state.queues.contains_key(key))
-                .then(|| (key.clone(), None)),
+        .filter_map(|(key, record)| match addons.iter().find(|addon| addon.authority == record.addon) {
+            Some(addon) => {
+                let current = url_digest(&addon.url);
+                (record.config_digest != current).then(|| (key.clone(), Some(current)))
             }
+            None => (!record.config_digest.is_empty()
+                || record.player.enabled
+                || record.library.enabled
+                || state.queues.contains_key(key))
+            .then(|| (key.clone(), None)),
         })
         .collect();
 
@@ -984,11 +966,8 @@ fn validate_event(event: &ActivityEvent) -> Result<(), (StatusCode, &'static str
         }
     }
     let has_video = event.video.is_some();
-    let has_locator_video = event
-        .locator
-        .video_id
-        .as_ref()
-        .is_some_and(|value| !value.is_empty() && value.len() <= 4096);
+    let has_locator_video =
+        event.locator.video_id.as_ref().is_some_and(|value| !value.is_empty() && value.len() <= 4096);
     if event.locator.video_id.is_some() != has_locator_video || has_video != has_locator_video {
         return Err((StatusCode::BAD_REQUEST, "bad_event"));
     }
@@ -1041,9 +1020,7 @@ fn valid_content(content: &ContentIdentity) -> bool {
 fn valid_profile_id(profile_id: &str) -> bool {
     !profile_id.is_empty()
         && profile_id.len() <= 128
-        && profile_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        && profile_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
 }
 
 fn is_visitor(profile_id: &str) -> bool {
@@ -1203,15 +1180,18 @@ mod tests {
 
     fn test_hearth(file: Option<PathBuf>) -> Arc<Hearth> {
         let den = Den::from_env(|_| String::new(), "", "");
-        Hearth::new(None, None, None, None, den, Limits::default(), Options { activity_file: file, ..Options::default() })
+        Hearth::new(
+            None,
+            None,
+            None,
+            None,
+            den,
+            Limits::default(),
+            Options { activity_file: file, ..Options::default() },
+        )
     }
 
-    fn activity_headers(
-        product: &str,
-        client_version: i64,
-        contract: i64,
-        wire: i64,
-    ) -> hyper::HeaderMap {
+    fn activity_headers(product: &str, client_version: i64, contract: i64, wire: i64) -> hyper::HeaderMap {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("x-den-client", product.parse().unwrap());
         headers.insert("x-den-client-version", client_version.to_string().parse().unwrap());
@@ -1412,27 +1392,18 @@ mod tests {
         let video_unwatched = ActivityEvent { kind: EventKind::Unwatched, ..video_watched.clone() };
         assert_eq!(
             map_stremio_request(&video_unwatched).unwrap().extra,
-            vec![
-                ("action".into(), "unwatched".into()),
-                ("videoId".into(), "stock:shared:s1e2".into()),
-            ]
+            vec![("action".into(), "unwatched".into()), ("videoId".into(), "stock:shared:s1e2".into()),]
         );
 
-        let content_watched = ActivityEvent {
-            video: None,
-            locator: content_locator.clone(),
-            ..video_watched.clone()
-        };
+        let content_watched =
+            ActivityEvent { video: None, locator: content_locator.clone(), ..video_watched.clone() };
         assert_eq!(
             map_stremio_request(&content_watched).unwrap().extra,
             vec![("action".into(), "watched".into())]
         );
 
         let save = ActivityEvent { kind: EventKind::Save, ..content_watched.clone() };
-        assert_eq!(
-            map_stremio_request(&save).unwrap().extra,
-            vec![("action".into(), "libraryAdd".into())]
-        );
+        assert_eq!(map_stremio_request(&save).unwrap().extra, vec![("action".into(), "libraryAdd".into())]);
 
         let remove = ActivityEvent { kind: EventKind::Remove, ..content_watched };
         assert_eq!(
@@ -1518,13 +1489,8 @@ mod tests {
             "positionMillis":1200,"durationMillis":2400000,"consentGeneration":1
         });
         let (st, _) = read_json(
-            handle(
-                &hearth,
-                &config,
-                "events",
-                post_request(&player_event, Some(retry_sender.clone()), None),
-            )
-            .await,
+            handle(&hearth, &config, "events", post_request(&player_event, Some(retry_sender.clone()), None))
+                .await,
         )
         .await;
         assert_eq!(st, StatusCode::ACCEPTED);
@@ -1592,14 +1558,16 @@ mod tests {
             "occurredAt":t0 + 100,"content":{"namespace":ADDON_A,"type":"series","id":"stock:shared"},
             "locator":{"type":"series","contentId":"stock:shared"},"consentGeneration":1
         });
-        let (st1, _) =
-            read_json(handle(&hearth, &config, "events", post_request(&save, Some(sender.clone()), None)).await)
-                .await;
+        let (st1, _) = read_json(
+            handle(&hearth, &config, "events", post_request(&save, Some(sender.clone()), None)).await,
+        )
+        .await;
         assert_eq!(st1, StatusCode::ACCEPTED);
         // Duplicate upload of save-1 is idempotently accepted without enqueueing a second copy.
-        let (st_dup, dup_body) =
-            read_json(handle(&hearth, &config, "events", post_request(&save, Some(sender.clone()), None)).await)
-                .await;
+        let (st_dup, dup_body) = read_json(
+            handle(&hearth, &config, "events", post_request(&save, Some(sender.clone()), None)).await,
+        )
+        .await;
         assert_eq!(st_dup, StatusCode::OK);
         assert_eq!(dup_body["status"], "duplicate");
 
@@ -1626,9 +1594,11 @@ mod tests {
     #[tokio::test]
     async fn household_profile_visitor_and_reconfigured_addon_boundaries_hold() {
         let hearth = test_hearth(None);
-        let cfg_a1 = plain_config(IID_A, &[(HEX_A, "https://addon-a.example"), (HEX_B, "https://addon-b.example")]);
+        let cfg_a1 =
+            plain_config(IID_A, &[(HEX_A, "https://addon-a.example"), (HEX_B, "https://addon-b.example")]);
         let cfg_a_reconfigured = plain_config(IID_A, &[(HEX_A, "https://addon-a-new.example")]);
-        let cfg_b = plain_config(IID_B, &[(HEX_A, "https://addon-a.example"), (HEX_B, "https://addon-b.example")]);
+        let cfg_b =
+            plain_config(IID_B, &[(HEX_A, "https://addon-a.example"), (HEX_B, "https://addon-b.example")]);
         let sender = MockSender::new(full_manifest(), []);
 
         // Visitor is always refused.
@@ -1674,7 +1644,8 @@ mod tests {
 
         // Reconfigured addon URL in hh-A receives nothing further until re-enabled.
         let (_, reconf_body) = read_json(
-            handle(&hearth, &cfg_a_reconfigured, "events", post_request(&ev, Some(sender.clone()), None)).await,
+            handle(&hearth, &cfg_a_reconfigured, "events", post_request(&ev, Some(sender.clone()), None))
+                .await,
         )
         .await;
         assert_eq!(reconf_body["reason"], "ineligible");
@@ -1705,13 +1676,7 @@ mod tests {
             kid_approvals: HashSet::new(),
         };
         let (mismatch_status, _) = read_json(
-            handle(
-                &hearth,
-                &cfg_a1,
-                "events",
-                post_request(&ev, Some(sender.clone()), Some(kid_ctx)),
-            )
-            .await,
+            handle(&hearth, &cfg_a1, "events", post_request(&ev, Some(sender.clone()), Some(kid_ctx))).await,
         )
         .await;
         assert_eq!(mismatch_status, StatusCode::FORBIDDEN);
@@ -1745,16 +1710,13 @@ mod tests {
                 "occurredAt":base_t + index,"content":{"namespace":ADDON_A,"type":"series","id":"stock:shared"},
                 "locator":{"type":"series","contentId":"stock:shared"},"consentGeneration":1
             });
-            let _ =
-                handle(&hearth, &config, "events", post_request(&ev, Some(offline.clone()), None)).await;
+            let _ = handle(&hearth, &config, "events", post_request(&ev, Some(offline.clone()), None)).await;
         }
         // Reload from disk to verify persistence and exact 256-event FIFO bound.
         let reloaded = test_hearth(Some(file));
         let key = queue_key(&format!("iid:{IID_A}"), "owner", ADDON_A);
-        let queue_ids: Vec<String> = reloaded.activity.lock().queues[&key]
-            .iter()
-            .map(|item| item.event.event_id.clone())
-            .collect();
+        let queue_ids: Vec<String> =
+            reloaded.activity.lock().queues[&key].iter().map(|item| item.event.event_id.clone()).collect();
         assert_eq!(queue_ids.len(), MAXIMUM_EVENTS);
         assert_eq!(queue_ids.first().map(String::as_str), Some("ev-1"));
         assert_eq!(queue_ids.last().map(String::as_str), Some("ev-256"));
@@ -1926,28 +1888,34 @@ mod tests {
 
         // Queue a pending retry under cfg_v1, then observe cfg_v2 (reconfigured URL): queued item must drain
         // so ticks never fire to the old addon URL.
-        let offline = MockSender::new(full_manifest(), [DispatchOutcome::Offline, DispatchOutcome::Delivered]);
+        let offline =
+            MockSender::new(full_manifest(), [DispatchOutcome::Offline, DispatchOutcome::Delivered]);
         let ev = json!({
             "v":1,"eventId":"pending-before-reconfig","profileId":"owner","addon":ADDON_A,"kind":"save",
             "occurredAt":now_ms().saturating_add(5),"content":{"namespace":ADDON_A,"type":"series","id":"stock:shared"},
             "locator":{"type":"series","contentId":"stock:shared"},"consentGeneration":1
         });
-        let (enq_st, _) =
-            read_json(handle(&hearth, &cfg_v1, "events", post_request(&ev, Some(offline.clone()), None)).await)
-                .await;
+        let (enq_st, _) = read_json(
+            handle(&hearth, &cfg_v1, "events", post_request(&ev, Some(offline.clone()), None)).await,
+        )
+        .await;
         assert_eq!(enq_st, StatusCode::ACCEPTED);
         assert_eq!(hearth.activity.lock().queues[&key].len(), 1);
 
         // Reading settings with cfg_v2 reconciles the household: disables old consent and drains queued retries.
         let (_, listed) = read_json(
-            handle(&hearth, &cfg_v2, "settings", post_request(&json!({"profileId":"owner"}), None, None)).await,
+            handle(&hearth, &cfg_v2, "settings", post_request(&json!({"profileId":"owner"}), None, None))
+                .await,
         )
         .await;
         assert_eq!(listed["settings"][0]["library"]["enabled"], false);
         assert!(!hearth.activity.lock().queues.contains_key(&key));
 
         tick_with(offline.as_ref(), &hearth, now_ms().saturating_add(60_000)).await;
-        assert!(offline.calls().is_empty(), "reconfigured addon must never receive queued retries for old URL");
+        assert!(
+            offline.calls().is_empty(),
+            "reconfigured addon must never receive queued retries for old URL"
+        );
 
         // Re-enable on cfg_v2, queue an event, then advance past 24h expiry: claim_head must persist empty queue.
         let (_, reenabled) = read_json(
@@ -1971,7 +1939,8 @@ mod tests {
             "occurredAt":t_expire,"content":{"namespace":ADDON_A,"type":"series","id":"stock:shared"},
             "locator":{"type":"series","contentId":"stock:shared"},"consentGeneration":gen
         });
-        let _ = handle(&hearth, &cfg_v2, "events", post_request(&ev_expire, Some(offline.clone()), None)).await;
+        let _ =
+            handle(&hearth, &cfg_v2, "events", post_request(&ev_expire, Some(offline.clone()), None)).await;
         tick_with(offline.as_ref(), &hearth, t_expire + MAXIMUM_AGE_MS + 1).await;
         let reloaded = test_hearth(Some(file));
         assert!(

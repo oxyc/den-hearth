@@ -5,7 +5,9 @@ use tokio::sync::watch;
 use crate::application::{Hearth, Limits, Options};
 use crate::route::Service;
 use crate::server::{adopt_inherited, bind, serve_until, shutdown_signal, DRAIN_GRACE};
-use crate::{activity, admit, alloc, den, env, inproc, jobs, media, playback, ports, scout, services, sock, wanted};
+use crate::{
+    activity, admit, alloc, den, env, inproc, jobs, media, playback, ports, scout, services, sock, wanted,
+};
 
 const DEFAULT_PORT: u16 = 8090;
 
