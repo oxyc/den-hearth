@@ -118,6 +118,10 @@ where
     if let Some(reader) = parts.extensions.get::<read::TestReader>() {
         request.extensions_mut().insert(reader.clone());
     }
+    #[cfg(test)]
+    if let Some(sender) = parts.extensions.get::<crate::activity::TestSender>() {
+        request.extensions_mut().insert(sender.clone());
+    }
 
     let path = request.uri().path().to_string();
     let response = if path == "/manifest.json" {
@@ -171,6 +175,15 @@ where
             sources.subtitles.as_deref(),
         )));
         read::handle(hearth, config, operation, request).await
+    } else if let Some(operation) = activity_operation(&path) {
+        let Some((config, _)) = opened.personal.as_ref() else {
+            return refused(StatusCode::BAD_REQUEST);
+        };
+        let Some(context) = projection_context.clone() else {
+            return refused(StatusCode::BAD_REQUEST);
+        };
+        request.extensions_mut().insert(context);
+        crate::activity::handle(hearth, config, operation, request).await
     } else if path == "/jobs" || path.starts_with("/jobs/") {
         let config = opened
             .personal
@@ -325,6 +338,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         }
         path if path.starts_with("/meta/") => matches!(method, Method::GET | Method::HEAD),
         path if read_operation(path).is_some() => method == Method::POST,
+        path if activity_operation(path).is_some() => method == Method::POST,
         _ => false,
     };
     if !allowed || operation.body.is_some() != matches!(method, Method::POST | Method::PUT) {
@@ -351,6 +365,7 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
         "x-den-client-generation",
         "x-den-client-version",
         "x-den-read-resources",
+        "x-den-addon-activity",
         "x-den-library-wire",
         "x-den-interface-locale",
     ] {
@@ -371,6 +386,11 @@ fn operation_request(headers: &hyper::HeaderMap, operation: Operation) -> Option
 fn read_operation(path: &str) -> Option<&str> {
     let operation = path.strip_prefix("/read/")?;
     matches!(operation, "addons" | "catalog" | "metadata" | "sources" | "subtitles").then_some(operation)
+}
+
+fn activity_operation(path: &str) -> Option<&str> {
+    let operation = path.strip_prefix("/activity/")?;
+    matches!(operation, "settings" | "events").then_some(operation)
 }
 
 fn manifest(opened: &Opened, method: &Method) -> Response<Body> {

@@ -37,6 +37,7 @@ struct Dispatch<'a> {
 pub(crate) struct ProjectionContext {
     pub(crate) interface_locale: String,
     pub(crate) profile_id: String,
+    pub(crate) role: Option<String>,
     pub(crate) content_policy: ContentPolicy,
     pub(crate) kid_approvals: HashSet<ApprovedContent>,
 }
@@ -63,6 +64,8 @@ pub(crate) struct ApprovedContent {
 pub(crate) struct ProjectionInput {
     interface_locale: String,
     profile_id: String,
+    #[serde(default)]
+    role: Option<String>,
     content_policy: ContentPolicyInput,
     #[serde(default)]
     kid_approvals: Vec<ApprovalInput>,
@@ -95,6 +98,7 @@ impl ProjectionContext {
         let context = Self {
             interface_locale: input.interface_locale,
             profile_id: input.profile_id,
+            role: input.role,
             content_policy: ContentPolicy {
                 maximum_age,
                 unknown_ratings: input.content_policy.unknown_ratings,
@@ -118,6 +122,7 @@ impl ProjectionContext {
             && !self.profile_id.is_empty()
             && self.profile_id.len() <= 128
             && self.profile_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            && self.role.as_deref().is_none_or(|role| matches!(role, "owner" | "kid" | "adult" | "visitor"))
             && self.content_policy.maximum_age.is_none_or(|age| age <= 18)
             && matches!(self.content_policy.unknown_ratings.as_str(), "allow" | "block")
             && !self.content_policy.revision.is_empty()
@@ -558,7 +563,7 @@ fn validate_identity(request: &Value, addon: &ReadAddon) -> Result<(), (StatusCo
     Ok(())
 }
 
-fn resource_allowed(
+pub(crate) fn resource_allowed(
     manifest: &Value,
     name: &str,
     ty: &str,
@@ -666,7 +671,11 @@ async fn fetch(addon: &ReadAddon, path: &[&str], arguments: &[(String, String)])
     den_scout::sources::new_source_client().json(url).await.ok()
 }
 
-fn resource_url(addon: &ReadAddon, path: &[&str], arguments: &[(String, String)]) -> Option<reqwest::Url> {
+pub(crate) fn resource_url(
+    addon: &ReadAddon,
+    path: &[&str],
+    arguments: &[(String, String)],
+) -> Option<reqwest::Url> {
     let mut url = reqwest::Url::parse(&addon.url).ok()?;
     {
         let mut segments = url.path_segments_mut().ok()?;
@@ -1618,6 +1627,7 @@ mod tests {
         ProjectionContext {
             interface_locale: locale.into(),
             profile_id: "owner".into(),
+            role: Some("owner".into()),
             content_policy: ContentPolicy {
                 maximum_age: None,
                 unknown_ratings: "allow".into(),
@@ -1631,6 +1641,7 @@ mod tests {
         ProjectionContext {
             interface_locale: "en-US".into(),
             profile_id: "kid".into(),
+            role: Some("kid".into()),
             content_policy: ContentPolicy {
                 maximum_age: Some(12),
                 unknown_ratings: "block".into(),

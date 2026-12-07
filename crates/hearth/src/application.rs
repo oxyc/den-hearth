@@ -13,7 +13,7 @@ use crate::media::Guarded;
 use crate::route::{Service, Target};
 
 use crate::Body;
-use crate::{admit, den, guest, jobs, media, playback, read, route, wake, wanted};
+use crate::{activity, admit, den, guest, jobs, media, playback, read, route, wake, wanted};
 
 pub(crate) struct Hearth {
     pub(crate) reel: Option<Arc<den_reel::AppState>>,
@@ -34,6 +34,8 @@ pub(crate) struct Hearth {
     pub(crate) wanted: wanted::Wanted,
     /// Durable neutral preparation jobs and their one-way legacy cutover marker.
     pub(crate) jobs: jobs::Jobs,
+    /// Durable opt-in addon activity consent and bounded FIFO forwarding queues.
+    pub(crate) activity: activity::Activity,
     /// Permissioned local controller socket. It carries target registration only, never queue credentials.
     pub(crate) controller_socket: std::path::PathBuf,
 }
@@ -52,6 +54,7 @@ pub(crate) struct Options {
     /// Where the wanted lists are kept across a restart; None keeps them in RAM only.
     pub(crate) wanted_file: Option<std::path::PathBuf>,
     pub(crate) jobs_file: Option<std::path::PathBuf>,
+    pub(crate) activity_file: Option<std::path::PathBuf>,
     pub(crate) controller_socket: Option<std::path::PathBuf>,
 }
 
@@ -85,6 +88,7 @@ impl Hearth {
             playback: playback::Playback::new(options.managed_playback),
             wanted: wanted::Wanted::new(Box::new(wanted::InProcess), options.wanted_file),
             jobs: jobs::Jobs::new(options.jobs_file),
+            activity: activity::Activity::new(options.activity_file),
             controller_socket: options
                 .controller_socket
                 .unwrap_or_else(|| "/run/den-controller/controller.sock".into()),
@@ -174,6 +178,7 @@ where
     match target {
         Target::Metrics => metrics(hearth, req.method(), req.headers()),
         Target::ReadCapabilities => read::capabilities(req.method(), req.headers()),
+        Target::ActivityCapabilities => activity::capabilities(req.method(), req.headers()),
         Target::Health => json(StatusCode::OK, &health(hearth).await),
         Target::Scout(path) => match with_path(req, &path) {
             Some(req) => {
@@ -263,6 +268,7 @@ where
         den::Route::JobsSeasonCatalog => jobs::season_catalog(hearth, req).await,
         den::Route::WakeTarget(config) => wake::handle(hearth, &config, req).await,
         den::Route::Read(config, operation) => read::handle(hearth, &config, &operation, req).await,
+        den::Route::Activity(config, operation) => activity::handle(hearth, &config, &operation, req).await,
         den::Route::Guest => guest::handle(hearth, req).await,
         den::Route::Sidecar(token, track) => playback::sidecar(hearth, &token, track, req).await,
         den::Route::Receipt(token) => playback::receipt(hearth, &token, req).await,
