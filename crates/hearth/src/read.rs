@@ -558,7 +558,7 @@ fn validate_identity(request: &Value, addon: &ReadAddon) -> Result<(), (StatusCo
     Ok(())
 }
 
-fn resource_allowed(
+pub(crate) fn resource_allowed(
     manifest: &Value,
     name: &str,
     ty: &str,
@@ -666,7 +666,11 @@ async fn fetch(addon: &ReadAddon, path: &[&str], arguments: &[(String, String)])
     den_scout::sources::new_source_client().json(url).await.ok()
 }
 
-fn resource_url(addon: &ReadAddon, path: &[&str], arguments: &[(String, String)]) -> Option<reqwest::Url> {
+pub(crate) fn resource_url(
+    addon: &ReadAddon,
+    path: &[&str],
+    arguments: &[(String, String)],
+) -> Option<reqwest::Url> {
     let mut url = reqwest::Url::parse(&addon.url).ok()?;
     {
         let mut segments = url.path_segments_mut().ok()?;

@@ -12,6 +12,8 @@ pub enum Target {
     Metrics,
     /// Version gate for the provider-neutral read-resource contract.
     ReadCapabilities,
+    /// Version gate for the opt-in addon activity-events contract.
+    ActivityCapabilities,
     /// `/reel/<rest>`, served as `/<rest>`.
     Reel(String),
     /// `/subs/<rest>`, served as `/<rest>`.
@@ -67,6 +69,9 @@ pub fn target(path: &str) -> Target {
     }
     if path == "/read/capabilities" {
         return Target::ReadCapabilities;
+    }
+    if path == "/activity/capabilities" {
+        return Target::ActivityCapabilities;
     }
     if let Some(rest) = mounted(path, "/reel") {
         return Target::Reel(rest);
@@ -142,6 +147,8 @@ pub fn classify(target: &Target, method: &Method) -> Class {
         Target::Health => control,
         Target::ReadCapabilities if read || *method == Method::OPTIONS => control,
         Target::ReadCapabilities => bulk(None),
+        Target::ActivityCapabilities if read || *method == Method::OPTIONS => control,
+        Target::ActivityCapabilities => bulk(None),
         Target::Metrics if read => control,
         Target::Metrics => bulk(None),
         Target::NotFound => bulk(None),
@@ -176,6 +183,7 @@ pub fn classify(target: &Target, method: &Method) -> Class {
             Route::Jobs(_, _) | Route::JobsCutover | Route::JobsSeasonCatalog => bulk(None),
             Route::WakeTarget(_) => bulk(None),
             Route::Read(_, _) => bulk(None),
+            Route::Activity(_, _) => bulk(None),
             Route::Guest => bulk(None),
             Route::Sidecar(_, _) => bulk(None),
             Route::NotFound => bulk(None),

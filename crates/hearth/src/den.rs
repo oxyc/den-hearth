@@ -71,6 +71,8 @@ pub enum Route {
     WakeTarget(String),
     /// `/den/<config>/read/<operation>`: provider-neutral configured-addon resources.
     Read(String, String),
+    /// `/den/<config>/activity/<operation>`: opt-in Stremio player and library activity forwarding.
+    Activity(String, String),
     /// A path as Scout, Subtitles or Reel routes it.
     Scout(String),
     Subs(String),
@@ -139,6 +141,9 @@ pub fn route(path: &str) -> Route {
         (config, Some("wanted")) if third.is_none() => Route::Wanted(config.to_string()),
         (config, Some("read")) if third.is_some() && segments.next().is_none() => {
             Route::Read(config.to_string(), third.unwrap().to_string())
+        }
+        (config, Some("activity")) if third.is_some() && segments.next().is_none() => {
+            Route::Activity(config.to_string(), third.unwrap().to_string())
         }
         (config, Some("jobs")) => {
             let mut rest = String::from("/");
@@ -359,6 +364,7 @@ impl Den {
             | Route::Jobs(_, _)
             | Route::WakeTarget(_)
             | Route::Read(_, _)
+            | Route::Activity(_, _)
             | Route::Scout(_)
             | Route::Subs(_)
             | Route::Reel(_)

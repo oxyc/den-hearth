@@ -196,6 +196,99 @@ impl SourceClient {
         }
         serde_json::from_slice(&bytes).map_err(|_| JsonError::Invalid)
     }
+
+    /// Fetch a configured addon's manifest for activity forwarding, distinguishing retryable
+    /// network/server errors from terminal 4xx/SSRF/JSON failures without leaking URLs.
+    pub async fn fetch_manifest(&self, url: url::Url) -> ManifestDelivery {
+        const MAX_JSON: usize = 4 * 1024 * 1024;
+        let Ok(request) = self.client.get(url).build() else {
+            return ManifestDelivery::Terminal;
+        };
+        let response = match self.do_request(request).await {
+            Ok(response) => response,
+            Err(err) => {
+                return if is_permission_denied(&*err) {
+                    ManifestDelivery::Terminal
+                } else {
+                    ManifestDelivery::Retryable
+                };
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            return if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
+                ManifestDelivery::Retryable
+            } else {
+                ManifestDelivery::Terminal
+            };
+        }
+        if response.content_length().is_some_and(|length| length > MAX_JSON as u64) {
+            return ManifestDelivery::Terminal;
+        }
+        let mut bytes = Vec::new();
+        let mut body = response.bytes_stream();
+        while let Some(chunk) = body.next().await {
+            let Ok(chunk) = chunk else {
+                return ManifestDelivery::Retryable;
+            };
+            if bytes.len().saturating_add(chunk.len()) > MAX_JSON {
+                return ManifestDelivery::Terminal;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => ManifestDelivery::Loaded(value),
+            Err(_) => ManifestDelivery::Terminal,
+        }
+    }
+
+    /// Deliver one Stremio `player` or `library` activity request (`activity-events-v1`).
+    /// The response body is ignored; only HTTP status and transport classification matter.
+    pub async fn deliver_activity(&self, url: url::Url) -> ActivityDelivery {
+        let Ok(request) = self.client.get(url).build() else {
+            return ActivityDelivery::Terminal;
+        };
+        match self.do_request(request).await {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    ActivityDelivery::Delivered
+                } else if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
+                    ActivityDelivery::Retryable
+                } else {
+                    ActivityDelivery::Terminal
+                }
+            }
+            Err(err) => {
+                if is_permission_denied(&*err) {
+                    ActivityDelivery::Terminal
+                } else {
+                    ActivityDelivery::Retryable
+                }
+            }
+        }
+    }
+}
+
+fn is_permission_denied(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Outcome of delivering one Stremio activity request without leaking household addon URLs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityDelivery {
+    Delivered,
+    Retryable,
+    Terminal,
+}
+
+/// Outcome of loading a configured addon's manifest for activity eligibility.
+#[derive(Debug)]
+pub enum ManifestDelivery {
+    Loaded(serde_json::Value),
+    Retryable,
+    Terminal,
 }
 
 /// Why a configured addon's bounded JSON resource could not be read. It deliberately carries no URL because the
