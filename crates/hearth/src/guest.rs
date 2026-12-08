@@ -43,6 +43,21 @@ struct Host {
     reel: Option<String>,
 }
 
+impl Host {
+    fn is_empty(&self) -> bool {
+        self.den.is_none() && self.scout.is_none() && self.subs.is_none() && self.reel.is_none()
+    }
+}
+
+fn is_member_owner(owner: &str) -> bool {
+    owner == "edge:lan"
+        || owner.strip_prefix("household:").is_some_and(|id| {
+            !id.is_empty()
+                && owner.len() <= 128
+                && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Operation {
@@ -79,7 +94,9 @@ where
 {
     let (parts, body) = req.into_parts();
     let owner = parts.headers.get("x-den-owner").and_then(|value| value.to_str().ok());
-    if !playback::trusted_edge(hearth, &parts) || !owner.is_some_and(den_remux::is_grant_owner) {
+    let is_grant = owner.is_some_and(den_remux::is_grant_owner);
+    let is_member = !is_grant && owner.is_some_and(is_member_owner);
+    if !playback::trusted_edge(hearth, &parts) || !(is_grant || is_member) {
         return den_http::not_found();
     }
     if parts.method != Method::POST || !json_content_type(&parts.headers) {
@@ -92,6 +109,17 @@ where
         };
     let Ok(input) = serde_json::from_slice::<Input>(&bytes) else { return refused(StatusCode::BAD_REQUEST) };
     let Input { personal, host, projection_context, request: operation } = input;
+    // Household members use this overlay only for Edge-authenticated projection promotion on their own install
+    // (`/read/*` and `/jobs/targets/resolve`), never to combine host credentials or invoke guest playback routes.
+    if is_member
+        && (!host.is_empty()
+            || personal.is_none()
+            || projection_context.is_none()
+            || operation.method != "POST"
+            || (read_operation(&operation.path).is_none() && operation.path != "/jobs/targets/resolve"))
+    {
+        return refused(StatusCode::BAD_REQUEST);
+    }
     // Only this already-authenticated outer envelope can become a request extension. The forwarded operation body
     // and arbitrary public request headers are never projection authority.
     let projection_context = projection_context.and_then(read::ProjectionContext::from_trusted);
@@ -102,7 +130,9 @@ where
         return refused(StatusCode::BAD_REQUEST);
     };
     // Edge proves managed playback on the outer RPC. A browser cannot smuggle this internal marker in its body.
-    request.headers_mut().insert("x-den-managed-playback", HeaderValue::from_static("1"));
+    if is_grant {
+        request.headers_mut().insert("x-den-managed-playback", HeaderValue::from_static("1"));
+    }
     request.headers_mut().insert(
         "x-den-edge-secret",
         parts.headers.get("x-den-edge-secret").expect("trusted Edge presented a secret").clone(),
@@ -168,12 +198,14 @@ where
                 .expect("validated interface locale is a header value"),
         );
         request.extensions_mut().insert(context);
-        let sources = playback_sources(&opened);
-        request.extensions_mut().insert(read::PlaybackScope(playback::guest_scope(
-            opened.personal.as_ref().map(|(segment, _)| segment.as_str()),
-            sources.remux_scout.as_deref(),
-            sources.subtitles.as_deref(),
-        )));
+        if is_grant {
+            let sources = playback_sources(&opened);
+            request.extensions_mut().insert(read::PlaybackScope(playback::guest_scope(
+                opened.personal.as_ref().map(|(segment, _)| segment.as_str()),
+                sources.remux_scout.as_deref(),
+                sources.subtitles.as_deref(),
+            )));
+        }
         read::handle(hearth, config, operation, request).await
     } else if let Some(operation) = activity_operation(&path) {
         let Some((config, _)) = opened.personal.as_ref() else {
@@ -207,7 +239,13 @@ where
     } else {
         resource(hearth, &opened, request).await
     };
-    scrub(response, owner.expect("checked owner"), &opened).await
+    if is_grant {
+        scrub(response, owner.expect("checked owner"), &opened).await
+    } else {
+        let mut response = response;
+        response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
 }
 
 fn playback_sources(opened: &Opened) -> PlaybackSources<'_> {
@@ -677,6 +715,25 @@ mod tests {
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(!text.contains("personal") && !text.contains("host-subs"), "{text}");
         assert!(text.contains("~deadbeef"), "{text}");
+    }
+
+    #[test]
+    fn member_owner_matches_trusted_edge_household_and_lan_owners_only() {
+        assert!(is_member_owner("edge:lan"));
+        assert!(is_member_owner("household:0123456789abcdef"));
+        assert!(is_member_owner("household:lib_A-9"));
+        for rejected in [
+            "",
+            "forged",
+            "household:",
+            "household:a:b",
+            "household:a/b",
+            "install:deadbeef",
+            "grant:deadbeef",
+            &format!("household:{}", "a".repeat(120)),
+        ] {
+            assert!(!is_member_owner(rejected), "{rejected}");
+        }
     }
 
     #[tokio::test]

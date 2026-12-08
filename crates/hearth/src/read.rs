@@ -3443,4 +3443,182 @@ mod tests {
             assert_eq!(row["tested"], true, "{feature}");
         }
     }
+
+    #[tokio::test]
+    async fn member_overlay_serves_read_and_jobs_target_resolve_with_direct_playback_scope() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let segment = fixture_managed_segment();
+        let (hearth, _) = routed_fixture_hearth_for(segment.clone());
+        hearth.jobs.set_phase_for_test("active");
+
+        let send_member = |owner: &str, body: Value| {
+            let hearth = hearth.clone();
+            let reader: Arc<dyn Reader> = fixture.clone();
+            let owner = owner.to_owned();
+            async move {
+                let request = Request::post("/den/_guest")
+                    .header("content-type", "application/json")
+                    .header("x-den-edge-secret", "edge-secret")
+                    .header("x-den-owner", owner.as_str())
+                    .header("x-den-read-resources", "1")
+                    .header("x-den-client", "web")
+                    .header("x-den-client-version", "411")
+                    .header("x-den-client-generation", "1")
+                    .header("x-den-library-wire", "6")
+                    .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+                    .extension(TestReader(reader))
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+                let response = crate::handle(hearth, None, false, request).await;
+                let status = response.status();
+                let cache =
+                    response.headers().get("cache-control").and_then(|v| v.to_str().ok()).map(str::to_owned);
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, cache, value)
+            }
+        };
+
+        let ctx = projection("en-US", None, "allow", json!([]));
+        let content = json!({"namespace":AUTHORITY,"type":"series","id":"stock:shared"});
+        let video = json!({"content":content,"id":"episode:live"});
+        for owner in ["household:0123456789abcdef", "edge:lan"] {
+            // /read/sources via member overlay (no `host` field, exact den-edge member_read_overlay_body shape).
+            let (status, cache, sources) = send_member(
+                owner,
+                json!({
+                    "personal": segment,
+                    "projectionContext": ctx,
+                    "request": {
+                        "method": "POST",
+                        "path": "/read/sources",
+                        "body": {
+                            "authority": AUTHORITY,
+                            "content": content,
+                            "video": video,
+                            "locator": {"addon": AUTHORITY, "type": "series", "id": "stock:shared:live"},
+                            "arguments": {}
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{owner}: {sources}");
+            assert_eq!(cache.as_deref(), Some("no-store"));
+            let content_ref = sources["contentRef"].as_str().unwrap();
+            let option_id = sources["sources"][0]["sourceOptionId"].as_str().unwrap();
+
+            // Direct member /den/<config>/playback/sessions accepts the dispatch token minted above.
+            let reader: Arc<dyn Reader> = fixture.clone();
+            let play = Request::post(format!("/den/{segment}/playback/sessions"))
+                .header("content-type", "application/json")
+                .header("x-den-edge-secret", "edge-secret")
+                .header("x-den-owner", owner)
+                .header("x-den-playback-sessions", "1")
+                .header("x-den-playback-grants", "close,deliver_lan,replace,retry,start")
+                .header("x-den-client", "web")
+                .header("x-den-client-version", "411")
+                .header("x-den-interface-locale", "en-US")
+                .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+                .extension(TestReader(reader))
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "v": 1,
+                        "contentRef": content_ref,
+                        "delivery": "lan",
+                        "requestId": format!("member-start-{owner}"),
+                        "selection": {"mode": "explicit", "sourceOptionId": option_id}
+                    }))
+                    .unwrap(),
+                )))
+                .unwrap();
+            let play_res = crate::handle(hearth.clone(), None, false, play).await;
+            assert_eq!(play_res.status(), StatusCode::OK, "direct member playback for {owner}");
+
+            // /jobs/targets/resolve via member overlay -> direct /den/<config>/jobs start succeeds.
+            let tmdb = json!({"namespace":"tmdb","type":"tv","id":"1399"});
+            let group = json!({"content":tmdb,"id":"season:2"});
+            let (status, cache, resolved) = send_member(
+                owner,
+                json!({
+                    "personal": segment,
+                    "projectionContext": ctx,
+                    "request": {
+                        "method": "POST",
+                        "path": "/jobs/targets/resolve",
+                        "body": {"kind": "season", "content": tmdb, "group": group}
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{owner}: {resolved}");
+            assert_eq!(cache.as_deref(), Some("no-store"));
+            let start = Request::post(format!("/den/{segment}/jobs"))
+                .header("content-type", "application/json")
+                .header("x-den-edge-secret", "edge-secret")
+                .header("x-den-owner", owner)
+                .header("x-den-client", "web")
+                .header("x-den-client-generation", "1")
+                .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "commandId": format!("member-season-{owner}"),
+                        "cutoverId": "test-cutover",
+                        "type": "start",
+                        "arguments": {"kind": "season", "target": resolved["target"], "requestedAt": 1}
+                    }))
+                    .unwrap(),
+                )))
+                .unwrap();
+            let start_res = crate::handle(hearth.clone(), None, false, start).await;
+            assert_eq!(start_res.status(), StatusCode::OK, "direct member job start for {owner}");
+        }
+
+        // Member overlay must refuse non-empty host, missing projectionContext, and guest-only routes.
+        for bad in [
+            json!({
+                "personal": segment,
+                "host": {"den": segment},
+                "projectionContext": ctx,
+                "request": {"method": "POST", "path": "/read/addons", "body": {}}
+            }),
+            json!({
+                "personal": segment,
+                "request": {"method": "POST", "path": "/read/addons", "body": {}}
+            }),
+            json!({
+                "personal": segment,
+                "projectionContext": ctx,
+                "request": {"method": "GET", "path": "/manifest.json"}
+            }),
+            json!({
+                "personal": segment,
+                "projectionContext": ctx,
+                "request": {"method": "POST", "path": "/jobs", "body": {}}
+            }),
+            json!({
+                "personal": segment,
+                "projectionContext": ctx,
+                "request": {"method": "POST", "path": "/playback", "body": {}}
+            }),
+        ] {
+            let (status, _, _) = send_member("household:0123456789abcdef", bad).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        // Forged or malformed x-den-owner still returns 404.
+        for bad_owner in ["forged", "household:", "install:deadbeef"] {
+            let (status, _, _) = send_member(
+                bad_owner,
+                json!({
+                    "personal": segment,
+                    "projectionContext": ctx,
+                    "request": {"method": "POST", "path": "/read/addons", "body": {}}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{bad_owner}");
+        }
+    }
 }
