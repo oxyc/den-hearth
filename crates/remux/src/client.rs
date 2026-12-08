@@ -9,11 +9,7 @@ use hyper::header::HeaderValue;
 
 /// `Chrome 151 · macOS · hls.js`, or `Apple TV · tvOS · native` for first-party native clients.
 /// `player` is the page's own word for its HLS player (`native` or `hls.js`); anything else is left out.
-pub fn label(
-    client: Option<&HeaderValue>,
-    user_agent: Option<&HeaderValue>,
-    player: Option<&str>,
-) -> String {
+pub fn label(client: Option<&HeaderValue>, user_agent: Option<&HeaderValue>, player: Option<&str>) -> String {
     let mut parts = match client.and_then(|v| v.to_str().ok()) {
         Some("apple-tv") => vec!["Apple TV".to_string(), "tvOS".to_string()],
         Some("apple-mobile") => vec!["Den".to_string(), "iOS".to_string()],
