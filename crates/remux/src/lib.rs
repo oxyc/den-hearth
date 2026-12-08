@@ -867,7 +867,11 @@ where
         playable: req.playable.as_ref(),
         start_at: req.start_at.unwrap_or(0.0),
         max_bitrate: req.max_bitrate,
-        client: client::label(parts.headers.get(hyper::header::USER_AGENT), req.player.as_deref()),
+        client: client::label(
+            parts.headers.get("x-den-client"),
+            parts.headers.get(hyper::header::USER_AGENT),
+            req.player.as_deref(),
+        ),
         player: req.player.as_deref(),
         exclude,
         no_transcode,

@@ -1570,25 +1570,15 @@ async fn run_inner(
     let Some(imdb) = content.imdb.as_deref() else {
         return unavailable_result("not_found", "This source is unavailable.");
     };
-    let mut body = json!({"imdb":imdb});
-    if let Some(season) = content.season {
-        body["season"] = json!(season);
-    }
-    if let Some(episode) = content.episode {
-        body["episode"] = json!(episode);
-    }
-    if selection.mode == "explicit" {
-        body["sourceOptionId"] = json!(selection.source_option_id);
-    }
-    if let Some(replaces) = replaces {
-        body["replaces"] = json!(replaces);
-    }
-    if let Some(audio_track) = audio_track {
-        body["audioTrack"] = json!(audio_track);
-    }
-    if let Some(subtitle_track) = subtitle_track {
-        body["subtitleTrack"] = json!(subtitle_track);
-    }
+    let body = legacy_playback_body(
+        &context.headers,
+        imdb,
+        content,
+        selection,
+        replaces,
+        audio_track,
+        subtitle_track,
+    );
     let bytes = Bytes::from(serde_json::to_vec(&body).expect("legacy playback request serializes"));
     let mut request =
         Request::builder().method(Method::POST).uri("/playback").body(Full::new(bytes)).unwrap();
@@ -1611,6 +1601,55 @@ async fn run_inner(
     .await;
     let saved = snapshot(response).await;
     prepared(saved)
+}
+
+fn legacy_playback_body(
+    headers: &hyper::HeaderMap,
+    imdb: &str,
+    content: &Content,
+    selection: &Selection,
+    replaces: Option<&str>,
+    audio_track: Option<u64>,
+    subtitle_track: Option<i64>,
+) -> Value {
+    let mut body = json!({"imdb": imdb});
+    if let Some(season) = content.season {
+        body["season"] = json!(season);
+    }
+    if let Some(episode) = content.episode {
+        body["episode"] = json!(episode);
+    }
+    if selection.mode == "explicit" {
+        body["sourceOptionId"] = json!(selection.source_option_id);
+    }
+    if let Some(replaces) = replaces {
+        body["replaces"] = json!(replaces);
+    }
+    if let Some(audio_track) = audio_track {
+        body["audioTrack"] = json!(audio_track);
+    }
+    if let Some(subtitle_track) = subtitle_track {
+        body["subtitleTrack"] = json!(subtitle_track);
+    }
+    if matches!(
+        headers.get("x-den-client").and_then(|value| value.to_str().ok()),
+        Some("apple-tv" | "apple-mobile")
+    ) {
+        body["player"] = json!("native");
+        body["playable"] = json!({
+            "h264": 51,
+            "hevcMain": 153,
+            "hevcMain10": 153,
+            "hevcHighTier": 153,
+            "hdr": true,
+            "eac3": true,
+            "aacMultichannel": true,
+            "aac71": true,
+            "flac": true,
+            "dolbyVision": { "p5": true, "p8": true }
+        });
+    }
+    body
 }
 
 pub(crate) fn youtube_available(hearth: &Hearth) -> bool {
@@ -2506,5 +2545,44 @@ mod tests {
         assert_eq!(value["selection"], json!({"mode":"explicit","sourceOptionId":"src_one"}));
         assert_eq!(value["externalAction"]["url"], "https://example.invalid/open");
         assert!(!value.to_string().contains("provider"));
+    }
+
+    #[test]
+    fn native_apple_clients_supply_avplayer_capabilities_and_native_player() {
+        let content = Content {
+            imdb: Some("tt13875494".into()),
+            season: Some(3),
+            episode: Some(15),
+            managed_ref: None,
+            addon: None,
+        };
+        let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
+
+        for product in ["apple-tv", "apple-mobile"] {
+            let mut headers = hyper::HeaderMap::new();
+            headers.insert("x-den-client", HeaderValue::from_static(product));
+            let body = legacy_playback_body(&headers, "tt13875494", &content, &selection, None, None, None);
+            assert_eq!(body["player"], "native");
+            assert_eq!(body["playable"]["hevcMain10"], 153);
+            assert_eq!(body["playable"]["hdr"], true);
+            assert_eq!(body["playable"]["eac3"], true);
+            assert_eq!(body["playable"]["aacMultichannel"], true);
+            assert_eq!(body["playable"]["dolbyVision"], json!({"p5": true, "p8": true}));
+
+            let (validated, _, _, _, _) = crate::playback::validate_request(body)
+                .expect("native playback body passes Remux validation");
+            let managed = crate::playback::managed_request(&validated, None)
+                .expect("native playback body parses for Scout managed HLS");
+            let playable = managed.playable.expect("managed request keeps native playable");
+            assert!(playable.eac3 && playable.hdr && playable.hevc_main10 == 153);
+            assert!(!managed.receiver);
+        }
+
+        let mut web_headers = hyper::HeaderMap::new();
+        web_headers.insert("x-den-client", HeaderValue::from_static("web"));
+        let web_body =
+            legacy_playback_body(&web_headers, "tt13875494", &content, &selection, None, None, None);
+        assert!(web_body.get("player").is_none());
+        assert!(web_body.get("playable").is_none());
     }
 }
