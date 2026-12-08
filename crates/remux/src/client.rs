@@ -7,11 +7,17 @@
 
 use hyper::header::HeaderValue;
 
-/// `Chrome 151 · macOS · hls.js`. `player` is the page's own word for its HLS player (`native` or `hls.js`); anything
-/// else is left out.
-pub fn label(user_agent: Option<&HeaderValue>, player: Option<&str>) -> String {
-    let ua = user_agent.and_then(|v| v.to_str().ok()).unwrap_or("");
-    let mut parts = vec![browser(ua), os(ua)];
+/// `Chrome 151 · macOS · hls.js`, or `Apple TV · tvOS · native` for first-party native clients.
+/// `player` is the page's own word for its HLS player (`native` or `hls.js`); anything else is left out.
+pub fn label(client: Option<&HeaderValue>, user_agent: Option<&HeaderValue>, player: Option<&str>) -> String {
+    let mut parts = match client.and_then(|v| v.to_str().ok()) {
+        Some("apple-tv") => vec!["Apple TV".to_string(), "tvOS".to_string()],
+        Some("apple-mobile") => vec!["Den".to_string(), "iOS".to_string()],
+        _ => {
+            let ua = user_agent.and_then(|v| v.to_str().ok()).unwrap_or("");
+            vec![browser(ua), os(ua)]
+        }
+    };
     if let Some(p) = player.filter(|p| matches!(*p, "native" | "hls.js")) {
         parts.push(p.to_string());
     }
@@ -74,7 +80,7 @@ mod tests {
     use super::*;
 
     fn named(ua: &str, player: Option<&str>) -> String {
-        label(Some(&HeaderValue::from_str(ua).unwrap()), player)
+        label(None, Some(&HeaderValue::from_str(ua).unwrap()), player)
     }
 
     #[test]
@@ -103,7 +109,24 @@ mod tests {
 
     #[test]
     fn what_it_cannot_read_is_said_plainly_and_a_strange_player_word_is_dropped() {
-        assert_eq!(label(None, Some("native")), "no User-Agent · unknown OS · native");
+        assert_eq!(label(None, None, Some("native")), "no User-Agent · unknown OS · native");
         assert_eq!(named("curl/8.7.1", Some("<script>")), "another browser · unknown OS");
+    }
+
+    #[test]
+    fn first_party_native_clients_name_their_platform() {
+        let cf = HeaderValue::from_static("Den/1534 CFNetwork/1568 Darwin/24.0");
+        assert_eq!(
+            label(Some(&HeaderValue::from_static("apple-tv")), Some(&cf), Some("native")),
+            "Apple TV · tvOS · native"
+        );
+        assert_eq!(
+            label(Some(&HeaderValue::from_static("apple-mobile")), Some(&cf), Some("native")),
+            "Den · iOS · native"
+        );
+        assert_eq!(
+            label(Some(&HeaderValue::from_static("web")), Some(&cf), None),
+            "another browser · unknown OS"
+        );
     }
 }
