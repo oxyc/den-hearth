@@ -326,8 +326,10 @@ var DEN_GUEST = DEN_GUEST_CONTEXT === null ? null :
    denGuestPath(DEN_GUEST_CONTEXT.saveUrl) ?
    DEN_GUEST_CONTEXT : false);
 // Where this addon is mounted: the page is at <base>/configure (or <base>/), and every route it calls and
-// every link it builds sits beside it.
-var BASE = DEN_GUEST ? DEN_GUEST.base : location.pathname.replace(/\/(configure\/?)?$/, "");
+// every link it builds sits beside it. A stock Stremio client opens it at <base>/<config>/configure, an installed
+// manifest URL with `manifest.json` swapped for `configure`; the base is still the addon's mount, `/den`.
+var BASE = DEN_GUEST ? DEN_GUEST.base :
+  location.pathname.replace(/(\/den)\/[^\/]+\/configure\/?$/, "$1").replace(/\/(configure\/?)?$/, "");
 // Guest overrides belong to Den, not this browser. Never cache them here: after Den removes an override,
 // reopening this page must not resurrect old credentials from Hearth-origin tab storage.
 STORE_KEY = DEN_GUEST === null ? STORE_KEY : null;

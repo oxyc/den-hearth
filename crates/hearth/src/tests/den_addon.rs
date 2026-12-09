@@ -2142,6 +2142,58 @@ async fn the_page_seals_to_the_key_it_is_served_with() {
     }
 }
 
+/// A stock Stremio client opens an installed addon's configure page at its manifest URL with `manifest.json`
+/// replaced by `configure`. Whoever the manifest admits gets the page there, and whoever it refuses gets the same
+/// refusal.
+#[tokio::test]
+async fn the_installed_configure_url_serves_the_page_where_the_manifest_is_admitted() {
+    let ok = StatusCode::OK;
+    let bad = StatusCode::BAD_REQUEST;
+    let check = |den: Den, seg: String, want: StatusCode, why: &'static str| async move {
+        let hearth = hearth_den(Limits::default(), None, den);
+        let manifest = send(&hearth, &format!("/den/{seg}/manifest.json")).await;
+        let configure = send(&hearth, &format!("/den/{seg}/configure")).await;
+        assert_eq!((manifest.status(), configure.status()), (want, want), "{why}");
+        let headers = configure.headers().clone();
+        let body = configure.into_body().collect().await.unwrap().to_bytes();
+        if want == ok {
+            assert_eq!(headers["content-type"], "text/html; charset=utf-8", "{why}");
+            assert_eq!(headers["x-frame-options"], "DENY", "{why}");
+            assert!(headers["cache-control"].to_str().unwrap().starts_with("private,"), "{why}: {headers:?}");
+            let page = String::from_utf8(body.to_vec()).unwrap();
+            assert!(page.contains("function denSeal(") && page.contains("collectScout"), "{why}");
+            // The install's own config is never written into the page: it holds the account tokens.
+            assert!(!page.contains(&seg), "{why}");
+        } else {
+            let refusal = serde_json::from_slice::<Value>(&body).unwrap();
+            assert_eq!(refusal, serde_json::json!({"error": "bad_config"}), "{why}");
+            assert_eq!(headers["cache-control"], "no-store", "{why}");
+        }
+    };
+    let all = config(2, &[SCOUT, SUBS_AI]);
+    check(den_with(Some(VEC_PRIV), "", "0", false), sealed(VEC_PRIV, &all), ok, "sealed").await;
+    check(den_with(Some(VEC_PRIV), "", "0", false), plain(&all), bad, "plaintext while sealing is on").await;
+    check(den_with(None, "", "0", false), plain(&all), ok, "plaintext with sealing off").await;
+    check(den_with(Some(VEC_PRIV), "", "0", false), "not-a-config".into(), bad, "undecodable").await;
+    check(den_with(Some(VEC_PRIV), IID, "0", false), sealed(VEC_PRIV, &all), bad, "revoked").await;
+    check(den_with(Some(VEC_PRIV), "", "3", false), sealed(VEC_PRIV, &all), bad, "below the epoch").await;
+    let no_iid = format!(r#"{{"ep":2,{SUBS_AI}}}"#);
+    check(den_with(Some(VEC_PRIV), "", "0", true), sealed(VEC_PRIV, &no_iid), bad, "no install id").await;
+
+    // A malformed key is the manifest's 503 here too, and a path with more after `configure` is not the page.
+    let hearth =
+        hearth_den(Limits::default(), None, Den::new(None, true, Default::default(), None, "own, invalid"));
+    let seg = plain(&all);
+    let (status, body) = get_from(&hearth, &format!("/den/{seg}/configure")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("config_key_invalid"))
+    );
+    let hearth = hearth_den(Limits::default(), None, den_with(None, "", "0", false));
+    assert_eq!(send(&hearth, &format!("/den/{seg}/configure/more")).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(send(&hearth, &format!("/den/{seg}/configure/")).await.status(), StatusCode::OK);
+}
+
 /// Without a key of its own the Den addon seals under one derived from Scout's: sealing follows Scout's, and
 /// neither opens what was sealed to the other.
 #[test]
