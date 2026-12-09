@@ -23,8 +23,13 @@ use den_upstream::guard::{bare_host as host_str, is_refusal, literal_refused};
 use den_upstream::{ClientProfile, Guard, Redirect};
 use futures_util::StreamExt;
 
+use crate::config::Config;
+use crate::handler::presentation::den_source_facts;
 use crate::hostlimit::{new_bounded_host_limiter, HostLimiter};
-use crate::scrape::{DoError, Doer};
+use crate::locator::SourceLocator;
+use crate::rank::{rank_order, RankFilters};
+use crate::resolver::claim;
+use crate::scrape::{parse_stremio_element, DoError, Doer};
 
 /// Go `ownSources`: the metrics and log name every household source shares. Its hosts are not used as names: they are
 /// chosen by whoever built the config, so a map keyed by them would grow with traffic. (Go types it `Indexer`.)
@@ -99,6 +104,54 @@ pub fn normalize_source(s: &str) -> Option<String> {
         return None;
     }
     Some(s)
+}
+
+/// One stream of an addon's stock Stremio answer that something configured can play, as `rank_addon_streams`
+/// returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddonSource {
+    /// Where the stream sits in the slice it was read from.
+    pub index: usize,
+    /// What plays it. Without a debrid account this is always a direct link, played as the addon served it.
+    pub locator: SourceLocator,
+    /// The `denSource` facts Scout states for it (`readiness`, `actions`, and `media` when anything is known). The
+    /// caller adds the `sourceOptionId` and play reference its own list uses.
+    pub den_source: serde_json::Value,
+}
+
+/// An addon's stock Stremio `streams` through the pipeline a scrape's releases go through: each element is parsed
+/// as a source's answer is, handed to the resolver that plays it for `config` (`resolver::claim`), and what is left
+/// is ranked on media facts, best first. An element nothing configured can play (a torrent with no debrid account,
+/// a link no player can be handed) is left out, for the caller to list as unavailable.
+///
+/// Nothing is filtered or capped, and the elements are not merged with each other: the household chose the addon,
+/// so its answer is listed whole and only reordered. `episode` is the requested season and episode, which sinks a
+/// release naming another one.
+pub fn rank_addon_streams(
+    config: &Config,
+    streams: &[serde_json::Value],
+    episode: Option<[i64; 2]>,
+) -> Vec<AddonSource> {
+    let mut claimed = Vec::new();
+    let mut index = Vec::new();
+    for (i, raw) in streams.iter().enumerate() {
+        // Claimed one at a time, so each release stays tied to the element it came from.
+        if let Some(stream) =
+            parse_stremio_element(raw, OWN_SOURCES).and_then(|s| claim(config, vec![s]).pop())
+        {
+            claimed.push(stream);
+            index.push(i);
+        }
+    }
+    let filters = RankFilters { result_cap: i64::MAX, episode, ..Default::default() };
+    rank_order(&claimed, filters, None)
+        .into_iter()
+        .map(|at| AddonSource {
+            index: index[at],
+            locator: claimed[at].locator.clone(),
+            den_source: den_source_facts(&claimed[at]),
+        })
+        .collect()
 }
 
 /// Go `sourceHost`: the host of a source's base URL, or the shared `own` name when it does not parse.

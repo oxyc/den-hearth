@@ -142,9 +142,43 @@ fn a_config_with_sources_and_no_debrid_is_valid() {
     assert!(c.indexers.is_empty(), "indexers = {:?}", c.indexers);
 
     assert!(decode_config(None, &blob(r#"{"indexers":["torrentio"]}"#)).is_none(), "nothing to play from");
-    let with_account = decode_config(None, &blob(r#"{"debrid":[{"service":"torbox","token":"t"}]}"#))
-        .expect("a debrid config decodes");
-    assert!(!with_account.indexers.is_empty(), "a debrid config keeps its default indexers");
+}
+
+// Indexers are the household's choice. A config that lists them, an empty list included, asks exactly those; only a
+// link built before that, which carries no `indexers` field at all, keeps the two it always asked, and the token is
+// never minted into a config for an indexer it only defaulted to.
+#[test]
+fn a_config_asks_only_the_indexers_it_chose() {
+    use crate::config::{Indexer, LEGACY_DEFAULT_INDEXERS};
+    use crate::scrape::mint_allowed;
+
+    let indexers = |c: &Config| c.indexers.iter().map(|i| i.0.clone()).collect::<Vec<_>>();
+    let account = r#""debrid":[{"service":"torbox","token":"t"}]"#;
+
+    let fresh = decode_config(None, &blob(&format!(r#"{{{account},"indexers":[]}}"#))).expect("decodes");
+    assert!(fresh.indexers.is_empty(), "an empty choice asks no indexer: {:?}", fresh.indexers);
+    assert!(!fresh.indexers_defaulted);
+
+    let chosen =
+        decode_config(None, &blob(&format!(r#"{{{account},"indexers":["torrentio"]}}"#))).expect("decodes");
+    assert_eq!(indexers(&chosen), ["torrentio"]);
+    assert!(!chosen.indexers_defaulted && mint_allowed(true, &chosen), "a named indexer may be minted for");
+
+    let legacy = decode_config(None, &blob(&format!("{{{account}}}"))).expect("a pre-change link decodes");
+    assert_eq!(indexers(&legacy), LEGACY_DEFAULT_INDEXERS, "a link with no indexers field keeps working");
+    assert!(legacy.indexers_defaulted);
+    assert!(
+        !mint_allowed(true, &legacy),
+        "the token is never minted for an indexer the household did not name"
+    );
+    assert!(!mint_allowed(false, &chosen), "and never without the operator's MINT_INDEXER_CONFIGS");
+
+    // A sealed link that names its indexers opens with exactly those, as it always did.
+    let kr = ticket_keyring();
+    let sealed = sealed_config(&kr, &format!(r#"{{{account},"indexers":["torrentio","comet"]}}"#));
+    let opened = decode_config(Some(&kr), &sealed).expect("a sealed config naming indexers opens");
+    assert_eq!(opened.indexers, [Indexer("torrentio".into()), Indexer("comet".into())]);
+    assert!(!opened.indexers_defaulted);
 }
 
 // Direct links and torrents rank on the same media facts. A swarm says nothing about a direct link, so the seeder

@@ -718,8 +718,18 @@ fn held_first_within_tier(streams: &[RawStream], out: &mut [(i64, i64, usize)]) 
 pub(crate) fn rank_streams_debug(
     streams: &[RawStream],
     f: RankFilters,
-    mut debug: Option<&mut RankDebug>,
+    debug: Option<&mut RankDebug>,
 ) -> Vec<RawStream> {
+    rank_order(streams, f, debug).into_iter().map(|idx| streams[idx].clone()).collect()
+}
+
+/// `rank_streams_debug` as positions in `streams`, best first, for a caller that has to tie each ranked release back
+/// to where it came from.
+pub(crate) fn rank_order(
+    streams: &[RawStream],
+    f: RankFilters,
+    mut debug: Option<&mut RankDebug>,
+) -> Vec<usize> {
     // Malformed or incompatible regex: nil, and the filter is ignored. Unicode mode, since a user pattern
     // may use `.` and RE2 matches whole codepoints there.
     let exclude_re = if f.exclude_regex.is_empty() {
@@ -832,5 +842,5 @@ pub(crate) fn rank_streams_debug(
             })
             .collect();
     }
-    out.iter().map(|&(_, _, idx)| streams[idx].clone()).collect()
+    out.iter().map(|&(_, _, idx)| idx).collect()
 }

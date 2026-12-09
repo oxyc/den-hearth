@@ -15,7 +15,7 @@ use crate::indexerconfig::{
     MAX_MINTED_ENTRIES, MINTED, MINTED_TTL,
 };
 use crate::rank::RawStream;
-use crate::scrape::{scrape_all, DoError, Doer, ScrapeQuery, Scraper, DEFAULT_INDEXER_URLS};
+use crate::scrape::{scrape_all, DoError, Doer, ScrapeQuery, Scraper, INDEXER_URLS};
 
 use super::mock::resp;
 
@@ -26,11 +26,7 @@ fn serial() -> MutexGuard<'static, ()> {
 }
 
 fn default_url(indexer: &str) -> &'static str {
-    DEFAULT_INDEXER_URLS
-        .iter()
-        .find(|(name, _)| *name == indexer)
-        .map(|(_, url)| *url)
-        .expect("known indexer")
+    INDEXER_URLS.iter().find(|(name, _)| *name == indexer).map(|(_, url)| *url).expect("known indexer")
 }
 
 fn reset_minted() {

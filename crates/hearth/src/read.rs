@@ -948,10 +948,18 @@ fn project_streams(
     dispatch: Option<Dispatch<'_>>,
 ) -> Value {
     let content = request.get("content").cloned().unwrap_or(Value::Null);
+    let streams = answer["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let links = if dispatch.is_none_or(|dispatch| dispatch.enabled) {
+        playable_links(streams, request)
+    } else {
+        Vec::new()
+    };
     let mut sources = Vec::new();
+    // Where each playable link was listed, in the addon's order, and its place in Scout's ranking.
+    let mut link_slots = Vec::new();
     let mut external_actions = Vec::new();
     let mut dispatchable = false;
-    for raw_stream in answer["streams"].as_array().into_iter().flatten() {
+    for (index, raw_stream) in streams.iter().enumerate() {
         let stream = localized(raw_stream, context);
         let stream = &stream;
         if let Some(url) = stream.get("externalUrl").and_then(Value::as_str) {
@@ -975,12 +983,19 @@ fn project_streams(
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| source_id(addon, request, raw_stream, sources.len()));
-        let executable = source_executable(raw_stream, dispatch);
+        let rank = links.iter().position(|link| link.index == index);
+        let link = rank.map(|rank| &links[rank]);
+        let executable = link.is_some() || source_executable(raw_stream, dispatch);
         dispatchable |= executable;
         let (readiness, actions) = if executable && stream.get("denSource").is_some() {
             (
                 stream["denSource"]["readiness"].as_str().unwrap_or("unknown"),
                 stream["denSource"]["actions"].as_array().cloned().unwrap_or_default(),
+            )
+        } else if let Some(link) = link {
+            (
+                link.den_source["readiness"].as_str().unwrap_or("unknown"),
+                link.den_source["actions"].as_array().cloned().unwrap_or_default(),
             )
         } else if stream.get("denSource").is_some()
             && stream["denSource"].get("contentRef").is_none()
@@ -1012,7 +1027,10 @@ fn project_streams(
         if !executable && source.get("description").is_none() {
             source["description"] = json!("This source type is recognized but cannot be played here.");
         }
-        let mut media = stream["denSource"]["media"].as_object().cloned().unwrap_or_default();
+        // What Scout read from a link's release name and hints, under what the addon states itself.
+        let mut media =
+            link.and_then(|link| link.den_source["media"].as_object().cloned()).unwrap_or_default();
+        media.extend(stream["denSource"]["media"].as_object().cloned().unwrap_or_default());
         if let Some(size) = stream["behaviorHints"].get("videoSize") {
             media.insert("sizeBytes".into(), size.clone());
         }
@@ -1037,7 +1055,18 @@ fn project_streams(
         if let Some(group) = stream["behaviorHints"].get("bingeGroup") {
             source["behavior"] = json!({"bingeGroup":group});
         }
+        if let Some(rank) = rank {
+            link_slots.push((sources.len(), rank));
+        }
         sources.push(source);
+    }
+    // The playable links trade places among themselves into Scout's order; every other source keeps the place the
+    // addon gave it.
+    let mut ranked = link_slots.clone();
+    ranked.sort_by_key(|&(_, rank)| rank);
+    let moved: Vec<Value> = ranked.iter().map(|&(slot, _)| std::mem::take(&mut sources[slot])).collect();
+    for (&(slot, _), source) in link_slots.iter().zip(moved) {
+        sources[slot] = source;
     }
     let mut out = json!({"sources":sources,"externalActions":external_actions});
     if let Some(dispatch) = dispatch.filter(|_| dispatchable) {
@@ -1144,16 +1173,35 @@ fn source_family(stream: &Value) -> Option<&'static str> {
     .find_map(|(key, family)| stream.get(key).is_some_and(|value| !value.is_null()).then_some(family))
 }
 
-/// A stream's `url` as a link a player can be handed, under the rule Scout's scrape applies to the same field
-/// (`SourceLocator::direct_url`), or `None`.
-pub(crate) fn direct_url(stream: &Value) -> Option<String> {
-    let url = stream["url"].as_str()?;
-    let proxy_headers = stream["behaviorHints"].get("proxyHeaders").is_some_and(|v| !v.is_null());
-    let not_web_ready = stream["behaviorHints"]["notWebReady"] == Value::Bool(true);
-    den_scout::locator::SourceLocator::direct_url(url, proxy_headers, not_web_ready)
-        .and_then(|locator| locator.direct().map(str::to_owned))
+/// The addon's `url` streams that play, best first, as Scout's pipeline judges and ranks them
+/// (`den_scout::sources::rank_addon_streams`), with each `index` into `streams`. No debrid account is passed: Hearth's
+/// read path has nothing to play a torrent with, so a stream that names an info hash is left out with the rest.
+fn playable_links(streams: &[Value], request: &Value) -> Vec<den_scout::sources::AddonSource> {
+    let links: Vec<usize> =
+        (0..streams.len()).filter(|&i| source_family(&streams[i]) == Some("url")).collect();
+    let candidates: Vec<Value> = links.iter().map(|&i| streams[i].clone()).collect();
+    let mut ranked = den_scout::sources::rank_addon_streams(
+        &den_scout::config::Config::default(),
+        &candidates,
+        requested_episode(request),
+    );
+    for link in &mut ranked {
+        link.index = links[link.index];
+    }
+    ranked
 }
 
+/// The season and episode a Stremio video id names in the usual `<id>:<season>:<episode>` form, if it does.
+fn requested_episode(request: &Value) -> Option<[i64; 2]> {
+    let id = request["locator"]["id"].as_str().or_else(|| request["video"]["id"].as_str())?;
+    let mut parts = id.rsplitn(3, ':');
+    let episode = parts.next()?.parse().ok()?;
+    let season = parts.next()?.parse().ok()?;
+    parts.next().map(|_| [season, episode])
+}
+
+/// Whether a stream Scout's pipeline does not judge can be played here. A `url` stream is never decided here:
+/// `playable_links` is.
 fn source_executable(stream: &Value, dispatch: Option<Dispatch<'_>>) -> bool {
     match source_family(stream) {
         Some("denSource") => dispatch.is_some_and(|dispatch| {
@@ -1165,7 +1213,6 @@ fn source_executable(stream: &Value, dispatch: Option<Dispatch<'_>>) -> bool {
                         .is_some()
                 })
         }),
-        Some("url") => dispatch.is_none_or(|dispatch| dispatch.enabled) && direct_url(stream).is_some(),
         Some("ytId") => {
             dispatch.is_some_and(|dispatch| dispatch.enabled && dispatch.youtube)
                 && stream["ytId"].as_str().is_some_and(|id| {
@@ -1415,7 +1462,7 @@ pub(crate) async fn resolve_playback_source(
     content: &AddonContent,
     source_option_id: Option<&str>,
     #[cfg(test)] fixture: Option<&TestReader>,
-) -> Option<Value> {
+) -> Option<PlaybackSource> {
     let install = hearth.den.open(config).ok()?;
     let addon = install.addons.iter().find(|addon| addon.authority == content.authority)?;
     if content.content["namespace"] != addon.authority
@@ -1455,8 +1502,19 @@ pub(crate) async fn resolve_playback_source(
         "locator":content.locator,
         "arguments":content.arguments,
     });
+    let dispatch = Dispatch {
+        playback: &hearth.playback,
+        scout: hearth.scout.as_ref(),
+        enabled: hearth.playback.enabled(),
+        owner: "",
+        config,
+        scope: "",
+        origin: "",
+        youtube: neutral::youtube_available(hearth),
+    };
+    let links = if dispatch.enabled { playable_links(&streams, &request) } else { Vec::new() };
     let mut occurrence = 0;
-    streams.into_iter().find_map(|stream| {
+    streams.into_iter().enumerate().find_map(|(index, stream)| {
         if stream.get("externalUrl").is_some() {
             return None;
         }
@@ -1465,19 +1523,22 @@ pub(crate) async fn resolve_playback_source(
             .map(str::to_owned)
             .unwrap_or_else(|| source_id(addon, &request, &stream, occurrence));
         occurrence += 1;
-        let dispatch = Dispatch {
-            playback: &hearth.playback,
-            scout: hearth.scout.as_ref(),
-            enabled: hearth.playback.enabled(),
-            owner: "",
-            config,
-            scope: "",
-            origin: "",
-            youtube: neutral::youtube_available(hearth),
-        };
-        (source_option_id.is_none_or(|wanted| wanted == id) && source_executable(&stream, Some(dispatch)))
-            .then_some(stream)
+        if source_option_id.is_some_and(|wanted| wanted != id) {
+            return None;
+        }
+        match links.iter().find(|link| link.index == index) {
+            Some(link) => Some(PlaybackSource { direct: link.locator.direct().map(str::to_owned), stream }),
+            None => {
+                source_executable(&stream, Some(dispatch)).then_some(PlaybackSource { stream, direct: None })
+            }
+        }
     })
+}
+
+/// The stream a playback picked, and the link Scout's pipeline judged it plays from when it is a direct one.
+pub(crate) struct PlaybackSource {
+    pub(crate) stream: Value,
+    pub(crate) direct: Option<String>,
 }
 
 fn content_identity(addon: &ReadAddon, ty: &str, id: &str) -> Value {
@@ -2045,6 +2106,20 @@ mod tests {
                 }]})),
                 "stream/series/stock:recovering" if occurrence == 2 => None,
                 "stream/series/stock:recovering" => Some(json!({"streams":[fixture_managed_stream()]})),
+                "stream/movie/stock:ranked" => Some(json!({"streams":[{
+                    "title":"Harbor.Lights.2024.720p.WEB-DL.x264","url":"https://media.invalid/720.mp4"
+                },{
+                    "title":"Harbor.Lights.2024.1080p.WEB-DL.x264","url":"http://media.invalid/plain.mp4"
+                },{
+                    "title":"Harbor.Lights.2024.2160p.WEB-DL.HDR.HEVC","url":"https://media.invalid/2160.mkv",
+                    "behaviorHints":{"filename":"Harbor.Lights.2024.2160p.WEB-DL.HDR.HEVC.mkv"}
+                },{
+                    "title":"Harbor.Lights.2024.1080p.BluRay.x264","url":"https://media.invalid/1080.mp4"
+                }]})),
+                "stream/movie/stock:torrent" => Some(json!({"streams":[{
+                    "name":"Stock","title":"Harbor.Lights.2024.1080p.BluRay.x264",
+                    "infoHash":"0123456789abcdef0123456789abcdef01234567"
+                }]})),
                 "stream/series/stock:transition" => Some(json!({"streams":[{
                     "name":"Direct source","url":"https://media.invalid/transition.mp4"
                 },fixture_managed_stream()]})),
@@ -2941,6 +3016,76 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{next}");
         assert_eq!(next["continuityId"], continuity);
+    }
+
+    /// A stock addon's `url` streams go through Scout's pipeline on the read path: the links that play are ranked on
+    /// media facts and the top one plays, a link nothing can hand a player stays listed as unavailable where the addon
+    /// put it, and a torrent-only answer has nothing to play it with no debrid account.
+    #[tokio::test]
+    async fn stock_addon_links_are_ranked_by_scout_and_the_top_one_plays() {
+        let fixture =
+            Arc::new(Fixture { manifest: Mutex::new(fixture_manifest()), calls: Mutex::new(Vec::new()) });
+        let (hearth, segment) = fixture_hearth();
+        let request = |id: &str| {
+            let content = json!({"namespace":AUTHORITY,"type":"movie","id":id});
+            json!({
+                "authority":AUTHORITY,"content":content,"video":{"content":content,"id":id},
+                "locator":{"addon":AUTHORITY,"type":"movie","id":id},"arguments":{}
+            })
+        };
+        let answer = call(fixture.as_ref(), &hearth, &segment, "sources", request("stock:ranked")).await;
+        let listed: Vec<(&str, &str)> = answer["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|source| (source["legacyTitle"].as_str().unwrap(), source["readiness"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("Harbor.Lights.2024.2160p.WEB-DL.HDR.HEVC", "ready"),
+                ("Harbor.Lights.2024.1080p.WEB-DL.x264", "unavailable"),
+                ("Harbor.Lights.2024.1080p.BluRay.x264", "ready"),
+                ("Harbor.Lights.2024.720p.WEB-DL.x264", "ready"),
+            ],
+            "{answer}"
+        );
+        assert_eq!(answer["sources"][0]["actions"], json!(["play"]));
+        assert_eq!(answer["sources"][0]["media"]["container"], "matroska");
+        assert_eq!(answer["sources"][1]["actions"], json!([]));
+
+        let (status, session) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "/sessions",
+            json!({
+                "v":1,"contentRef":answer["contentRef"],"delivery":"lan","requestId":"ranked-start-1",
+                "selection":{"mode":"explicit","sourceOptionId":answer["sources"][0]["sourceOptionId"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["delivery"]["url"], "https://media.invalid/2160.mkv");
+        let (status, refused) = local_playback_operation(
+            &hearth,
+            &segment,
+            fixture.clone(),
+            "/sessions",
+            json!({
+                "v":1,"contentRef":answer["contentRef"],"delivery":"lan","requestId":"ranked-start-2",
+                "selection":{"mode":"explicit","sourceOptionId":answer["sources"][1]["sourceOptionId"]}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{refused}");
+        assert_eq!(refused["availability"], "unavailable", "the plain-http link never plays: {refused}");
+        assert!(refused.get("delivery").is_none(), "{refused}");
+
+        let torrent = call(fixture.as_ref(), &hearth, &segment, "sources", request("stock:torrent")).await;
+        assert_eq!(torrent["sources"][0]["readiness"], "unavailable", "{torrent}");
+        assert_eq!(torrent["sources"][0]["actions"], json!([]));
+        assert!(torrent.get("contentRef").is_none(), "nothing in the answer plays: {torrent}");
     }
 
     #[tokio::test]

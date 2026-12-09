@@ -148,22 +148,40 @@
 <ol class="journey">
 <li>
   <h2 class="flow-heading">Services</h2>
-  <p class="section-copy">A service stays off until its main key is added.</p>
+  <p class="section-copy">Each service stays off until you add what it uses.</p>
 
   <div class="accordion-list">
   <details class="service" aria-labelledby="streamsTitle">
     <summary class="service-heading"><div>
       <h3 id="streamsTitle">Streams</h3>
-      <p id="streamsHelp">Requires a debrid account.</p>
+      <p id="streamsHelp">Bring your own sources: the Stremio addons you already use.</p>
     </div><output class="service-state" id="streamState">Off</output><span class="disclosure" aria-hidden="true">›</span></summary>
     <div class="service-body">
-    <label for="service">Debrid service</label><select id="service">
-      <option value="torbox">TorBox</option><option value="realdebrid">Real-Debrid</option><option value="premiumize">Premiumize</option>
-    </select>
-    <div class="field inline-action"><div><label for="token">API token</label>
-      <input id="token" type="password" autocomplete="off" placeholder="Paste your debrid API key" aria-describedby="testResult"></div>
-      <button id="test" type="button">Test token</button></div>
-    <p class="note" id="testResult" role="status" aria-live="polite"></p>
+    <label for="sources">Stremio addon URLs <span class="optional">One per line, up to 3</span></label>
+    <textarea id="sources" rows="3" autocomplete="off" spellcheck="false" aria-describedby="sourcesHint sourcesResult"
+      placeholder="https://addon.example/…/manifest.json"></textarea>
+    <p class="hint" id="sourcesHint">Paste each addon’s install link. A link may contain that addon’s account settings, and is stored in the install link.</p>
+    <p class="note" id="sourcesResult" role="status" aria-live="polite"></p>
+
+    <details class="tune" id="debridOptions"><summary><span class="summary-copy"><strong>Debrid account</strong>
+      <small>Optional: a debrid account lets torrent sources play</small></span><span class="disclosure" aria-hidden="true">›</span></summary>
+      <div class="details-body">
+      <label for="service">Debrid service</label><select id="service">
+        <option value="torbox">TorBox</option><option value="realdebrid">Real-Debrid</option><option value="premiumize">Premiumize</option>
+      </select>
+      <div class="field inline-action"><div><label for="token">API token</label>
+        <input id="token" type="password" autocomplete="off" placeholder="Paste your debrid API key" aria-describedby="testResult"></div>
+        <button id="test" type="button">Test token</button></div>
+      <p class="note" id="testResult" role="status" aria-live="polite"></p>
+      <p class="kicker" id="indexersLabel">Public torrent indexers <span class="optional">Optional · none selected</span></p>
+      <div role="group" aria-labelledby="indexersLabel" aria-describedby="indexersHint">
+        <label class="chk"><input type="checkbox" name="indexer" value="torrentio"> Torrentio</label>
+        <label class="chk"><input type="checkbox" name="indexer" value="comet"> Comet</label>
+        <label class="chk"><input type="checkbox" name="indexer" value="mediafusion"> MediaFusion</label>
+      </div>
+      <p class="hint" id="indexersHint">Searched beside your addons, with your debrid account. Only the ones ticked here are ever asked.</p>
+      </div>
+    </details>
     </div>
   </details>
 
@@ -204,27 +222,11 @@
   <p class="section-copy">Defaults are used unless changed here.</p>
 
   <div class="accordion-list">
-  <details class="tune" id="addonSources"><summary><span class="summary-copy"><strong>Additional stream addons</strong>
-    <small>Query up to three Stremio addons with Den’s indexers</small></span><span class="disclosure" aria-hidden="true">›</span></summary>
-    <div class="details-body"><label for="sources">Addon links <span class="optional">One per line, up to 3</span></label>
-      <textarea id="sources" rows="3" autocomplete="off" spellcheck="false" aria-describedby="sourcesHint sourcesResult"
-        placeholder="https://mediafusion.elfhosted.com/…/manifest.json"></textarea>
-      <p class="hint" id="sourcesHint">These links may contain account settings and are stored in the install link.</p>
-      <p class="note" id="sourcesResult" role="status" aria-live="polite"></p></div>
-  </details>
-
-  <details class="tune" id="advancedSources"><summary><span class="summary-copy"><strong>Stream discovery &amp; filters</strong>
-    <small>Pin indexers, quality filters, sizes and result limits</small></span><span class="disclosure" aria-hidden="true">›</span></summary>
+  <details class="tune" id="advancedSources"><summary><span class="summary-copy"><strong>Stream filters</strong>
+    <small>Quality filters, sizes and result limits for debrid streams</small></span><span class="disclosure" aria-hidden="true">›</span></summary>
     <div class="details-body"><label class="chk"><input type="checkbox" id="useDefaults" checked> Use the recommended defaults</label>
       <p class="optional" id="defaultsNote">Recommended settings improve automatically with the server. Turn this off only to pin your own.</p>
       <div id="tunables" hidden>
-        <p class="kicker" id="indexersLabel">Indexers <span class="optional">All if none selected</span></p>
-        <div role="group" aria-labelledby="indexersLabel">
-          <label class="chk"><input type="checkbox" name="indexer" value="torrentio" checked> Torrentio</label>
-          <label class="chk"><input type="checkbox" name="indexer" value="comet" checked> Comet</label>
-          <label class="chk"><input type="checkbox" name="indexer" value="mediafusion" checked> MediaFusion</label>
-          <label class="chk"><input type="checkbox" name="indexer" value="torz" checked> Torz</label>
-        </div>
         <p class="kicker" id="filtersLabel">Filters</p>
         <div role="group" aria-labelledby="filtersLabel">
           <label class="chk"><input type="checkbox" id="excludeCam" checked> Hide CAM / TS / screeners</label><br>
@@ -335,7 +337,7 @@ var BASE = DEN_GUEST ? DEN_GUEST.base :
 STORE_KEY = DEN_GUEST === null ? STORE_KEY : null;
 if (DEN_GUEST) {
   $("mainIntro").textContent = "Personal stream and subtitle settings override shared settings. Leave a service off to use the shared account.";
-  $("streamsHelp").textContent = "Add a debrid token to override shared streams.";
+  $("streamsHelp").textContent = "Add your own addons or debrid account to override shared streams.";
   $("subtitlesHelp").textContent = "Add an OpenSubtitles key to override shared subtitles.";
   $("trailersHelp").textContent = "Uses the shared TMDB settings.";
   $("trailerService").hidden = true;
@@ -357,7 +359,6 @@ function denFetch(url, options) {
 }
 
 // --- Streams (Scout) -------------------------------------------------------------------------------------
-var ALL_INDEXERS = ["torrentio", "comet", "mediafusion", "torz"];
 var MAX_SOURCES = 3, MAX_SOURCE_URL = 2048;
 var readAddonRecords = [];
 
@@ -435,19 +436,26 @@ function clampedNumVal(id) {
 }
 
 // The `scout` member, `undefined` when no token was given, or `null` (with the error said) when the section
-// cannot be used as filled in.
+// cannot be used as filled in. Addon links alone need no member: they play through the `addons` the config carries.
 function collectScout(err) {
   var token = $("token").value.trim();
   var parsed = parseSources();
   if (parsed.error) { err.textContent = parsed.error; revealAndFocus("sources"); return null; }
+  var indexers = checkedVals("indexer");
   if (!token) {
+    if (indexers.length) { err.textContent = "Torrent indexers need a debrid account."; revealAndFocus("token"); return null; }
     return undefined;
   }
-  // Defaults means the member carries ONLY the account, so the link follows the server's defaults as they change.
-  var config = { debrid: [{ service: $("service").value, token: token }] };
+  if (!parsed.sources.length && !indexers.length) {
+    err.textContent = "A debrid account needs something to search: add an addon link or pick an indexer.";
+    revealAndFocus("sources");
+    return null;
+  }
+  // The indexers are always written, an empty list included: a member that names none asks none. Defaults means
+  // the member carries no filters, so the link follows the server's defaults as they change.
+  var config = { debrid: [{ service: $("service").value, token: token }], indexers: indexers };
   if (parsed.sources.length) config.sources = parsed.sources;
   if (!$("useDefaults").checked) {
-    config.indexers = checkedVals("indexer");
     config.resultCap = clampedNumVal("resultCap") || 20;
     config.filters = {
       excludeCam: $("excludeCam").checked,
@@ -462,7 +470,6 @@ function collectScout(err) {
       var v = config.filters[k];
       if (v === undefined || (Array.isArray(v) && v.length === 0)) delete config.filters[k];
     });
-    if (!config.indexers.length) delete config.indexers;
   }
   return config;
 }
@@ -485,9 +492,11 @@ function fillScout(s) {
     if (s.debrid[0].service) $("service").value = s.debrid[0].service;
     if (s.debrid[0].token) $("token").value = s.debrid[0].token;
   }
-  if (s.sources && s.sources.length) { $("sources").value = s.sources.join("\n"); $("addonSources").open = true; }
-  setChecks("indexer", s.indexers && s.indexers.length ? s.indexers : ALL_INDEXERS);
-  var pinned = !!s.filters || typeof s.cachedOnly === "boolean" || !!s.indexers || s.resultCap != null;
+  if (s.sources && s.sources.length) $("sources").value = s.sources.join("\n");
+  // Only what the link itself names is ticked: nothing is picked on the household's behalf.
+  setChecks("indexer", s.indexers || []);
+  $("debridOptions").open = !!(s.debrid && s.debrid[0]);
+  var pinned = !!s.filters || typeof s.cachedOnly === "boolean" || s.resultCap != null;
   $("useDefaults").checked = !pinned;
   // A link that already pins its own sources opens on them, so what it carries is never out of sight.
   $("advancedSources").open = pinned;
@@ -629,10 +638,7 @@ function collectConfig() {
 function fillForm(s) {
   if (s.addons && s.addons.length) {
     readAddonRecords = s.addons.map(function (addon) { return { authority: addon.authority, url: addon.url }; });
-    if (!s.scout || !s.scout.sources) {
-      $("sources").value = s.addons.map(function (addon) { return addon.url; }).join("\n");
-      $("addonSources").open = true;
-    }
+    if (!s.scout || !s.scout.sources) $("sources").value = s.addons.map(function (addon) { return addon.url; }).join("\n");
   }
   if (s.scout) fillScout(s.scout);
   if (s.subs) fillSubs(s.subs);
@@ -641,7 +647,8 @@ function fillForm(s) {
 
 function updateSummary() {
   var states = [
-    { id: "streamSummary", stateId: "streamState", ready: !!$("token").value.trim(), partial: !!$("sources").value.trim() || !$("useDefaults").checked, label: $("service").options[$("service").selectedIndex].text },
+    { id: "streamSummary", stateId: "streamState", ready: !!($("token").value.trim() || $("sources").value.trim()), partial: checkedVals("indexer").length > 0 || !$("useDefaults").checked,
+      label: $("token").value.trim() ? $("service").options[$("service").selectedIndex].text : "Your addons" },
     { id: "subsSummary", stateId: "subsState", ready: !!$("osKey").value.trim(), partial: !!($("osToken").value.trim() || $("apiKey").value.trim()), label: $("apiKey").value.trim() ? "On + translation" : "On" },
     { id: "reelSummary", stateId: "reelState", ready: !!$("tmdbKey").value.trim(), partial: !!$("kinocheckKey").value.trim(), label: "On" }
   ];

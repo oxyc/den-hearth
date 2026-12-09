@@ -13,7 +13,7 @@ use den_upstream::ClientProfile;
 use crate::addbudget::{ADD_BUDGET_LIMIT, DEFAULT_PLAY_RESERVE};
 use crate::cache::Cache;
 use crate::cinemeta::{cinemeta_meta, Cinemeta, CINEMETA_BASE};
-use crate::config::{Config, Indexer, ALL_INDEXERS, DEFAULT_INDEXERS, DISABLED_INDEXERS};
+use crate::config::{Config, Indexer, ALL_INDEXERS, DISABLED_INDEXERS, LEGACY_DEFAULT_INDEXERS};
 use crate::coverage::parse_time;
 use crate::decisionlog::{quote_go, set_log_identity};
 use crate::handler::{go_duration, DEFAULT_LIST_TTL, DEFAULT_TIMEOUT};
@@ -111,7 +111,7 @@ pub fn startup_summary(s: &Settings, persistent: bool) -> String {
         s.revocation.epoch(),
         on_off(s.revocation.requires_install_id()),
         on_off(!s.remux_key.is_empty()),
-        names(&DEFAULT_INDEXERS),
+        names(&LEGACY_DEFAULT_INDEXERS),
         names(&overridden),
         names(&disabled),
         on_off(s.mint_indexer_configs),
