@@ -132,9 +132,8 @@ pub struct MetricSet {
     /// indexer answer cache, because coverage does.
     source_coverage: HashMap<&'static str, Series>,
 
-    // Streams as they are SERVED, by the attributes a client ranks on. oxyc/den#26's "practical upshot"
-    // table estimates what a modern debrid cache holds and says plainly that it is an estimate — nothing
-    // in these repos sampled it. This is that sample, and it is deliberately taken at the point of
+    // Streams as they are SERVED, by the attributes a client ranks on. Estimates of what a modern debrid
+    // cache holds are only estimates — nothing in this repo sampled it. This is that sample, and it is deliberately taken at the point of
     // delivery rather than at the scrape: what matters is the population Den actually offers a viewer,
     // after dedupe and ranking, not the one an indexer happens to hold.
     release_codec: Series,

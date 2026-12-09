@@ -27,10 +27,10 @@ pub struct Config {
     /// `SUBTITLE_ORIGINS` — the only origins a request's den-subtitles install, and the subtitle URLs it
     /// answers with, may be on. Empty turns subtitles off.
     pub subtitle_origins: Vec<String>,
-    /// `ORIGIN_ALIASES` — public origin → LAN origin (`https://d-scout.oxy.fi=http://192.168.86.193:8080,…`).
+    /// `ORIGIN_ALIASES` — public origin → LAN origin (`https://scout.example=http://192.168.1.20:8080,…`).
     /// scout and den-subtitles are on this box, so an install URL or play URL on a public name is fetched at
     /// the LAN address: two services on one box must not need the WAN, Cloudflare and the tunnel between
-    /// them, and this service never holds the Access token the public names ask for (oxyc/den#15).
+    /// them, and this service never holds the Access token the public names ask for.
     pub origin_aliases: Vec<(String, String)>,
     /// `BROWSER_KEY_HASHES` — SHA-256 of each browser's key. Only hashes live in the env file, so the
     /// file on the box cannot be replayed as a key.
@@ -69,12 +69,12 @@ pub struct Config {
     /// `VAAPI_DEVICE` — the GPU's render node.
     pub vaapi_device: PathBuf,
     /// `TRUSTED_PROXIES` — proxies (comma-separated IPs) whose `X-Forwarded-For` names the visitor, for the
-    /// per-visitor limit on logins and new sessions. `tailscale serve` connects from its host's address.
+    /// per-visitor limit on logins and new sessions. A reverse proxy on the same host connects from its own address.
     pub trusted_proxies: Vec<std::net::IpAddr>,
     /// `PUBLIC_SESSION_PROXY` — the one den-edge container address allowed to mark a session as public.
     pub public_session_proxy: Option<std::net::IpAddr>,
     /// `WEB_ORIGINS` — pages on another origin that may log in and start sessions here (comma-separated): the Den
-    /// web app on its public name, whose player plays from this service's tailnet address (oxyc/den#15). Session
+    /// web app on its public name, whose player plays from this service's direct address. Session
     /// files are readable from anywhere already; these two routes answer CORS for these origins only.
     pub web_origins: Vec<String>,
     /// `METRICS_TOKEN` — the bearer token `/metrics` requires. `None` turns the endpoint off (404).
@@ -382,26 +382,25 @@ mod tests {
 
     #[test]
     fn scout_origins_admit_only_bare_origins() {
-        let o = parse_origins(
-            "http://192.168.86.193:8080/, HTTPS://Scout.lan ,http://x/path,ftp://y,http://u@z,",
-        );
-        assert_eq!(o, ["http://192.168.86.193:8080", "https://scout.lan"]);
+        let o =
+            parse_origins("http://192.168.1.20:8080/, HTTPS://Scout.lan ,http://x/path,ftp://y,http://u@z,");
+        assert_eq!(o, ["http://192.168.1.20:8080", "https://scout.lan"]);
     }
 
     #[test]
     fn a_public_name_is_fetched_at_its_lan_address() {
         let a = parse_aliases(
-            "https://d-scout.oxy.fi=http://192.168.86.193:8080, HTTPS://D-Subs.oxy.fi/=http://192.168.86.193:8093,junk",
+            "https://scout.example=http://192.168.1.20:8080, HTTPS://Subs.example/=http://192.168.1.20:8093,junk",
         );
         assert_eq!(a.len(), 2, "{a:?}");
-        assert_eq!(local("https://d-scout.oxy.fi/c2VhbGVk", &a), "http://192.168.86.193:8080/c2VhbGVk");
+        assert_eq!(local("https://scout.example/c2VhbGVk", &a), "http://192.168.1.20:8080/c2VhbGVk");
         assert_eq!(
-            local("https://d-subs.oxy.fi/c/subtitle/9.vtt?lang=fin", &a),
-            "http://192.168.86.193:8093/c/subtitle/9.vtt?lang=fin"
+            local("https://subs.example/c/subtitle/9.vtt?lang=fin", &a),
+            "http://192.168.1.20:8093/c/subtitle/9.vtt?lang=fin"
         );
         assert_eq!(
-            local("https://d-scout.oxy.fi.evil/x", &a),
-            "https://d-scout.oxy.fi.evil/x",
+            local("https://scout.example.evil/x", &a),
+            "https://scout.example.evil/x",
             "a longer host is not the name"
         );
         assert_eq!(local("https://cdn.debrid/f.mkv", &a), "https://cdn.debrid/f.mkv");
@@ -409,8 +408,8 @@ mod tests {
 
     #[test]
     fn trusted_proxies_are_addresses() {
-        let p = parse_proxies("192.168.86.149, ::1,pve,,10.0.0.1/8");
-        assert_eq!(p, ["192.168.86.149".parse::<std::net::IpAddr>().unwrap(), "::1".parse().unwrap()]);
+        let p = parse_proxies("192.168.1.2, ::1,pve,,10.0.0.1/8");
+        assert_eq!(p, ["192.168.1.2".parse::<std::net::IpAddr>().unwrap(), "::1".parse().unwrap()]);
     }
 
     #[test]

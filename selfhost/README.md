@@ -17,14 +17,20 @@ curl http://localhost:8090/health
 ```
 
 Open `http://<host>:8090/den/configure` on a machine that can reach the host. The page produces the combined addon
-URL to install in Den or another Stremio-compatible client. On a Scout-only node use `/scout/configure` instead.
-On a trusted home LAN, plain HTTP is enough for Den and for Chromecast media. Use a DHCP reservation or static
+URL to install in Den or another Stremio-compatible client. `/den` is the only installable addon: the per-service
+`/scout`, `/reel` and `/subs` mounts carry transport and operations routes, but their configure, manifest and
+config-key routes answer 404. On a trusted home LAN, plain HTTP is enough for Den and for Chromecast media. Use a DHCP reservation or static
 address: changing the address breaks installed addon and in-flight media URLs. Do not expose the port to the
 internet without HTTPS and access controls; installed URLs are bearer credentials even when their config payload
 is sealed.
 
 The generated config keys are optional only for a disposable trusted-LAN setup. With them set, account tokens are
-sealed in addon URLs. Losing or changing one breaks that addon's installed URLs. The generated Reel signing secret
+sealed in addon URLs (see [`docs/SEALED-CONFIG.md`](../docs/SEALED-CONFIG.md)). `selfhost/init.sh` generates
+`SCOUT_CONFIG_KEY`, `REEL_CONFIG_KEY` and `SUBS_CONFIG_KEY` but not `HEARTH_CONFIG_KEY`, so the Den addon seals its
+installs with a key derived from `SCOUT_CONFIG_KEY`. Losing or changing `SCOUT_CONFIG_KEY` therefore breaks installed
+Den URLs, and rotating it rotates the Den key with it (keep the old value in `SCOUT_CONFIG_KEYS_PREV`). Set
+`HEARTH_CONFIG_KEY` to give the addon a key of its own, and then set `HEARTH_CONFIG_KEYS_PREV=scout` so installs
+sealed under the derived key keep opening. The generated Reel signing secret
 also prevents editing signed media links, and the Remux URL key keeps browser sessions valid across restarts. The
 debrid account belongs in the configure page, not in the server environment.
 
@@ -50,17 +56,16 @@ return 404.
 ```dotenv
 HEARTH_SERVICES=all                # every service; the default
 HEARTH_SERVICES=scout              # stream addon only
-HEARTH_SERVICES=scout,reel,subs    # individual addons plus the combined /den addon
+HEARTH_SERVICES=scout,reel,subs    # the streams, trailers and subtitles behind the /den addon
 ```
 
 The combined `/den` addon is available only when Scout, Reel, and Subtitles are all selected. Managed playback
-also needs Remux. Individual addons remain at `/scout`, `/reel`, and `/subs`.
+also needs Remux. A node with a subset has no installable addon. The per-service `/scout`, `/reel` and `/subs`
+mounts remain for transport and operations (health, metrics, signed media and play links), not for installs.
 
-When installing an individual addon, set `HEARTH_PUBLIC_BASE_URL` to the origin clients use, such as
-`http://192.168.1.20:8090` or `https://hearth.example.net`. The configure page keeps the correct mount, but
-services cannot infer that mount after Hearth dispatches a request; without this setting, later media URLs can
-lose `/scout`, `/reel`, or `/subs`. The combined `/den` addon carries its mount internally and does not have this
-limitation.
+Set `HEARTH_PUBLIC_BASE_URL` to the origin clients use, such as `http://192.168.1.20:8090` or
+`https://hearth.example.net`; the `/den` addon puts its mount under it. Without it, links are built from the
+request's origin, which is wrong behind a proxy that rewrites the host.
 
 The Compose file disables the four compatibility listeners and publishes only `8090`; this avoids five firewall
 rules and works well behind a reverse proxy. If you run the image directly, the legacy listeners default to 8080,

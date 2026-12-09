@@ -83,7 +83,7 @@ async fn account_known_plan() {
 }
 
 // A plan code this package does not know still answers — "unknown" rather than a guess, and no slot
-// limit anywhere: den#204's owner decision is to show "N active" alone.
+// limit anywhere: the decision is to show "N active" alone.
 #[tokio::test]
 async fn account_unknown_plan() {
     let (h, _) = account_torbox_handler("tb-account-unknown-plan", |req| match base(req).as_str() {

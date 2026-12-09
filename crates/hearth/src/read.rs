@@ -1966,7 +1966,7 @@ mod tests {
                     "videos":self.manifest.lock().unwrap()["jobVideos"].clone()
                 }})),
                 "meta/series/tmdb:1399" => Some(json!({"meta":{
-                    "id":"tmdb:1399","type":"series","name":"Rebecka Martinsson","minimumAge":12,
+                    "id":"tmdb:1399","type":"series","name":"Show Name","minimumAge":12,
                     "videos":[
                         {"id":"tmdb:1399:2:1","title":"Episode 1","season":2,"episode":1},
                         {"id":"tmdb:1399:2:2","title":"Episode 2","season":2,"episode":2,"available":false}

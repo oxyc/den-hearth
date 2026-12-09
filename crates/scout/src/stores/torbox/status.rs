@@ -67,7 +67,7 @@ impl TorBoxStore {
     /// How long a status answer is reused before TorBox is asked again: `STATUS_TTL`, or `DEAD_SWARM_RECHECK` for a
     /// torrent that has sat stalled with no seeds and no progress for `DEAD_SWARM_AFTER`.
     ///
-    /// A download nobody can seed is polled for as long as some client keeps it: one TV polled Rebecka Martinsson
+    /// A download nobody can seed is polled for as long as some client keeps it: one TV polled Show Name
     /// S02E01 (0 seeds, 0 %) every 20 s for hours, 1,391 answers a day, each a ~300 ms mylist call that could only
     /// say the same thing. Past `DEAD_SWARM_AFTER` the answer is held instead, so the polls cost no upstream call
     /// and TorBox is asked again every `DEAD_SWARM_RECHECK` in case the swarm came back. Any progress, any seed or

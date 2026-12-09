@@ -31,7 +31,7 @@ pub fn rank_movie(streams: &[RawStream]) -> Vec<RawStream> {
             expected_year: Some(2024),
             min_seeders: Some(3),
             resolutions: vec!["2160p".to_owned(), "1080p".to_owned()],
-            expected_title_tokens: rank::title_tokens("Dune Part Two"),
+            expected_title_tokens: rank::title_tokens("Film Part Two"),
             ..Default::default()
         },
     )
@@ -46,7 +46,7 @@ pub fn rank_episode(streams: &[RawStream]) -> Vec<RawStream> {
             result_cap: 100,
             prefer_resolution: "1080p".to_owned(),
             episode: Some([1, 5]),
-            show_tokens: rank::title_tokens("Pokemon"),
+            show_tokens: rank::title_tokens("Creature"),
             ..Default::default()
         },
     )
@@ -62,7 +62,7 @@ pub fn rank_movie_web(streams: &[RawStream]) -> Vec<RawStream> {
             result_cap: 100,
             expected_year: Some(2024),
             min_seeders: Some(3),
-            expected_title_tokens: rank::title_tokens("Dune Part Two"),
+            expected_title_tokens: rank::title_tokens("Film Part Two"),
             client: Some(crate::client::ClientPlayable {
                 h264: 51,
                 hevc_main: 150,

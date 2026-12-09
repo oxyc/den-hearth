@@ -288,7 +288,7 @@ pub trait Store: Send + Sync {
 
     /// Go `storeCanceller.Cancel`: the optional half of Store that can cancel (or reannounce) a release it is
     /// fetching. Only TorBox implements it — Real-Debrid's delete exists but is unbuilt until someone uses RD
-    /// (see den#204), and Premiumize has no equivalent at all — so the route answers 501 "unsupported" for
+    /// and Premiumize has no equivalent at all — so the route answers 501 "unsupported" for
     /// either. `None` when the store cannot cancel.
     async fn cancel(&self, _info_hash: &str, _reannounce: bool) -> Option<Result<CancelOutcome, StoreError>> {
         None

@@ -1006,7 +1006,7 @@ fn test_config(origin: &str, max_sessions: usize, idle: Duration, scout_key: Opt
         ffmpeg: tool("FFMPEG_PATH", "ffmpeg"),
         max_transcodes: 1,
         vaapi_device: PathBuf::from("/dev/dri/renderD128"),
-        trusted_proxies: vec!["192.168.86.149".parse().unwrap()],
+        trusted_proxies: vec!["192.168.1.2".parse().unwrap()],
         public_session_proxy: Some("10.89.0.10".parse().unwrap()),
         web_origins: vec!["https://d.example".into()],
         metrics_token: None,
@@ -1051,7 +1051,7 @@ fn only_the_dedicated_edge_peer_can_mark_a_session_public() {
         parts
     };
     assert!(crate::public_session_request(&state, &request("10.89.0.10")));
-    assert!(!crate::public_session_request(&state, &request("192.168.86.149")));
+    assert!(!crate::public_session_request(&state, &request("192.168.1.2")));
     assert!(!crate::public_session_request(&state, &request("10.89.0.11")));
 }
 
@@ -2818,7 +2818,7 @@ async fn a_redirect_from_scout_in_process_to_a_private_address_is_refused() {
             Arc::new(|req: Request<Bytes>| {
                 let to = match req.uri().path() {
                     "/p/meta" => "http://169.254.169.254/latest/meta-data",
-                    "/p/lan" => "http://192.168.86.193:8090/scout/p/x",
+                    "/p/lan" => "http://192.168.1.20:8090/scout/p/x",
                     _ => "http://127.0.0.1:9/x",
                 };
                 Box::pin(async move {
@@ -2830,7 +2830,7 @@ async fn a_redirect_from_scout_in_process_to_a_private_address_is_refused() {
     // An address the process also serves, off scout's origin: a hop there is still a guarded HTTP hop.
     local
         .add(
-            "http://192.168.86.193:8090/scout",
+            "http://192.168.1.20:8090/scout",
             Arc::new(|_| Box::pin(async { Response::new(den_http::full("served in process")) })),
         )
         .unwrap();
@@ -3075,7 +3075,7 @@ async fn a_guest_owner_is_honoured_only_with_the_edge_secret() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
-/// A one-shot stand-in for den-edge's `/grant/usage` (oxyc/den#100's follow-up): captures the path, the
+/// A one-shot stand-in for den-edge's `/grant/usage`: captures the path, the
 /// `x-den-edge-secret` header and the body of the one request it answers, then 204s.
 async fn mock_edge_usage() -> (String, tokio::sync::oneshot::Receiver<(String, Option<String>, String)>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3549,14 +3549,10 @@ async fn the_visitor_is_the_address_a_trusted_proxy_saw() {
     };
     let ip = |s: &str| Some(s.parse().unwrap());
     let visitor = |p| crate::visitor(&state, &p);
-    assert_eq!(visitor(parts("192.168.86.149", Some("100.64.0.7"))), ip("100.64.0.7"));
-    assert_eq!(
-        visitor(parts("192.168.86.149", Some("6.6.6.6, 100.64.0.7"))),
-        ip("100.64.0.7"),
-        "the last hop"
-    );
-    assert_eq!(visitor(parts("192.168.86.149", None)), ip("192.168.86.149"));
-    assert_eq!(visitor(parts("192.168.86.50", Some("100.64.0.7"))), ip("192.168.86.50"), "not a proxy");
+    assert_eq!(visitor(parts("192.168.1.2", Some("100.64.0.7"))), ip("100.64.0.7"));
+    assert_eq!(visitor(parts("192.168.1.2", Some("6.6.6.6, 100.64.0.7"))), ip("100.64.0.7"), "the last hop");
+    assert_eq!(visitor(parts("192.168.1.2", None)), ip("192.168.1.2"));
+    assert_eq!(visitor(parts("192.168.1.50", Some("100.64.0.7"))), ip("192.168.1.50"), "not a proxy");
     assert_eq!(crate::visitor(&state, &Request::builder().body(()).unwrap().into_parts().0), None);
 }
 

@@ -467,7 +467,7 @@ pub(crate) async fn prepare_sources(
     //
     // But "already built" alone was too strict, and production said so. The billboard warms the 720 index
     // WITHOUT sound; a hero needs the one WITH sound, which is a different index, and its build only starts
-    // when the hero asks. Measured on d.oxy.fi 2026-09-16: three of four first opens led with the master and
+    // when the hero asks. Measured on a production deployment 2026-09-16: three of four first opens led with the master and
     // paid 1136–2704 ms for it, and only a return visit two minutes later led with the file. The build had
     // finished a fraction of a second after the answer went out.
     //

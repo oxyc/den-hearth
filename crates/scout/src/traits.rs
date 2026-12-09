@@ -326,7 +326,7 @@ static TAG_INDEX: LazyLock<HashMap<&'static str, u8>> =
     LazyLock::new(|| LANGUAGE_TAGS.iter().enumerate().map(|(i, (tok, _, _))| (*tok, i as u8)).collect());
 
 /// Go `foldDiacritics`: maps accented Latin letters onto their plain forms before tokenising. Tokens are `[a-z0-9]`
-/// runs, so without it "Pokémon" split into "pok" and "mon".
+/// runs, so without it "Créature" split into "cr" and "ature".
 pub(crate) fn fold_diacritics(s: &str) -> String {
     s.chars()
         .map(|c| match c {

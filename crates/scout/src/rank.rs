@@ -538,7 +538,7 @@ pub(crate) fn other_show(title: &str, expected: &HashSet<String>) -> bool {
     })
 }
 
-/// Go `otherEpisode` reports whether a release's name labels an episode, and not this one: "Pokemon S00E82"
+/// Go `otherEpisode` reports whether a release's name labels an episode, and not this one: "Creature S00E82"
 /// answered for S1E1. A range that holds the episode names it (`names_episode`).
 pub(crate) fn other_episode(title: &str, season: i64, episode: i64) -> bool {
     declares_episode(title) && !names_episode(title, season, episode)

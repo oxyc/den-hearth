@@ -164,7 +164,7 @@ public-only outage does not make Hearth's own liveness `degraded`.
 
 ## The Den addon
 
-One Stremio addon for what were three installs ([oxyc/den#286](https://github.com/oxyc/den/issues/286)): one
+One Stremio addon for what were three installs: one
 manifest, one `/den/configure` and one sealed config holding a member per service — `scout` (streams), `subs`
 (subtitles), `reel` (trailers) — with one install
 id (`iid`) and epoch (`ep`) at the top. The manifest at `/den/<config>/manifest.json` declares only the members the
@@ -357,7 +357,7 @@ Scout prefix and so also reaches Scout as `ORIGINS`, a name Scout does not read.
 ## Bounds
 
 What the node may hold is fixed, so memory follows these limits rather than offered load (design and
-numbers: [oxyc/den-edge#120](https://github.com/oxyc/den-edge/issues/120), [oxyc/den#282](https://github.com/oxyc/den/issues/282)).
+numbers: [oxyc/den-edge#120](https://github.com/oxyc/den-edge/issues/120)).
 They are constants (`admit.rs`, `media.rs`, `sock.rs`), not settings. **Every listener draws on the same
 budget**: the main port and the four service ports (Scout 8080, Reel 8092, Subtitles 8093, Remux 8095) share one
 connection cap, one pair of request lanes and one set of media permits, so opening a port adds no capacity.

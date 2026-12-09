@@ -1751,7 +1751,7 @@ async fn prewarm_default_but_not_when_opted_out() {
     assert_eq!(*warmed.lock().unwrap(), vec!["vidKey12345".to_string()], "default should prewarm");
 }
 
-// --- sealed config-in-URL (den-scout/docs/SEALED-CONFIG.md) -----------------
+// --- sealed config-in-URL (docs/SEALED-CONFIG.md) -----------------
 
 // The fixed vector key + a PyNaCl-sealed {tmdbKey,kinocheckKey} segment (same key the seal/userconfig
 // unit tests use), driven through the real router so the config-scoped routes are proven end-to-end.

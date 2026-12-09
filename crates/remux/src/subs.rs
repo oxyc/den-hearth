@@ -646,10 +646,10 @@ mod tests {
     fn a_subtitle_url_is_fetched_as_vtt_and_only_from_an_allowed_origin() {
         assert_eq!(vtt_url("http://s/c/subtitle/9.srt?lang=fin"), "http://s/c/subtitle/9.vtt?lang=fin");
         assert_eq!(vtt_url("http://s/c/subtitle/9.srt"), "http://s/c/subtitle/9.vtt");
-        let allowed = ["http://192.168.86.193:8093".to_string()];
-        assert!(on_origin("http://192.168.86.193:8093/c/subtitle/9.vtt?x=1", &allowed));
+        let allowed = ["http://192.168.1.20:8093".to_string()];
+        assert!(on_origin("http://192.168.1.20:8093/c/subtitle/9.vtt?x=1", &allowed));
         assert!(!on_origin("http://169.254.169.254/latest", &allowed));
-        assert!(!on_origin("http://u@192.168.86.193:8093/c", &allowed));
+        assert!(!on_origin("http://u@192.168.1.20:8093/c", &allowed));
     }
 
     /// The last-resort retry's query has to land correctly whether den-subtitles' entry already
