@@ -1,5 +1,25 @@
 # den-hearth
 
+Den is a film and series app for Apple TV, iPhone, iPad, the browser and smart TVs. It is a client for your own
+Stremio-compatible sources: Den ships no content and no sources, and plays only from the addons you configure.
+**den-hearth is the node you run at home**: it reads the Stremio addons you name, ranks and plays their streams,
+and adds trailers, subtitles and a remux for browsers. Den installs it as a single Stremio addon, `/den`.
+
+| Repository | What it is |
+|---|---|
+| [den-edge](https://github.com/oxyc/den-edge) | Den Web (browser and smart-TV app) and the relay that syncs a household's encrypted library |
+| **den-hearth** (this one) | the self-hosted media node: streams from your addons, trailers, subtitles, remux |
+| [den-atlas](https://github.com/oxyc/den-atlas) | the dataset addon: search, browse rows and "more like this" |
+| [den-dataset](https://github.com/oxyc/den-dataset) | builds the discovery dataset den-atlas serves |
+| [den-core](https://github.com/oxyc/den-core) | the shared library and sync rules, in Rust, for the Apple apps and Den Web |
+| [den-spec](https://github.com/oxyc/den-spec) | the wire formats and test vectors the others are held to |
+| [den-mcp](https://github.com/oxyc/den-mcp) | the MCP server that lets an assistant search Den and, with consent, queue library changes |
+
+To run a node, start with [Self-host den-hearth](selfhost/README.md). To work on it, see
+[CONTRIBUTING.md](CONTRIBUTING.md); to report a vulnerability, [SECURITY.md](SECURITY.md).
+
+## What is inside
+
 Den's self-hosted media node: Scout (stream addon), Reel (trailers, yt-dlp + ffmpeg), Subtitles and Remux (HLS
 remux and transcode) in one process and one runtime.
 
