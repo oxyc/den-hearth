@@ -56,7 +56,7 @@ struct Selection {
     source_option_id: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 struct LanguagePreferences {
     audio: Option<Vec<String>>,
     subtitle_languages: Option<Vec<String>>,
@@ -64,8 +64,16 @@ struct LanguagePreferences {
 }
 
 impl LanguagePreferences {
-    fn any_set(&self) -> bool {
-        self.audio.is_some() || self.subtitle_languages.is_some() || self.original_language.is_some()
+    fn merge_from(&mut self, incoming: Self) {
+        if incoming.audio.is_some() {
+            self.audio = incoming.audio;
+        }
+        if incoming.subtitle_languages.is_some() {
+            self.subtitle_languages = incoming.subtitle_languages;
+        }
+        if incoming.original_language.is_some() {
+            self.original_language = incoming.original_language;
+        }
     }
 }
 
@@ -410,9 +418,7 @@ where
             };
             tracks(hearth, sources, &parts, &auth, session, input, value).await
         }
-        (Method::POST, ["sessions", session, "heartbeat"]) => {
-            heartbeat(hearth, &auth, session).await
-        }
+        (Method::POST, ["sessions", session, "heartbeat"]) => heartbeat(hearth, &auth, session).await,
         (Method::POST, ["sessions", session, "close"]) => {
             let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
                 return error(StatusCode::BAD_REQUEST, "bad_request");
@@ -1288,9 +1294,7 @@ async fn replace(
     }
     let context = RunContext::new(parts);
     let mut base_content = old.content.clone();
-    if languages.any_set() {
-        base_content.languages = languages;
-    }
+    base_content.languages.merge_from(languages);
     let content = retain_managed_identity(hearth, base_content, &input.selection, &context).await;
     let claimed = content
         .managed_ref
@@ -1455,8 +1459,7 @@ async fn heartbeat(hearth: &Arc<Hearth>, auth: &Auth, session_id: &str) -> Respo
     let Some(remux) = hearth.remux.clone() else {
         return reply(StatusCode::OK, json!({"alive":true,"v":1}));
     };
-    let Ok(request) =
-        Request::builder().method(Method::POST).uri(&url).body(http_body_util::Empty::new())
+    let Ok(request) = Request::builder().method(Method::POST).uri(&url).body(http_body_util::Empty::new())
     else {
         return error(StatusCode::BAD_GATEWAY, "temporarily_unavailable");
     };
@@ -2803,8 +2806,7 @@ mod tests {
             },
             ..omitted.clone()
         };
-        let body =
-            legacy_playback_body(&headers, "tt6773088", &explicit, &selection, None, None, None, true);
+        let body = legacy_playback_body(&headers, "tt6773088", &explicit, &selection, None, None, None, true);
         assert_eq!(body["audio"], json!(["en", "sv"]));
         assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));
         assert_eq!(body["originalLanguage"], json!("en"));
@@ -2819,10 +2821,29 @@ mod tests {
             },
             ..omitted
         };
-        let body =
-            legacy_playback_body(&headers, "tt6773088", &disabled, &selection, None, None, None, true);
+        let body = legacy_playback_body(&headers, "tt6773088", &disabled, &selection, None, None, None, true);
         assert!(body.get("subtitleLanguages").is_none());
         assert!(crate::playback::validate_request(body).is_ok());
+
+        // Partial replace overrides preserve omitted language preferences instead of clobbering them.
+        let mut merged = LanguagePreferences {
+            audio: Some(vec!["en".into()]),
+            subtitle_languages: Some(Vec::new()),
+            original_language: Some("ja".into()),
+        };
+        merged.merge_from(LanguagePreferences {
+            audio: Some(vec!["sv".into()]),
+            subtitle_languages: None,
+            original_language: None,
+        });
+        assert_eq!(
+            merged,
+            LanguagePreferences {
+                audio: Some(vec!["sv".into()]),
+                subtitle_languages: Some(Vec::new()),
+                original_language: Some("ja".into()),
+            }
+        );
     }
 
     #[test]
@@ -2852,15 +2873,8 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_checks_ownership_grants_and_session_liveness() {
         let den = crate::den::Den::from_env(|_| String::new(), "", "");
-        let hearth = Hearth::new(
-            None,
-            None,
-            None,
-            None,
-            den,
-            crate::Limits::default(),
-            crate::Options::default(),
-        );
+        let hearth =
+            Hearth::new(None, None, None, None, den, crate::Limits::default(), crate::Options::default());
         {
             let mut state = hearth.playback.neutral.lock().await;
             state.preparations.insert(
