@@ -460,6 +460,45 @@ fn build_meta_produces_same_host_play_url() {
     );
 }
 
+/// A stock Stremio client reads `trailerStreams: [{title, ytId}]` and a `name`; the Den fields stay on `links[]`.
+#[test]
+fn build_meta_also_names_the_trailers_in_the_standard_form() {
+    let ids = ["abc123DEF01".to_string(), "xyz987UVW65".to_string()];
+    let out = crate::addon::build_meta(
+        "movie",
+        "tt0111161",
+        "https://trailers.example.com",
+        &ids,
+        Some("s3cret"),
+        crate::sign::Binding::Install { iid: Some(IID), ep: 2 },
+    );
+    let meta = &out["meta"];
+    assert_eq!(meta["name"], "Trailers");
+    assert_eq!(
+        meta["trailerStreams"],
+        json!([{"title": "Trailer", "ytId": "abc123DEF01"}, {"title": "Trailer 2", "ytId": "xyz987UVW65"}]),
+        "one entry per candidate, best first"
+    );
+    let links = meta["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2, "the Den links are still there");
+    for (link, id) in links.iter().zip(&ids) {
+        assert!(link["trailers"].as_str().unwrap().contains(&format!("/play/{id}.mp4?s=")), "{link}");
+        assert!(link["sources"].as_str().unwrap().contains(&format!("/sources/{id}.json?s=")), "{link}");
+        assert_eq!(link["provider"], "Den Reel");
+    }
+
+    let none = crate::addon::build_meta(
+        "movie",
+        "tt0111161",
+        "https://trailers.example.com",
+        &[],
+        None,
+        crate::sign::Binding::Unbound,
+    );
+    assert_eq!(none["meta"]["trailerStreams"], json!([]), "no id known, none named");
+    assert_eq!(none["meta"]["links"], json!([]));
+}
+
 /// The tag for `vid` as this release signs it, bound to `binding`.
 fn bound_tag(vid: &str, binding: crate::sign::Binding) -> String {
     crate::sign::tag("s3cret", &crate::sign::message(vid, binding))

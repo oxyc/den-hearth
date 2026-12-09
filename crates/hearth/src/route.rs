@@ -190,7 +190,7 @@ pub fn classify(target: &Target, method: &Method) -> Class {
             // Up to three public-key decryptions: never consume the reserved control lane under abuse.
             // The configure document embeds the browser seal implementation and is about 148 KiB. Slow or
             // stampeding setup clients must not consume the positions reserved for health and metrics.
-            Route::Configure if read => bulk(None),
+            Route::Configure | Route::InstalledConfigure(_) if read => bulk(None),
             Route::Manifest | Route::ConfigKey | Route::Installed(_) if read => control,
             _ => bulk(None),
         },
@@ -317,6 +317,7 @@ mod tests {
             (Target::Remux("/remux/admin/kill".into()), Method::POST),
             (Target::Den(Route::Guest), Method::POST),
             (Target::Den(Route::Configure), Method::GET),
+            (Target::Den(Route::InstalledConfigure("CFG".into())), Method::GET),
             // A metrics path alone never grants an unsupported method the reserved lane.
             (Target::Metrics, Method::POST),
             (Target::Scout("/metrics".into()), Method::POST),
@@ -498,6 +499,7 @@ mod tests {
     fn the_den_addon_loses_its_mount() {
         assert_eq!(target("/den"), Target::Den(Route::Configure));
         assert_eq!(target("/den/CFG/manifest.json"), Target::Den(Route::Installed("CFG".into())));
+        assert_eq!(target("/den/CFG/configure"), Target::Den(Route::InstalledConfigure("CFG".into())));
         assert_eq!(target("/den/CFG/playback"), Target::Den(Route::Playback("CFG".into())));
         assert_eq!(target("/den/_internal/jobs/cutover"), Target::Den(Route::JobsCutover));
         assert_eq!(target("/den/_internal/jobs/season-catalog"), Target::Den(Route::JobsSeasonCatalog));

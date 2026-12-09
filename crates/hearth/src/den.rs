@@ -59,6 +59,9 @@ pub enum Route {
     Receipt(String),
     /// `/den/<config>/manifest.json`, with the config segment.
     Installed(String),
+    /// `/den/<config>/configure`, with the config segment: where a client that took the installed manifest URL and
+    /// swapped `manifest.json` for `configure` (a stock Stremio client's Configure button) lands.
+    InstalledConfigure(String),
     /// `/den/<config>/playback`, with the config segment. Hearth chooses the delivery path.
     Playback(String),
     /// A neutral playback-session operation beneath `/den/<config>/playback/`.
@@ -128,6 +131,11 @@ pub fn route(path: &str) -> Route {
         (link, _) if REEL_LINKS.contains(&link) => Route::Reel(path.to_string()),
         ("", _) => Route::NotFound,
         (config, Some("manifest.json")) if third.is_none() => Route::Installed(config.to_string()),
+        (config, Some("configure"))
+            if third.is_none() || (third == Some("") && segments.next().is_none()) =>
+        {
+            Route::InstalledConfigure(config.to_string())
+        }
         (config, Some("playback")) if third.is_none() => Route::Playback(config.to_string()),
         (config, Some("playback")) => {
             let mut rest = String::from("/");
@@ -339,18 +347,22 @@ impl Den {
                     Ok(install) => den_http::json(
                         StatusCode::OK,
                         &manifest(Some(&install)),
-                        &[("cache-control", "private, max-age=3600, stale-while-revalidate=600")],
+                        &[("cache-control", INSTALLED_CACHE)],
                     ),
-                    Err(why) => {
-                        if why != Rejected::Undecodable {
-                            LOG.log(refusal(&why), || format!("den: bad_config: {why}"));
-                        }
-                        den_http::json(
-                            StatusCode::BAD_REQUEST,
-                            &json!({"error": "bad_config"}),
-                            &[("cache-control", "no-store")],
-                        )
-                    }
+                    Err(why) => bad_config(&why),
+                }
+            }
+            // The page is the same one `/den/configure` serves: it seals in the browser and keeps what the user typed
+            // in that browser's own storage, so the opened config is never sent back into it in clear. An install
+            // admitted by the manifest's rules (sealed, not revoked, epoch and id in force) gets the page; one the
+            // manifest refuses gets the manifest's refusal.
+            Route::InstalledConfigure(config) => {
+                if terms.key_invalid {
+                    return key_invalid();
+                }
+                match self.open(&config) {
+                    Ok(_) => configure_page().response_cached(headers, INSTALLED_CACHE),
+                    Err(why) => bad_config(&why),
                 }
             }
             Route::Guest
@@ -483,6 +495,17 @@ fn refusal(why: &Rejected) -> &'static str {
 
 /// The page, the unconfigured manifest and their windows, as every den addon serves them.
 const STATIC_CACHE: &str = "public, max-age=3600, stale-while-revalidate=600";
+/// What an installed config's manifest and configure page are cached as: `private`, as the path carries the install's
+/// keys.
+const INSTALLED_CACHE: &str = "private, max-age=3600, stale-while-revalidate=600";
+
+/// The answer to a config segment the addon will not open. Every reason is the same on the wire; the log says why.
+fn bad_config(why: &Rejected) -> Response<Body> {
+    if *why != Rejected::Undecodable {
+        LOG.log(refusal(why), || format!("den: bad_config: {why}"));
+    }
+    den_http::json(StatusCode::BAD_REQUEST, &json!({"error": "bad_config"}), &[("cache-control", "no-store")])
+}
 
 /// The 503 a config request gets while the combined key is malformed: nothing sealed can be opened and nothing
 /// plaintext trusted until it is fixed.
@@ -593,11 +616,15 @@ struct ConfigurePage {
 
 impl ConfigurePage {
     fn response(&self, headers: &HeaderMap) -> Response<Body> {
+        self.response_cached(headers, STATIC_CACHE)
+    }
+
+    fn response_cached(&self, headers: &HeaderMap, cache_control: &'static str) -> Response<Body> {
         let gzip = accepts_gzip(headers);
         let body = if gzip { &self.gzip } else { &self.identity };
         let mut response = body.response(
             "text/html; charset=utf-8",
-            STATIC_CACHE,
+            cache_control,
             &[
                 ("vary", "Accept-Encoding"),
                 (
@@ -677,6 +704,9 @@ mod tests {
         assert_eq!(route("/manifest.json"), Route::Manifest);
         assert_eq!(route("/config-key"), Route::ConfigKey);
         assert_eq!(route("/CFG/manifest.json"), Route::Installed("CFG".into()));
+        assert_eq!(route("/CFG/configure"), Route::InstalledConfigure("CFG".into()));
+        assert_eq!(route("/CFG/configure/"), Route::InstalledConfigure("CFG".into()));
+        assert_eq!(route("/CFG/configure/more"), Route::NotFound);
         assert_eq!(route("/CFG/playback"), Route::Playback("CFG".into()));
         assert_eq!(route(&format!("/_receipt/{}", "A".repeat(43))), Route::Receipt("A".repeat(43)));
         assert_eq!(route(&format!("/_receipt/{}/end", "A".repeat(43))), Route::Receipt("A".repeat(43)));

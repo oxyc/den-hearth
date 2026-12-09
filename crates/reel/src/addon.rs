@@ -142,7 +142,8 @@ fn is_sane_host(h: &str) -> bool {
 }
 
 /// Build the Fusion `meta` payload — one `links[]` entry per resolved trailer, best-first, so the client
-/// can fall back to the next on a playback failure. Empty ids → no links.
+/// can fall back to the next on a playback failure. Empty ids → no links. The same ids are also given as the standard
+/// `trailerStreams: [{title, ytId}]`, beside the Den-specific `links[]` fields.
 ///
 /// `secret` is `PLAY_SECRET` when the operator has set it: the play URL then carries the tag
 /// that `/play` and `/crop` will demand, bound to the install that asked (`binding`, see `sign.rs`),
@@ -178,7 +179,19 @@ pub fn build_meta(
             })
         })
         .collect();
-    json!({ "meta": { "id": imdb, "type": ty, "links": links } })
+    // The standard Stremio form of the same trailers, for a client that knows nothing of `links[]`: one `ytId` per
+    // candidate, in the same order. Reel does not look a title up for `/meta`, so `name` is generic.
+    let trailer_streams: Vec<Value> = yt_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let title = if i == 0 { "Trailer".to_owned() } else { format!("Trailer {}", i + 1) };
+            json!({ "title": title, "ytId": id })
+        })
+        .collect();
+    json!({
+        "meta": { "id": imdb, "type": ty, "name": "Trailers", "links": links, "trailerStreams": trailer_streams }
+    })
 }
 
 /// Resolve (and cache) trailer ytIds for an imdb id, **best-playable first** then the remaining

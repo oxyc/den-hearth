@@ -174,6 +174,12 @@ links under `/den`, so they come back there and answer to the addon's revocation
 config-key, unconfigured manifest, and configured manifest routes are 404; descriptor and resource APIs remain for
 the combined addon and internal transport.
 
+An installed addon's `/den/<config>/configure` (its manifest URL with `manifest.json` replaced by `configure`, which
+is where a stock Stremio client's Configure button goes) serves the same page as `/den/configure`, to whoever the
+manifest admits; a config the manifest refuses gets the same `400 bad_config`. The page is not prefilled from the
+opened config: it seals in the browser, and filling it would mean sending the account tokens back into the page in
+clear.
+
 | Env | |
 |---|---|
 | `HEARTH_CONFIG_KEY`, `HEARTH_CONFIG_KEYS_PREV` | The addon's sealing key and prior keys. Unset: a ring derived from Scout's `CONFIG_KEY`/`CONFIG_KEYS_PREV` (HKDF), so a node that seals Scout seals this too and neither opens the other's configs or play tickets. Neither set: plaintext configs. A malformed key refuses every Den config (503 `config_key_invalid`). Play tickets are keyed with the addon's own HKDF info, so they stay apart from Scout's even if both keys are equal (hearth warns at startup when they are). |
