@@ -215,15 +215,16 @@ pub(super) fn source_presentation_advertisement(
 
 pub(super) fn source_option_id(config_blob: &str, sid: &StreamId, stream: &RawStream) -> String {
     // The config digest scopes the identifier to this source authority. The release and file identity make it
-    // stable across list refreshes without using the freshly minted play URL or creating stored session state.
+    // stable across list refreshes without using the freshly minted play URL or creating stored session state. A
+    // direct link is its own identity; a source that re-signs its links on every answer gets a new option each time.
     let identity = format!(
         "{}\0{}\0{}\0{}\0{}\0{}",
         key_hash(config_blob),
         sid.imdb,
         sid.season,
         sid.episode,
-        stream.info_hash,
-        stream.file_idx.map_or_else(String::new, |index| index.to_string()),
+        stream.locator.dedupe_key(),
+        stream.locator.file_idx().map_or_else(String::new, |index| index.to_string()),
     );
     format!("src_{}", key_hash(&identity))
 }
@@ -245,7 +246,7 @@ pub(crate) fn source_presentation_fields(
         attributes.label.clone()
     };
     let mut description = Vec::new();
-    if let Some(service) = truth.held_by(&stream.info_hash).first().copied() {
+    if let Some(service) = truth.held_by(stream.locator.dedupe_key()).first().copied() {
         description.push(service_name(service).to_owned());
     }
     if let Some(seeders) = stream.seeders {

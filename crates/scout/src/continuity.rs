@@ -15,6 +15,7 @@ use crate::cache::{Cache, CacheClass};
 use crate::config::Config;
 use crate::handler::to_json;
 use crate::id::StreamId;
+use crate::locator::SourceLocator;
 use crate::rank::RawStream;
 use crate::stores::ResolveTarget;
 use crate::util::key_hash;
@@ -93,14 +94,15 @@ pub(crate) fn restore(
         return 0;
     }
     let known = read(cache, &key(config, &sid.imdb, sid.season, sid.episode));
-    let mut hashes: HashSet<String> = seeds.iter().map(|source| source.info_hash.clone()).collect();
+    let mut hashes: HashSet<String> =
+        seeds.iter().map(|source| source.locator.dedupe_key().to_owned()).collect();
     let mut restored = 0;
     for release in known {
         if !hashes.insert(release.hash.clone()) {
             continue;
         }
         seeds.push(RawStream {
-            info_hash: release.hash,
+            locator: SourceLocator::torrent(release.hash, None),
             title: release.title,
             size_bytes: (release.size > 0).then_some(release.size),
             source: "continuity".to_owned(),
@@ -183,7 +185,7 @@ mod tests {
 
         // A rich E10 scrape supplied a season pack and its prefetch ticket subsequently redirected ready.
         let rich = [RawStream {
-            info_hash: PACK_HASH.to_owned(),
+            locator: crate::locator::SourceLocator::torrent(PACK_HASH.to_owned(), None),
             title: ready_target().title,
             source: "torrentio".to_owned(),
             ..RawStream::default()
@@ -192,7 +194,7 @@ mod tests {
         {
             let cache = TieredCache::new_with_disk_bytes(1 << 20, 1 << 20, dir.path());
             let mut target = ready_target();
-            target.info_hash.clone_from(&rich[0].info_hash);
+            target.info_hash = rich[0].locator.dedupe_key().to_owned();
             target.title.clone_from(&rich[0].title);
             remember_held(&cache, &cfg, &target);
         }
@@ -200,13 +202,14 @@ mod tests {
         // After a process restart, a later successful but sparse scrape omits that pack entirely.
         let cache = TieredCache::new_with_disk_bytes(1 << 20, 1 << 20, dir.path());
         let mut sparse_complete = vec![RawStream {
-            info_hash: OTHER_HASH.to_owned(),
+            locator: crate::locator::SourceLocator::torrent(OTHER_HASH.to_owned(), None),
             title: "Jordskott.S01E10.720p.WEB-DL.x264-OTHER.mkv".to_owned(),
             source: "torrentio".to_owned(),
             ..RawStream::default()
         }];
         assert_eq!(restore(&cache, &cfg, &episode(), &mut sparse_complete), 1);
-        let restored = sparse_complete.iter().find(|stream| stream.info_hash == PACK_HASH).unwrap();
+        let restored =
+            sparse_complete.iter().find(|stream| stream.locator.info_hash() == Some(PACK_HASH)).unwrap();
         assert_eq!(restored.title, "Jordskott.S01E10.1080p.BluRay.x264-SKGTV.mkv");
         assert_eq!(restored.source, "continuity");
         assert_eq!(restored.size_bytes, Some(1_572_864_000));
@@ -215,7 +218,7 @@ mod tests {
             RankFilters { result_cap: 20, episode: Some([1, 10]), ..RankFilters::default() },
         );
         assert!(
-            ranked.iter().any(|stream| stream.info_hash == PACK_HASH),
+            ranked.iter().any(|stream| stream.locator.info_hash() == Some(PACK_HASH)),
             "the restored pack did not survive ordinary episode ranking"
         );
     }
@@ -267,8 +270,10 @@ mod tests {
             target.info_hash = format!("{n:040x}");
             remember_held(&cache, &cfg, &target);
         }
-        let mut sources =
-            vec![RawStream { info_hash: format!("{:040x}", MAX_RELEASES + 2), ..RawStream::default() }];
+        let mut sources = vec![RawStream {
+            locator: crate::locator::SourceLocator::torrent(format!("{:040x}", MAX_RELEASES + 2), None),
+            ..RawStream::default()
+        }];
         assert_eq!(restore(&cache, &cfg, &episode(), &mut sources), MAX_RELEASES - 1);
         assert_eq!(sources.len(), MAX_RELEASES);
     }

@@ -284,16 +284,32 @@ impl Inner {
         let mut unknown = false;
         for start in (0..list.ranked.len()).step_by(CACHE_BATCH) {
             let end = (start + CACHE_BATCH).min(list.ranked.len());
-            let hashes: Vec<String> = list.ranked[start..end].iter().map(|s| s.info_hash.clone()).collect();
-            let (truth, ok) = match timeout_at(deadline, pool.cache_check(&hashes)).await {
-                Ok(answer) => answer,
-                Err(_) => (
-                    CacheTruth { holders: Default::default(), known: Default::default(), complete: false },
-                    false,
-                ),
+            // A direct link is ready without asking anyone, so only the batch's torrents are checked.
+            let hashes: Vec<String> = list.ranked[start..end]
+                .iter()
+                .filter_map(|s| s.locator.info_hash().map(str::to_owned))
+                .collect();
+            let (truth, ok) = if hashes.is_empty() {
+                (CacheTruth { holders: Default::default(), known: Default::default(), complete: true }, true)
+            } else {
+                match timeout_at(deadline, pool.cache_check(&hashes)).await {
+                    Ok(answer) => answer,
+                    Err(_) => (
+                        CacheTruth {
+                            holders: Default::default(),
+                            known: Default::default(),
+                            complete: false,
+                        },
+                        false,
+                    ),
+                }
             };
-            for (i, hash) in hashes.iter().enumerate() {
-                if truth.cached(hash) {
+            for i in 0..end - start {
+                let ready = match list.ranked[start + i].locator.info_hash() {
+                    Some(hash) => truth.cached(hash),
+                    None => list.ranked[start + i].locator.direct().is_some(),
+                };
+                if ready {
                     let mut stream: RawStream = list.ranked[start + i].clone();
                     stream.cached = true;
                     stream.cache_known = true;

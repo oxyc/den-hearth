@@ -124,7 +124,10 @@ fn play_path() -> String {
     format!(
         "/{}/play/{}",
         valid_blob(),
-        encode_play_token(&PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() })
+        encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+            ..Default::default()
+        })
     )
 }
 
@@ -409,7 +412,7 @@ fn sized_ticket_play(
     target: PlayTarget,
 ) -> (crate::handler::Handler, Arc<std::sync::Mutex<Vec<String>>>, String) {
     let kr = ticket_keyring();
-    let (h, calls) = held_torbox_play(&target.info_hash, tb_torrent(files), {
+    let (h, calls) = held_torbox_play(target.locator.dedupe_key(), tb_torrent(files), {
         let seal = Arc::new(ticket_keyring());
         move |d| {
             d.probe_doer = Some(cdn);
@@ -433,8 +436,7 @@ async fn play_a_movie_link_to_another_file_is_re_resolved_with_the_file_list() {
             TbFile { id: 1, name: "Movie/Movie.2160p.REMUX.mkv", size: 16_000_000_000 },
         ],
         PlayTarget {
-            info_hash: "a".repeat(40),
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             release_size: 16_000_000_000,
             ..Default::default()
         },
@@ -476,8 +478,7 @@ async fn play_a_movie_link_of_the_release_size_costs_nothing_more() {
         cdn,
         vec![],
         PlayTarget {
-            info_hash: "a".repeat(40),
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             release_size: 16_000_000_000,
             ..Default::default()
         },
@@ -506,8 +507,7 @@ async fn play_a_collection_film_smaller_than_half_the_release_still_plays() {
             TbFile { id: 2, name: "Trilogy/Part.3.mkv", size: 11_000_000_000 },
         ],
         PlayTarget {
-            info_hash: "a".repeat(40),
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             release_size: 30_000_000_000,
             ..Default::default()
         },
@@ -553,8 +553,7 @@ async fn play_a_wrong_file_whose_re_resolve_fails_serves_the_first_link() {
     let play = ticket_for(
         &kr,
         &PlayTarget {
-            info_hash: hash,
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
             release_size: 16_000_000_000,
             ..Default::default()
         },

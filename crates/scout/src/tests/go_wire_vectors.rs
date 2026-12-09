@@ -409,7 +409,7 @@ fn config_json(c: &Config) -> Value {
 
 pub(super) fn target_json(t: &PlayTarget) -> Value {
     json!({
-        "InfoHash": t.info_hash, "FileIdx": t.file_idx, "Season": t.season, "Episode": t.episode,
+        "InfoHash": t.locator.info_hash().unwrap_or_default(), "FileIdx": t.locator.file_idx(), "Season": t.season, "Episode": t.episode,
         "ReleaseSize": t.release_size, "Title": t.title, "IMDb": t.imdb,
     })
 }
@@ -544,7 +544,7 @@ fn go_minted_tickets_carry_every_optional_field_through() {
     let (c, t) = rotated.open(&full.value, now()).unwrap();
     assert_eq!((c.iid.as_str(), c.epoch, c.debrid.len()), ("AAECAwQFBgcICQoLDA0ODw", 7, 2));
     assert_eq!(
-        (t.release_size, t.title.as_str(), t.imdb.as_str(), t.file_idx, t.season, t.episode),
+        (t.release_size, t.title.as_str(), t.imdb.as_str(), t.locator.file_idx(), t.season, t.episode),
         (8_589_934_592, "Some.Movie.2160p.REMUX-GRP", "tt0111161", Some(2), Some(1), Some(2))
     );
     // A prior-key ticket opens through the rotated ring only because the ring still holds that key.

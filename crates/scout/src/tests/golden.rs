@@ -139,8 +139,7 @@ fn handler(over: impl FnOnce(&mut Deps)) -> Handler {
 
 fn token(hash: char) -> String {
     encode_play_token(&PlayTarget {
-        info_hash: hash.to_string().repeat(40),
-        file_idx: Some(0),
+        locator: crate::locator::SourceLocator::torrent(hash.to_string().repeat(40), Some(0)),
         ..Default::default()
     })
 }
@@ -334,7 +333,10 @@ async fn render() -> String {
     g.case("list with tickets", &keyed, "GET", &keyed_list, &[]).await;
     g.case("plaintext config while sealing is on", &keyed, "GET", &list, &[]).await;
     let config = crate::config::decode_config(Some(&kr), &sealed).expect("the sealed config opens");
-    let target = PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() };
+    let target = PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+        ..Default::default()
+    };
     let tickets = ticket_keys(&kr);
     let ticket = tickets.mint(&config, &target, SystemTime::now() + Duration::from_secs(3600));
     let expired = tickets.mint(&config, &target, SystemTime::now() - Duration::from_secs(1));

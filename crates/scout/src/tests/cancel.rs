@@ -60,8 +60,7 @@ pub(crate) fn cancel_path(hash: &str) -> String {
         "/{}/play/{}",
         valid_blob(),
         encode_play_token(&PlayTarget {
-            info_hash: hash.to_owned(),
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent(hash.to_owned(), Some(0)),
             ..Default::default()
         })
     )

@@ -39,7 +39,7 @@ mod pending_fixtures {
                 return Err("indexer down".into());
             }
             Ok(vec![RawStream {
-                info_hash: "a".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
                 title: "Movie 1080p WEB-DL".into(),
                 ..Default::default()
             }])
@@ -59,7 +59,7 @@ mod pending_fixtures {
             let _ = self.started.send(());
             self.release.notified().await;
             Ok(vec![RawStream {
-                info_hash: "b".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("b".repeat(40), None),
                 title: "Shared 1080p WEB-DL".into(),
                 ..Default::default()
             }])

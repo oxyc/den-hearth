@@ -149,7 +149,10 @@ fn play_path() -> String {
     format!(
         "/{}/play/{}",
         valid_blob(),
-        encode_play_token(&PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() })
+        encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+            ..Default::default()
+        })
     )
 }
 
@@ -288,7 +291,10 @@ async fn probe_behind_fills_the_link_memo_for_play() {
         &format!(
             "/{}/play/{}",
             valid_blob(),
-            encode_play_token(&PlayTarget { info_hash: hash, file_idx: Some(0), ..Default::default() })
+            encode_play_token(&PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
+                ..Default::default()
+            })
         ),
         &[],
     )

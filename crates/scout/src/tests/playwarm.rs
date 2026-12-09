@@ -66,13 +66,21 @@ async fn play_a_held_release_skips_the_status_read() {
         // Was mylist (status) + requestdl.
         (
             "movie",
-            PlayTarget { info_hash: hash.clone(), file_idx: Some(0), ..Default::default() },
+            PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(hash.clone(), Some(0)),
+                ..Default::default()
+            },
             vec!["requestdl"],
         ),
         // Was mylist (status) + mylist (file list) + requestdl.
         (
             "episode",
-            PlayTarget { info_hash: hash.clone(), season: Some(1), episode: Some(2), ..Default::default() },
+            PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(hash.clone(), None),
+                season: Some(1),
+                episode: Some(2),
+                ..Default::default()
+            },
             vec!["mylist", "requestdl"],
         ),
     ] {
@@ -129,7 +137,10 @@ async fn play_a_held_resolve_that_fails_falls_back_to_the_old_sequence() {
         &format!(
             "/{}/play/{}",
             valid_blob(),
-            encode_play_token(&PlayTarget { info_hash: hash, file_idx: Some(0), ..Default::default() })
+            encode_play_token(&PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
+                ..Default::default()
+            })
         ),
         &[],
     )
@@ -174,7 +185,10 @@ async fn play_the_held_step_never_adds_even_for_a_stale_id() {
         &format!(
             "/{}/play/{}",
             valid_blob(),
-            encode_play_token(&PlayTarget { info_hash: hash, file_idx: Some(0), ..Default::default() })
+            encode_play_token(&PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
+                ..Default::default()
+            })
         ),
         &[],
     )
@@ -212,7 +226,10 @@ async fn play_a_download_in_progress_is_polled_with_the_status_read_alone() {
     let play_path = format!(
         "/{}/play/{}",
         valid_blob(),
-        encode_play_token(&PlayTarget { info_hash: hash, file_idx: Some(0), ..Default::default() })
+        encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
+            ..Default::default()
+        })
     );
 
     let rr = get(&h, &play_path, &[]).await;

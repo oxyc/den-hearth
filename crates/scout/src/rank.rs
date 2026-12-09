@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::attributes::cost_attributes;
 use crate::client::ClientPlayable;
 use crate::label::MIB;
+use crate::locator::SourceLocator;
 use crate::probe::Probe;
 use crate::season::{declares_episode, names_episode};
 use crate::traits::{fold_diacritics, Pat, ReleaseTraits, TagKind, YEAR_TOKEN};
@@ -49,8 +50,8 @@ impl RawStream {
 /// Go `RawStream`: one release from one indexer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawStream {
-    pub info_hash: String,
-    pub file_idx: Option<i64>,
+    /// What the release is played from; `resolver.rs` decides who plays it.
+    pub locator: SourceLocator,
     pub title: String,
     /// The size of what this stream actually plays. For an episode picked out of a season pack it starts
     /// as the indexer's number (the whole pack) and is corrected to the episode's own size once a probe
@@ -58,7 +59,11 @@ pub struct RawStream {
     pub size_bytes: Option<i64>,
     /// The season pack's own total, kept only once a probe has shown it differs. Display-only.
     pub pack_size_bytes: Option<i64>,
+    /// A torrent's swarm as the indexer stated it: a hint for ranking ties and the seeder filter, which never
+    /// drops a direct link.
     pub seeders: Option<i64>,
+    /// Whether a play answers at once: a debrid cache hit for a torrent, and always for a direct link, which the
+    /// pass-through resolver has nothing to fetch for.
     pub cached: bool,
     /// Whether anyone could answer the cachedness question this request. False means `cached` is a
     /// default rather than an observation.
@@ -767,8 +772,8 @@ pub(crate) fn rank_streams_debug(
             continue;
         }
         // Only drop when the seeder count is known: many entries omit it, and treating missing as 0 would
-        // discard otherwise-good results.
-        if let (Some(min), Some(seeders)) = (f.min_seeders, s.seeders) {
+        // discard otherwise-good results. A swarm says nothing about a direct link, which the source serves itself.
+        if let (Some(min), Some(seeders), None) = (f.min_seeders, s.seeders, s.locator.direct()) {
             if seeders < min {
                 drop_n(&mut debug, "minSeeders", 1);
                 continue;

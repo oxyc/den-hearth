@@ -10,7 +10,7 @@ use crate::rank::{self as prod, RankFilters, RawStream, GIB};
 
 pub(crate) fn rs(title: &str, mutate: impl FnOnce(&mut RawStream)) -> RawStream {
     let mut s = RawStream {
-        info_hash: "h".into(),
+        locator: crate::locator::SourceLocator::torrent("h".into(), None),
         title: title.into(),
         source: "torrentio".into(),
         ..Default::default()
@@ -116,10 +116,10 @@ fn quality_score() {
 fn cap_seeds_reconstructs_complete_winners_in_stable_order() {
     let mut first = rs("Movie 1080p WEB-DL", |s| s.seeders = Some(7));
     first.source = "first-source".into();
-    first.info_hash = "first-hash".into();
+    first.locator = crate::locator::SourceLocator::torrent("first-hash".into(), None);
     let mut second = first.clone();
     second.source = "second-source".into();
-    second.info_hash = "second-hash".into();
+    second.locator = crate::locator::SourceLocator::torrent("second-hash".into(), None);
     let junk = rs("Movie 2160p HDCAM", |s| s.seeders = Some(999));
 
     let got = prod::cap_seeds(&[first.clone(), second, junk], 1);
@@ -432,14 +432,14 @@ fn cap_seeds_keeps_the_best_not_the_first() {
     for i in 0..40 {
         // junk arrives first, as an indexer's own order well might
         streams.push(RawStream {
-            info_hash: format!("{i:040x}"),
+            locator: crate::locator::SourceLocator::torrent(format!("{i:040x}"), None),
             title: format!("Some.Film.2024.CAM.XviD-JUNK.{i}.mkv"),
             seeders: intp(1),
             ..Default::default()
         });
     }
     let gem = RawStream {
-        info_hash: "f".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("f".repeat(40), None),
         title: "Some.Film.2024.2160p.UHD.BluRay.REMUX.HDR.mkv".into(),
         seeders: intp(50),
         ..Default::default()
@@ -448,7 +448,7 @@ fn cap_seeds_keeps_the_best_not_the_first() {
 
     let kept = prod::cap_seeds(&streams, 10);
     assert_eq!(kept.len(), 10, "capped to {}, want 10", kept.len());
-    let found = kept.iter().any(|s| s.info_hash == gem.info_hash);
+    let found = kept.iter().any(|s| s.locator == gem.locator);
     assert!(found, "the best release was dropped and forty cam rips were kept");
 }
 
@@ -457,16 +457,20 @@ fn cap_seeds_keeps_the_best_not_the_first() {
 #[test]
 fn cap_seeds_leaves_a_small_list_alone() {
     let streams = [
-        RawStream { info_hash: "a".into(), title: "Some.Film.2024.CAM.mkv".into(), ..Default::default() },
         RawStream {
-            info_hash: "b".into(),
+            locator: crate::locator::SourceLocator::torrent("a".into(), None),
+            title: "Some.Film.2024.CAM.mkv".into(),
+            ..Default::default()
+        },
+        RawStream {
+            locator: crate::locator::SourceLocator::torrent("b".into(), None),
             title: "Some.Film.2024.2160p.REMUX.mkv".into(),
             ..Default::default()
         },
     ];
     let kept = prod::cap_seeds(&streams, 10);
     assert!(
-        kept.len() == 2 && kept[0].info_hash == "a" && kept[1].info_hash == "b",
+        kept.len() == 2 && kept[0].locator.dedupe_key() == "a" && kept[1].locator.dedupe_key() == "b",
         "a list under the cap was altered: {kept:?}"
     );
     assert_eq!(prod::cap_seeds(&streams, 0).len(), 2, "a non-positive cap must not drop anything");
@@ -478,20 +482,20 @@ fn cap_seeds_leaves_a_small_list_alone() {
 fn cap_seeds_breaks_ties_on_seeders() {
     let streams = [
         RawStream {
-            info_hash: "low".into(),
+            locator: crate::locator::SourceLocator::torrent("low".into(), None),
             title: "Some.Film.2024.1080p.WEB-DL.mkv".into(),
             seeders: intp(2),
             ..Default::default()
         },
         RawStream {
-            info_hash: "high".into(),
+            locator: crate::locator::SourceLocator::torrent("high".into(), None),
             title: "Some.Film.2024.1080p.WEB-DL.mkv".into(),
             seeders: intp(900),
             ..Default::default()
         },
     ];
     let kept = prod::cap_seeds(&streams, 1);
-    assert!(kept.len() == 1 && kept[0].info_hash == "high", "tie not broken on seeders: {kept:?}");
+    assert!(kept.len() == 1 && kept[0].locator.dedupe_key() == "high", "tie not broken on seeders: {kept:?}");
 }
 
 // A preference RANKS, it does not filter. Every other knob in Filters is a hard drop, which is the wrong

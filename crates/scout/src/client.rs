@@ -176,7 +176,10 @@ fn remux_converts(s: &RawStream) -> bool {
     container_of_ref(s) == "avi" || t.ts_ext() || t.name_container() == NameContainer::Avi
 }
 
-/// Go `webReady`: whether a browser can play the release as it is served (an https MP4).
+/// Go `webReady`: whether a browser can play the release as it is served (an https MP4), and, for a direct link,
+/// whether its source did not say otherwise.
 pub(crate) fn web_ready(s: &RawStream, url: &str) -> bool {
-    url.starts_with("https://") && container_of_ref(s) == "mp4"
+    url.starts_with("https://")
+        && container_of_ref(s) == "mp4"
+        && !matches!(s.locator, crate::locator::SourceLocator::DirectUrl { not_web_ready: true, .. })
 }

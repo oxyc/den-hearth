@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::config::{Config, DebridAccount, DebridService, MAX_CONFIG_BLOB, SCOPE_AVAILABILITY};
+use crate::locator::SourceLocator;
 use crate::play::{is_info_hash, PlayTarget};
 use crate::seal::SealKeyring;
 use crate::util::{b64url_decode, b64url_encode, fold_json_keys, Shape, LEAF};
@@ -58,7 +59,14 @@ pub enum TicketError {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct TicketWire<'a> {
+    /// The torrent's info hash; empty for a direct link.
+    #[serde(skip_serializing_if = "is_empty")]
     h: Cow<'a, str>,
+    /// A direct link, in place of `h`. Absent from every torrent's ticket, so a ticket minted before direct links
+    /// opens as it always did. A link may carry its source's own credentials, which is why it rides sealed here
+    /// rather than in the list.
+    #[serde(skip_serializing_if = "is_empty")]
+    u: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     f: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,7 +105,7 @@ fn is_empty(v: &str) -> bool {
 }
 
 /// `TicketWire`'s field names, as the JSON spells them.
-const WIRE_KEYS: [&str; 12] = ["h", "f", "s", "e", "d", "x", "i", "p", "scope", "z", "rt", "tt"];
+const WIRE_KEYS: [&str; 13] = ["h", "u", "f", "s", "e", "d", "x", "i", "p", "scope", "z", "rt", "tt"];
 
 /// Whether `json` is an object whose every key is one of `WIRE_KEYS`, spelled exactly, and none repeats. Anything
 /// else (another spelling, an unknown key, a duplicate, not an object, not JSON) answers false and is left to the
@@ -208,8 +216,9 @@ impl TicketKeys {
     /// Go `mint`: seals a ticket for one release of this config, good until `exp`.
     pub fn mint(&self, config: &Config, target: &PlayTarget, exp: SystemTime) -> String {
         let w = TicketWire {
-            h: Cow::Borrowed(&target.info_hash),
-            f: target.file_idx,
+            h: Cow::Borrowed(target.locator.info_hash().unwrap_or_default()),
+            u: Cow::Borrowed(target.locator.direct().unwrap_or_default()),
+            f: target.locator.file_idx(),
             s: target.season,
             e: target.episode,
             d: config
@@ -263,6 +272,7 @@ impl TicketKeys {
         // Go matches keys to fields case-insensitively, so a payload spelled "X" or "H" still opens there.
         static SHAPE: Shape = Shape::Object(&[
             ("h", &LEAF),
+            ("u", &LEAF),
             ("f", &LEAF),
             ("s", &LEAF),
             ("e", &LEAF),
@@ -288,11 +298,20 @@ impl TicketKeys {
             return Err(TicketError::Expired);
         }
         // Only this process can have written a ticket that authenticates, so these checks are not the defence.
-        // They hold the resolve to the same shapes the legacy route validates, whatever a future minter writes.
-        let h = str::to_lowercase(&w.h);
-        if !is_info_hash(&h) {
-            return Err(TicketError::Bad);
-        }
+        // They hold the resolve to the same shapes the legacy route validates and the scrape admits, whatever a
+        // future minter writes. A direct link needs no account; a torrent needs at least one.
+        let locator = if w.u.is_empty() {
+            let h = str::to_lowercase(&w.h);
+            if !is_info_hash(&h) || w.d.is_empty() {
+                return Err(TicketError::Bad);
+            }
+            SourceLocator::torrent(h, w.f)
+        } else {
+            if !w.h.is_empty() {
+                return Err(TicketError::Bad);
+            }
+            SourceLocator::direct_url(&w.u, false, false).ok_or(TicketError::Bad)?
+        };
         if !w.scope.is_empty() && w.scope != SCOPE_AVAILABILITY {
             return Err(TicketError::Bad);
         }
@@ -305,9 +324,6 @@ impl TicketKeys {
                 _ => return Err(TicketError::Bad),
             }
         }
-        if debrid.is_empty() {
-            return Err(TicketError::Bad);
-        }
         let config = Config {
             debrid,
             iid: w.i.into_owned(),
@@ -316,8 +332,7 @@ impl TicketKeys {
             ..Default::default()
         };
         let target = PlayTarget {
-            info_hash: h,
-            file_idx: w.f,
+            locator,
             season: w.s,
             episode: w.e,
             release_size: w.z.max(0),

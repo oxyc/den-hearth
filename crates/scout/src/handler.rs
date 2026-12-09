@@ -56,6 +56,7 @@ use crate::indexerconfig::Flight;
 use crate::label::binge_group_of;
 use crate::linkcheck::LinkVerdict;
 use crate::linkmemo::{link_memo_key, LinkMemo, LINK_MEMO_TTL};
+use crate::locator::SourceLocator;
 use crate::loglimit::{emit, log_limited};
 use crate::managed_hls::{ManagedHlsError, ManagedHlsRelease, ManagedHlsRequest, ManagedHlsResult};
 use crate::metrics::{cache_persistent_gauge, metrics};
@@ -73,6 +74,7 @@ use crate::rank::{
 };
 use crate::releaselog::ReleaseAnswer;
 use crate::reqlog::redact_path;
+use crate::resolver::Resolver;
 use crate::scrape::{scrape_covered_until, Doer, LateAnswers, ScrapeQuery, Scraper, LATE_GRACE};
 use crate::stores::pool::{has_cache_truth, status_outcome_among, StorePool};
 use crate::stores::refusal::{as_unavailable, refusal_scope, scout_side_reason};
@@ -721,8 +723,7 @@ fn to_stremio_stream(
     play_url: &dyn Fn(&PlayTarget) -> String,
 ) -> StreamOut {
     let mut target = PlayTarget {
-        info_hash: s.info_hash.clone(),
-        file_idx: s.file_idx,
+        locator: s.locator.clone(),
         season: season_ptr(sid),
         episode: episode_ptr(sid),
         // Diagnostic only (play.go) — rides in the ticket so a later /play or /p/ decision line can name
@@ -1457,8 +1458,8 @@ impl Inner {
             let (audio_track, audio_reason) =
                 managed_audio_choice(candidate, &request.audio, request.audio_track);
             let target = ResolveTarget {
-                info_hash: candidate.info_hash.clone(),
-                file_idx: candidate.file_idx,
+                info_hash: candidate.locator.dedupe_key().to_owned(),
+                file_idx: candidate.locator.file_idx(),
                 season: season_ptr(&sid),
                 episode: episode_ptr(&sid),
                 audio_track,

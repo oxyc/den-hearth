@@ -74,23 +74,21 @@ pub(crate) fn blob(json: &str) -> String {
 pub(crate) fn test_seeds() -> Vec<RawStream> {
     vec![
         RawStream {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             title: "Movie 2160p WEB-DL HDR".to_owned(),
             size_bytes: Some(18 * GIB),
             seeders: Some(100),
-            file_idx: Some(0),
             ..RawStream::default()
         },
         RawStream {
-            info_hash: "b".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
             title: "Movie 1080p WEB-DL".to_owned(),
             size_bytes: Some(8 * GIB),
             seeders: Some(50),
-            file_idx: Some(0),
             ..RawStream::default()
         },
         RawStream {
-            info_hash: "c".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("c".repeat(40), None),
             title: "Movie 2160p HDCAM".to_owned(),
             size_bytes: Some(2 * GIB),
             seeders: Some(3),
@@ -204,11 +202,10 @@ async fn managed_hls_plays_a_cinema_recording_only_when_asked() {
             vec![fake_scraper("torrentio", || {
                 Box::pin(async {
                     Ok(vec![RawStream {
-                        info_hash: "a".repeat(40),
+                        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
                         title: "Movie 1080p HDCAM".to_owned(),
                         size_bytes: Some(2 * GIB),
                         seeders: Some(3),
-                        file_idx: Some(0),
                         ..RawStream::default()
                     }])
                 })
@@ -289,19 +286,17 @@ async fn managed_hls_for_a_receiver_offers_only_a_release_it_plays_as_it_is() {
     let seeds = || {
         vec![
             RawStream {
-                info_hash: "a".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
                 title: UHD.to_owned(),
                 size_bytes: Some(18 * GIB),
                 seeders: Some(100),
-                file_idx: Some(0),
                 ..RawStream::default()
             },
             RawStream {
-                info_hash: "b".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
                 title: "Movie 1080p WEB-DL x264".to_owned(),
                 size_bytes: Some(8 * GIB),
                 seeders: Some(50),
-                file_idx: Some(0),
                 ..RawStream::default()
             },
         ]
@@ -363,19 +358,17 @@ async fn managed_hls_leaves_dolby_vision_to_remux_on_every_renderer() {
     let seeds = || {
         vec![
             RawStream {
-                info_hash: "a".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
                 title: DV.to_owned(),
                 size_bytes: Some(18 * GIB),
                 seeders: Some(100),
-                file_idx: Some(0),
                 ..RawStream::default()
             },
             RawStream {
-                info_hash: "b".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
                 title: ATMOS.to_owned(),
                 size_bytes: Some(8 * GIB),
                 seeders: Some(50),
-                file_idx: Some(0),
                 ..RawStream::default()
             },
         ]
@@ -419,19 +412,17 @@ async fn managed_hls_demotes_hdr_only_for_automatic_webos_playback() {
     let seeds = || {
         vec![
             RawStream {
-                info_hash: "a".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
                 title: HDR.to_owned(),
                 size_bytes: Some(18 * GIB),
                 seeders: Some(100),
-                file_idx: Some(0),
                 ..RawStream::default()
             },
             RawStream {
-                info_hash: "b".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
                 title: SDR.to_owned(),
                 size_bytes: Some(8 * GIB),
                 seeders: Some(50),
-                file_idx: Some(0),
                 ..RawStream::default()
             },
         ]
@@ -961,7 +952,7 @@ async fn routes_stream() {
     );
     let tok = &url[url.rfind("/play/").expect("a play segment") + "/play/".len()..];
     let pt = crate::play::decode_play_token(tok).expect("the play token decodes");
-    assert_eq!(pt.info_hash, "a".repeat(40), "play token");
+    assert_eq!(pt.locator.info_hash(), Some("a".repeat(40).as_str()), "play token");
     assert_eq!(first["attributes"]["resolution"], "2160p", "attributes");
     assert_eq!(
         get(&h, &format!("/{}/stream/movie/nope.json", valid_blob()), &[]).await.status(),
@@ -1769,7 +1760,7 @@ async fn routes_rd_only_returns_streams() {
             vec![fake_scraper("torrentio", || {
                 Box::pin(async {
                     Ok(vec![RawStream {
-                        info_hash: "a".repeat(40),
+                        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
                         title: "Movie 2160p REMUX HDR".to_owned(),
                         size_bytes: Some(18 * GIB),
                         ..RawStream::default()
@@ -1810,19 +1801,19 @@ async fn stream_partial_cache_check_is_degraded() {
                 Box::pin(async move {
                     Ok(vec![
                         RawStream {
-                            info_hash: ans,
+                            locator: crate::locator::SourceLocator::torrent(ans, None),
                             title: "A 1080p WEB-DL".to_owned(),
                             seeders: Some(10),
                             ..RawStream::default()
                         },
                         RawStream {
-                            info_hash: nh,
+                            locator: crate::locator::SourceLocator::torrent(nh, None),
                             title: "B 1080p WEB-DL".to_owned(),
                             seeders: Some(10),
                             ..RawStream::default()
                         },
                         RawStream {
-                            info_hash: unk,
+                            locator: crate::locator::SourceLocator::torrent(unk, None),
                             title: "C 1080p WEB-DL".to_owned(),
                             seeders: Some(10),
                             ..RawStream::default()
@@ -1872,13 +1863,13 @@ async fn stream_unchecked_releases_that_are_filtered_out_do_not_degrade() {
                 Box::pin(async move {
                     Ok(vec![
                         RawStream {
-                            info_hash: h1,
+                            locator: crate::locator::SourceLocator::torrent(h1, None),
                             title: "A 1080p WEB-DL".to_owned(),
                             seeders: Some(10),
                             ..RawStream::default()
                         },
                         RawStream {
-                            info_hash: j1,
+                            locator: crate::locator::SourceLocator::torrent(j1, None),
                             title: "B 2160p HDCAM".to_owned(),
                             seeders: Some(10),
                             ..RawStream::default()
@@ -1921,7 +1912,7 @@ async fn stream_one_store_entirely_down_is_degraded_and_stops_filtering() {
                 let h1 = h1.clone();
                 Box::pin(async move {
                     Ok(vec![RawStream {
-                        info_hash: h1,
+                        locator: crate::locator::SourceLocator::torrent(h1, None),
                         title: "A 1080p WEB-DL".to_owned(),
                         seeders: Some(10),
                         ..RawStream::default()
@@ -1971,7 +1962,7 @@ async fn stream_a_down_store_is_degraded_even_when_everything_served_is_known_he
                 let h1 = h1.clone();
                 Box::pin(async move {
                     Ok(vec![RawStream {
-                        info_hash: h1,
+                        locator: crate::locator::SourceLocator::torrent(h1, None),
                         title: "A 1080p WEB-DL".to_owned(),
                         seeders: Some(10),
                         ..RawStream::default()
@@ -2070,7 +2061,7 @@ async fn stream_a_partial_list_is_still_served_and_cached() {
                     Box::pin(async move {
                         count.fetch_add(1, Ordering::SeqCst);
                         Ok(vec![RawStream {
-                            info_hash: "a".repeat(40),
+                            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
                             title: "A 1080p WEB-DL".to_owned(),
                             seeders: Some(10),
                             ..RawStream::default()
@@ -2178,13 +2169,13 @@ async fn stream_debug_accounting_reconciles() {
         blob(r#"{"debrid":[{"service":"realdebrid","token":"rd"}],"indexers":["torrentio"],"resultCap":20}"#);
     let mut seeds: Vec<RawStream> = (0..crate::handler::MAX_SEEDS + 20)
         .map(|i| RawStream {
-            info_hash: format!("{i:040x}"),
+            locator: crate::locator::SourceLocator::torrent(format!("{i:040x}"), None),
             title: format!("Film.2024.1080p.WEB-DL.x264-G{i}.mkv"),
             ..RawStream::default()
         })
         .collect();
     seeds.extend((0..20).map(|i| RawStream {
-        info_hash: format!("{:040x}", 100000 + i),
+        locator: crate::locator::SourceLocator::torrent(format!("{:040x}", 100000 + i), None),
         title: format!("Film.2024.1080p.BluRay.REMUX-G{i}.mkv"),
         ..RawStream::default()
     }));
@@ -2825,7 +2816,7 @@ async fn handle_play_the_escalation_re_asks_only_the_store_that_could_not_answer
             Arc::new(move |_| stores.clone().into_iter().map(|s| Box::new(s) as Box<dyn Store>).collect())
     }));
     let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-        info_hash: "a".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
         ..Default::default()
     });
     get(&h, &format!("/{}/play/{tok}", valid_blob()), &[]).await;
@@ -2963,7 +2954,7 @@ async fn handle_play_a_status_read_that_cannot_answer_is_bounded_by_the_status_b
         let h =
             new_handler(test_deps(move |d| d.make_stores = Arc::new(move |_| vec![Box::new(store.clone())])));
         let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
             ..Default::default()
         });
         get(&h, &format!("/{}/play/{tok}{route}", valid_blob()), &[]).await;
@@ -3003,7 +2994,7 @@ async fn play_the_preference_cache_check_lives_no_longer_than_the_status_budget(
         r#"{"debrid":[{"service":"torbox","token":"tb"},{"service":"realdebrid","token":"rd"}],"indexers":["torrentio"],"resultCap":20}"#,
     );
     let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-        info_hash: "c".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("c".repeat(40), None),
         ..Default::default()
     });
 
@@ -3085,7 +3076,7 @@ async fn handle_probe_reports_a_refusal_it_discovers_itself() {
             d.make_stores = crate::tests::handler::shared_stores(store.clone())
         }));
         let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-            info_hash: held.clone(),
+            locator: crate::locator::SourceLocator::torrent(held.clone(), None),
             season: Some(1),
             episode: Some(2),
             ..Default::default()
@@ -3113,7 +3104,7 @@ async fn play_status_timeout_does_not_add() {
     let h = new_handler(test_deps(move |d| d.make_stores = Arc::new(move |_| vec![Box::new(store.clone())])));
     h.set_status_budget(Duration::from_millis(150));
     let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-        info_hash: "a".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
         ..Default::default()
     });
     assert_eq!(
@@ -3152,8 +3143,10 @@ async fn play_held_real_debrid_transport_failure_is_uncertain_and_never_adds() {
         });
     }));
     handler.set_status_budget(Duration::from_millis(150));
-    let token =
-        crate::play::encode_play_token(&crate::play::PlayTarget { info_hash: hash, ..Default::default() });
+    let token = crate::play::encode_play_token(&crate::play::PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash, None),
+        ..Default::default()
+    });
     let config = blob(r#"{"debrid":[{"service":"realdebrid","token":"rd"}],"indexers":["torrentio"]}"#);
     let response = get(&handler, &format!("/{config}/play/{token}"), &[]).await;
     assert_eq!(response.status(), 503, "{}", body_str(&response));
@@ -3170,7 +3163,7 @@ async fn play_prompt_not_downloading_still_adds() {
     let h = new_handler(test_deps(move |d| d.make_stores = Arc::new(move |_| vec![Box::new(store.clone())])));
     h.set_status_budget(Duration::from_millis(150));
     let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-        info_hash: "b".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("b".repeat(40), None),
         ..Default::default()
     });
     assert_eq!(get(&h, &format!("/{}/play/{tok}", valid_blob()), &[]).await.status(), 302, "play");
@@ -3198,7 +3191,7 @@ async fn play_multi_store_status_timeout_does_not_add() {
     }));
     h.set_status_budget(Duration::from_millis(150));
     let tok = crate::play::encode_play_token(&crate::play::PlayTarget {
-        info_hash: "a".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
         ..Default::default()
     });
     assert_eq!(

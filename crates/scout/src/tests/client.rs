@@ -28,10 +28,11 @@ pub(crate) fn a_browser(change: impl FnOnce(&mut ClientPlayable)) -> ClientPlaya
 
 #[test]
 fn rank_streams_for_the_browser_that_asked() {
-    let remux =
-        rs("Film.2024.2160p.UHD.BluRay.REMUX.HEVC.HDR.TrueHD.7.1.mkv", |s| s.info_hash = "remux".into());
+    let remux = rs("Film.2024.2160p.UHD.BluRay.REMUX.HEVC.HDR.TrueHD.7.1.mkv", |s| {
+        s.locator = crate::locator::SourceLocator::torrent("remux".into(), None)
+    });
     let dv5 = rs("Film.2024.2160p.WEB-DL.DV.HEVC.AAC.mkv", |s| {
-        s.info_hash = "dv5".into();
+        s.locator = crate::locator::SourceLocator::torrent("dv5".into(), None);
         s.probe = Some(Probe {
             container: "matroska".into(),
             video_codec: "hevc".into(),
@@ -41,8 +42,12 @@ fn rank_streams_for_the_browser_that_asked() {
             ..Default::default()
         });
     });
-    let web = rs("Film.2024.1080p.WEB-DL.H.264.AAC.mkv", |s| s.info_hash = "web".into());
-    let xvid = rs("Film.2024.DVDRip.XviD.MP3.avi", |s| s.info_hash = "xvid".into());
+    let web = rs("Film.2024.1080p.WEB-DL.H.264.AAC.mkv", |s| {
+        s.locator = crate::locator::SourceLocator::torrent("web".into(), None)
+    });
+    let xvid = rs("Film.2024.DVDRip.XviD.MP3.avi", |s| {
+        s.locator = crate::locator::SourceLocator::torrent("xvid".into(), None)
+    });
     let all = [xvid.clone(), web.clone(), dv5.clone(), remux.clone()];
     let rank = |client: Option<ClientPlayable>| {
         titles(&rank_streams(&all, RankFilters { result_cap: 10, client, ..Default::default() }))
@@ -91,7 +96,7 @@ fn rank_a_bigger_release_of_one_resolution_above_a_small_re_encode() {
     let gb = |n: f64| Some((n * crate::rank::GIB as f64) as i64);
     let release = |title: &str, size: Option<i64>| {
         rs(title, |s| {
-            s.info_hash = title.into();
+            s.locator = crate::locator::SourceLocator::torrent(title.into(), None);
             s.size_bytes = size;
         })
     };
@@ -122,7 +127,7 @@ fn a_starved_4k_does_not_ride_a_2160p_preference() {
     let gb = |n: f64| Some((n * crate::rank::GIB as f64) as i64);
     let release = |title: &str, size: Option<i64>| {
         rs(title, |s| {
-            s.info_hash = title.into();
+            s.locator = crate::locator::SourceLocator::torrent(title.into(), None);
             s.size_bytes = size;
         })
     };
@@ -230,19 +235,17 @@ async fn stream_list_ranked_for_the_browser_that_asked() {
                 Box::pin(async {
                     Ok(vec![
                         RawStream {
-                            info_hash: "a".repeat(40),
+                            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
                             title: "Movie 2160p WEB-DL HDR HEVC AAC".into(),
                             size_bytes: Some(18 * GIB),
                             seeders: Some(100),
-                            file_idx: Some(0),
                             ..Default::default()
                         },
                         RawStream {
-                            info_hash: "b".repeat(40),
+                            locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
                             title: "Movie 1080p WEB-DL H.264 AAC".into(),
                             size_bytes: Some(8 * GIB),
                             seeders: Some(50),
-                            file_idx: Some(0),
                             ..Default::default()
                         },
                     ])

@@ -550,7 +550,7 @@ mod legacy {
                 }
             })
             .collect();
-        (out.iter().map(|o| streams[o.idx].info_hash.clone()).collect(), debug)
+        (out.iter().map(|o| streams[o.idx].locator.dedupe_key().to_owned()).collect(), debug)
     }
 
     // ---- attributes.rs --------------------------------------------------------------------------------------
@@ -1384,7 +1384,7 @@ fn stream(title: &str, i: usize) -> RawStream {
         Some(400 * GIB),
     ];
     RawStream {
-        info_hash: format!("{i:040x}"),
+        locator: crate::locator::SourceLocator::torrent(format!("{i:040x}"), None),
         title: title.to_owned(),
         size_bytes: SIZES[i % SIZES.len()],
         pack_size_bytes: i.is_multiple_of(5).then_some(60 * GIB),
@@ -1515,7 +1515,7 @@ fn ranking_matches_the_regex_code() {
             let (want_order, want_debug) = legacy::rank_streams_debug(&streams, f);
             let mut got_debug = RankDebug::default();
             let got = rank_streams_debug(&streams, f.clone(), Some(&mut got_debug));
-            let got_order: Vec<String> = got.iter().map(|s| s.info_hash.clone()).collect();
+            let got_order: Vec<String> = got.iter().map(|s| s.locator.dedupe_key().to_owned()).collect();
             assert_eq!(got_order, want_order, "order, chunk {c}");
             assert_eq!(got_debug, want_debug, "debug, chunk {c}");
             compared += got.len();

@@ -25,11 +25,10 @@ use crate::tests::handler::{fake_scraper, get, test_deps, valid_blob};
 
 fn release(hash: char, title: &str) -> RawStream {
     RawStream {
-        info_hash: hash.to_string().repeat(40),
+        locator: crate::locator::SourceLocator::torrent(hash.to_string().repeat(40), Some(0)),
         title: title.to_owned(),
         size_bytes: Some(8 * GIB),
         seeders: Some(50),
-        file_idx: Some(0),
         ..RawStream::default()
     }
 }
@@ -363,11 +362,10 @@ impl Scraper for DiagnosticLoadScraper {
         tokio::time::sleep(self.latency).await;
         if self.late_count == 0 {
             return Ok(vec![RawStream {
-                info_hash: diagnostic_hash(q, 0),
+                locator: crate::locator::SourceLocator::torrent(diagnostic_hash(q, 0), Some(0)),
                 title: "Movie 1080p WEB-DL".to_owned(),
                 size_bytes: Some(8 * GIB),
                 seeders: Some(50),
-                file_idx: Some(0),
                 ..RawStream::default()
             }]);
         }
@@ -375,7 +373,7 @@ impl Scraper for DiagnosticLoadScraper {
             .map(|i| {
                 let useful = i > self.late_count.saturating_sub(crate::handler::MAX_SEEDS);
                 RawStream {
-                    info_hash: diagnostic_hash(q, i),
+                    locator: crate::locator::SourceLocator::torrent(diagnostic_hash(q, i), Some(0)),
                     title: if useful {
                         "Movie 2160p REMUX HDR".to_owned()
                     } else {
@@ -383,7 +381,6 @@ impl Scraper for DiagnosticLoadScraper {
                     },
                     size_bytes: Some(if useful { 18 } else { 2 } * GIB),
                     seeders: Some(i as i64),
-                    file_idx: Some(0),
                     ..RawStream::default()
                 }
             })

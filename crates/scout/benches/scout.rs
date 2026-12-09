@@ -11,6 +11,7 @@ use den_scout::bench_api;
 use den_scout::cache::{Cache, MemoryCache};
 use den_scout::config::{decode_config, Config, DebridAccount, DebridService};
 use den_scout::diskcache::TieredCache;
+use den_scout::locator::SourceLocator;
 use den_scout::play::PlayTarget;
 use den_scout::rank::RawStream;
 use den_scout::seal::{seal, SealKeyring, SEALED_VERSION};
@@ -43,7 +44,7 @@ fn releases(n: usize) -> Vec<RawStream> {
     raw.iter()
         .take(n)
         .map(|r| RawStream {
-            info_hash: r["hash"].as_str().unwrap().to_owned(),
+            locator: SourceLocator::torrent(r["hash"].as_str().unwrap().to_owned(), None),
             title: r["title"].as_str().unwrap().to_owned(),
             size_bytes: r["size"].as_i64(),
             seeders: r["seeders"].as_i64(),
@@ -196,8 +197,7 @@ fn ticket_inputs() -> (TicketKeys, Config, PlayTarget) {
         ..Default::default()
     };
     let target = PlayTarget {
-        info_hash: "ab".repeat(20),
-        file_idx: Some(3),
+        locator: SourceLocator::torrent("ab".repeat(20), Some(3)),
         season: Some(1),
         episode: Some(5),
         release_size: 4 << 30,

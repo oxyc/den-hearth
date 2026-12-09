@@ -59,7 +59,10 @@ async fn a_torbox_that_stopped_answering_is_answered_at_once_and_recovers_on_its
     let torbox = SwitchableTorBox::default();
     torbox.down.store(true, Ordering::SeqCst);
     let h = handler_over(&torbox);
-    let token = encode_play_token(&PlayTarget { info_hash: "a".repeat(40), ..Default::default() });
+    let token = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+        ..Default::default()
+    });
     let probe = format!("/{}/play/{token}?probe=1", valid_blob());
     assert!(
         health(&h).await.get("debrid").is_none(),
@@ -125,7 +128,10 @@ async fn play_is_answered_at_once_while_torbox_is_down() {
     let torbox = SwitchableTorBox::default();
     torbox.down.store(true, Ordering::SeqCst);
     let h = handler_over(&torbox);
-    let token = encode_play_token(&PlayTarget { info_hash: "b".repeat(40), ..Default::default() });
+    let token = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("b".repeat(40), None),
+        ..Default::default()
+    });
     let play = format!("/{}/play/{token}", valid_blob());
 
     let mut tries = 0;

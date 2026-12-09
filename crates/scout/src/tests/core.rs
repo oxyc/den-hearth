@@ -253,29 +253,31 @@ fn parse_stream_id() {
 
 #[test]
 fn play_token() {
-    let movie = PlayTarget { info_hash: "a".repeat(40), ..Default::default() };
+    let movie = PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+        ..Default::default()
+    };
     let got = decode_play_token(&encode_play_token(&movie));
-    assert!(
-        matches!(&got, Some(g) if g.info_hash == movie.info_hash && g.file_idx.is_none()),
-        "movie round-trip: {got:?}"
-    );
+    assert!(matches!(&got, Some(g) if g.locator == movie.locator), "movie round-trip: {got:?}");
     let series = PlayTarget {
-        info_hash: "b".repeat(40),
-        file_idx: Some(3),
+        locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(3)),
         season: Some(1),
         episode: Some(2),
         ..Default::default()
     };
     let got = decode_play_token(&encode_play_token(&series));
     assert!(
-        matches!(&got, Some(g) if g.info_hash == series.info_hash && g.file_idx == Some(3) && g.season == Some(1) && g.episode == Some(2)),
+        matches!(&got, Some(g) if g.locator == series.locator && g.season == Some(1) && g.episode == Some(2)),
         "series round-trip: {got:?}"
     );
     let got = decode_play_token(&encode_play_token(&PlayTarget {
-        info_hash: "C".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("C".repeat(40), None),
         ..Default::default()
     }));
-    assert!(matches!(&got, Some(g) if g.info_hash == "c".repeat(40)), "infohash should be lowercased");
+    assert!(
+        matches!(&got, Some(g) if g.locator.info_hash() == Some("c".repeat(40).as_str())),
+        "infohash should be lowercased"
+    );
     assert!(decode_play_token("!!!").is_none(), "garbage token should be rejected");
     assert!(decode_play_token(&blob(r#"{"h":"short"}"#)).is_none(), "short hash should be rejected");
 }

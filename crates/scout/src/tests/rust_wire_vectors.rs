@@ -195,8 +195,7 @@ fn mint() -> Vec<Line> {
     }
 
     let target = |info_hash: &str, f, s, e| PlayTarget {
-        info_hash: info_hash.to_owned(),
-        file_idx: f,
+        locator: crate::locator::SourceLocator::torrent(info_hash.to_owned(), f),
         season: s,
         episode: e,
         ..Default::default()
@@ -233,8 +232,7 @@ fn mint() -> Vec<Line> {
             &rotated,
             cfg(2, IID, 7, ""),
             PlayTarget {
-                info_hash: H40.to_owned(),
-                file_idx: int(2),
+                locator: crate::locator::SourceLocator::torrent(H40.to_owned(), int(2)),
                 season: int(1),
                 episode: int(2),
                 release_size: 8_589_934_592,

@@ -1,14 +1,15 @@
 //! Port of `internal/scout/play.go`: what `/play` resolves, and the legacy play token.
 
 use crate::config::is_finite;
+use crate::locator::SourceLocator;
 use crate::util::{b64url_decode, b64url_encode, fold_json_keys, Shape, LEAF};
 
-/// Go `PlayTarget`: an infohash plus either the exact file or series coordinates to pick from a
-/// pack. The debrid token is NOT here; it rides in the config blob on the URL path.
+/// Go `PlayTarget`: what one play resolves. A torrent's locator plus either its exact file or the series
+/// coordinates to pick from a pack, or a direct link. The debrid token is NOT here; it rides in the config blob on
+/// the URL path, or in the ticket.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlayTarget {
-    pub info_hash: String,
-    pub file_idx: Option<i64>,
+    pub locator: SourceLocator,
     pub season: Option<i64>,
     pub episode: Option<i64>,
     /// ReleaseSize is the size the indexer reported for this release, 0 when unknown. Only a ticket carries
@@ -65,9 +66,15 @@ struct PlayRaw {
 }
 
 /// Go `encodePlayToken`: base64url of `{"h":..,"f":..,"s":..,"e":..}` in that field order, with the
-/// optional fields omitted when absent, so the token matches the TS encoder byte for byte.
+/// optional fields omitted when absent, so the token matches the TS encoder byte for byte. Only a torrent has a
+/// legacy token; a keyless list hands out a direct link as it is (`play_urls`).
 pub fn encode_play_token(t: &PlayTarget) -> String {
-    let wire = PlayWire { h: &t.info_hash, f: t.file_idx, s: t.season, e: t.episode };
+    let wire = PlayWire {
+        h: t.locator.info_hash().unwrap_or_default(),
+        f: t.locator.file_idx(),
+        s: t.season,
+        e: t.episode,
+    };
     let b = serde_json::to_vec(&wire).expect("a struct of strings and integers always serializes");
     b64url_encode(&b)
 }
@@ -86,8 +93,7 @@ pub fn decode_play_token(tok: &str) -> Option<PlayTarget> {
         return None;
     }
     Some(PlayTarget {
-        info_hash: h,
-        file_idx: non_neg_int(raw.f),
+        locator: SourceLocator::torrent(h, non_neg_int(raw.f)),
         season: non_neg_int(raw.s),
         episode: non_neg_int(raw.e),
         ..Default::default()
