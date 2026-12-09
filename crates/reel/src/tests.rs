@@ -460,7 +460,8 @@ fn build_meta_produces_same_host_play_url() {
     );
 }
 
-/// A stock Stremio client reads `trailerStreams: [{title, ytId}]` and a `name`; the Den fields stay on `links[]`.
+/// A stock Stremio client reads `trailerStreams: [{title, ytId}]`; the Den fields stay on `links[]`, and no `name` is sent (it would
+/// replace the real title on a detail page).
 #[test]
 fn build_meta_also_names_the_trailers_in_the_standard_form() {
     let ids = ["abc123DEF01".to_string(), "xyz987UVW65".to_string()];
@@ -473,7 +474,7 @@ fn build_meta_also_names_the_trailers_in_the_standard_form() {
         crate::sign::Binding::Install { iid: Some(IID), ep: 2 },
     );
     let meta = &out["meta"];
-    assert_eq!(meta["name"], "Trailers");
+    assert!(meta.get("name").is_none(), "a made-up name would replace the real title: {meta}");
     assert_eq!(
         meta["trailerStreams"],
         json!([{"title": "Trailer", "ytId": "abc123DEF01"}, {"title": "Trailer 2", "ytId": "xyz987UVW65"}]),

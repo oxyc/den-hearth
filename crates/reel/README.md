@@ -107,7 +107,7 @@ the configured resource routes below remain available to the combined addon.
 ```
 GET /<config>/meta/<type>/<imdbId>.json    →  as below, resolved with that install's own key
 GET /<config>/prepare/<type>/<id>.json     →  as below, with install-bound source capabilities
-GET /meta/<movie|series>/<imdbId>.json    →  { meta: { name, links: [ { trailers: <play url>,
+GET /meta/<movie|series>/<imdbId>.json    →  { meta: { links: [ { trailers: <play url>,
                                                                  sources: <sources url> } ],
                                                          trailerStreams: [ { title, ytId } ] } }
 GET /prepare/<movie|series>/<id>.json     →  discovery + the primary trailer's source ladder;

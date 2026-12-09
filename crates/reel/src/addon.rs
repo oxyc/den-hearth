@@ -180,7 +180,8 @@ pub fn build_meta(
         })
         .collect();
     // The standard Stremio form of the same trailers, for a client that knows nothing of `links[]`: one `ytId` per
-    // candidate, in the same order. Reel does not look a title up for `/meta`, so `name` is generic.
+    // candidate, in the same order. No `name`: Reel does not look a title up for `/meta`, and a made-up one would
+    // replace the real title on a detail page whenever a client ranks this addon's meta above Cinemeta's.
     let trailer_streams: Vec<Value> = yt_ids
         .iter()
         .enumerate()
@@ -189,9 +190,7 @@ pub fn build_meta(
             json!({ "title": title, "ytId": id })
         })
         .collect();
-    json!({
-        "meta": { "id": imdb, "type": ty, "name": "Trailers", "links": links, "trailerStreams": trailer_streams }
-    })
+    json!({ "meta": { "id": imdb, "type": ty, "links": links, "trailerStreams": trailer_streams } })
 }
 
 /// Resolve (and cache) trailer ytIds for an imdb id, **best-playable first** then the remaining
