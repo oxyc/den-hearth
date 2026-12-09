@@ -315,12 +315,54 @@ async fn the_manifest_declares_only_what_the_install_configured() {
         let credits = manifest["denAttribution"].to_string();
         assert_eq!(credits.contains("OpenSubtitles"), members.contains(&SUBS), "{members:?}");
         assert_eq!(credits.contains("KinoCheck"), members.contains(&REEL), "{members:?}");
+        assert_eq!(manifest["denCapabilities"], hearth_capabilities(), "{members:?}");
     }
     let (status, manifest) = get_from(&hearth, "/den/manifest.json").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resource_names(&manifest), ["stream", "subtitles", "meta"]);
     assert_eq!(manifest["behaviorHints"]["configurationRequired"], true);
     assert!(manifest.get("denInstallId").is_none());
+    assert_eq!(manifest["denCapabilities"], hearth_capabilities());
+}
+
+/// den-spec capabilities-v1 §5: every name clients used to infer from the `com.den.hearth` id, whatever the members.
+fn hearth_capabilities() -> Value {
+    serde_json::json!([
+        "playbackSessions",
+        "readResources",
+        "jobs",
+        "activity",
+        "trailers",
+        "wakeController",
+        "segmentScan"
+    ])
+}
+
+/// The capabilities field is the only addition: every key a client from before it reads is still there, unchanged.
+#[tokio::test]
+async fn the_manifest_adds_capabilities_and_keeps_every_existing_key() {
+    let hearth = hearth_den(Limits::default(), None, den_with(None, "", "0", false));
+    let (_, manifest) =
+        get_from(&hearth, &format!("/den/{}/manifest.json", plain(&config(0, &[SCOUT, SUBS, REEL])))).await;
+    let mut keys: Vec<&str> = manifest.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "behaviorHints",
+            "catalogs",
+            "denAttribution",
+            "denCapabilities",
+            "denInstallId",
+            "description",
+            "id",
+            "idPrefixes",
+            "name",
+            "resources",
+            "types",
+            "version"
+        ]
+    );
 }
 
 #[tokio::test]
