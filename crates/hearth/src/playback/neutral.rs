@@ -56,6 +56,19 @@ struct Selection {
     source_option_id: Option<String>,
 }
 
+#[derive(Clone, Default)]
+struct LanguagePreferences {
+    audio: Option<Vec<String>>,
+    subtitle_languages: Option<Vec<String>>,
+    original_language: Option<String>,
+}
+
+impl LanguagePreferences {
+    fn any_set(&self) -> bool {
+        self.audio.is_some() || self.subtitle_languages.is_some() || self.original_language.is_some()
+    }
+}
+
 #[derive(Clone)]
 struct Content {
     imdb: Option<String>,
@@ -63,6 +76,7 @@ struct Content {
     episode: Option<i64>,
     managed_ref: Option<String>,
     addon: Option<AddonContent>,
+    languages: LanguagePreferences,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -196,6 +210,12 @@ struct PrepareRequest {
     content_ref: String,
     request_id: String,
     selection: Selection,
+    #[serde(default)]
+    audio: Option<Vec<String>>,
+    #[serde(default)]
+    subtitle_languages: Option<Vec<String>>,
+    #[serde(default)]
+    original_language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,6 +227,12 @@ struct StartRequest {
     continuity_id: Option<String>,
     delivery: String,
     request_id: String,
+    #[serde(default)]
+    audio: Option<Vec<String>>,
+    #[serde(default)]
+    subtitle_languages: Option<Vec<String>>,
+    #[serde(default)]
+    original_language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -221,6 +247,12 @@ struct ReplaceRequest {
     request_id: String,
     selection: Selection,
     delivery: String,
+    #[serde(default)]
+    audio: Option<Vec<String>>,
+    #[serde(default)]
+    subtitle_languages: Option<Vec<String>>,
+    #[serde(default)]
+    original_language: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -377,6 +409,9 @@ where
                 return error(StatusCode::BAD_REQUEST, "bad_request");
             };
             tracks(hearth, sources, &parts, &auth, session, input, value).await
+        }
+        (Method::POST, ["sessions", session, "heartbeat"]) => {
+            heartbeat(hearth, &auth, session).await
         }
         (Method::POST, ["sessions", session, "close"]) => {
             let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
@@ -581,10 +616,24 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
         .direct_config
         .and_then(|config| hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(config, value)))
     {
-        return Some(Content { imdb: Some(imdb), season, episode, managed_ref: None, addon: None });
+        return Some(Content {
+            imdb: Some(imdb),
+            season,
+            episode,
+            managed_ref: None,
+            addon: None,
+            languages: LanguagePreferences::default(),
+        });
     }
     let addon = open_addon_content_ref(&hearth.playback, owner, sources.scope_config, value)?;
-    Some(Content { imdb: None, season: None, episode: None, managed_ref: None, addon: Some(addon) })
+    Some(Content {
+        imdb: None,
+        season: None,
+        episode: None,
+        managed_ref: None,
+        addon: Some(addon),
+        languages: LanguagePreferences::default(),
+    })
 }
 
 async fn retain_managed_identity(
@@ -597,8 +646,15 @@ async fn retain_managed_identity(
         return content;
     }
     let Some(addon) = content.addon.clone() else { return content };
-    let unresolved =
-        || Content { imdb: None, season: None, episode: None, managed_ref: None, addon: Some(addon.clone()) };
+    let languages = content.languages.clone();
+    let unresolved = || Content {
+        imdb: None,
+        season: None,
+        episode: None,
+        managed_ref: None,
+        addon: Some(addon.clone()),
+        languages: languages.clone(),
+    };
     let Some(stream) = crate::read::resolve_playback_source(
         hearth,
         &addon.config,
@@ -617,7 +673,14 @@ async fn retain_managed_identity(
     else {
         return unresolved();
     };
-    Content { imdb: Some(imdb), season, episode, managed_ref: Some(reference.to_owned()), addon: Some(addon) }
+    Content {
+        imdb: Some(imdb),
+        season,
+        episode,
+        managed_ref: Some(reference.to_owned()),
+        addon: Some(addon),
+        languages,
+    }
 }
 
 fn claim_playback_job(
@@ -693,9 +756,18 @@ async fn prepare(
     input: PrepareRequest,
     raw: Value,
 ) -> Response<Body> {
-    let Some(content) = open_content(hearth, sources, &auth.owner, &input.content_ref) else {
+    let languages = LanguagePreferences {
+        audio: input.audio,
+        subtitle_languages: input.subtitle_languages,
+        original_language: input.original_language,
+    };
+    if !valid_language_preferences(&languages) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
+    let Some(mut content) = open_content(hearth, sources, &auth.owner, &input.content_ref) else {
         return unavailable("not_found", "source");
     };
+    content.languages = languages;
     let op = match begin(hearth, auth, "prepare", &input.request_id, &raw).await {
         Ok(op) => op,
         Err(response) => return *response,
@@ -875,6 +947,14 @@ async fn start(
     {
         return error(StatusCode::FORBIDDEN, "not_allowed");
     }
+    let languages = LanguagePreferences {
+        audio: input.audio,
+        subtitle_languages: input.subtitle_languages,
+        original_language: input.original_language,
+    };
+    if !valid_language_preferences(&languages) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
     if input.continuity_id.as_deref().is_some_and(|id| !valid_id(id))
         || (input.preparation_handle.is_some() && (input.content_ref.is_some() || input.selection.is_some()))
         || (input.preparation_handle.is_none() && (input.content_ref.is_none() || input.selection.is_none()))
@@ -911,9 +991,10 @@ async fn start(
         if !valid_selection(selection) {
             return error(StatusCode::BAD_REQUEST, "bad_request");
         }
-        let Some(content) = open_content(hearth, sources, &auth.owner, content_ref) else {
+        let Some(mut content) = open_content(hearth, sources, &auth.owner, content_ref) else {
             return unavailable("not_found", "source");
         };
+        content.languages = languages;
         let context = RunContext::new(parts);
         let content = retain_managed_identity(hearth, content, selection, &context).await;
         let job_id =
@@ -1180,6 +1261,14 @@ async fn replace(
     {
         return error(StatusCode::FORBIDDEN, "not_allowed");
     }
+    let languages = LanguagePreferences {
+        audio: input.audio,
+        subtitle_languages: input.subtitle_languages,
+        original_language: input.original_language,
+    };
+    if !valid_language_preferences(&languages) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
     let op = match begin(hearth, auth, "replace", &input.request_id, &raw).await {
         Ok(op) => op,
         Err(response) => return *response,
@@ -1198,7 +1287,11 @@ async fn replace(
         return error(StatusCode::CONFLICT, "replace_not_available");
     }
     let context = RunContext::new(parts);
-    let content = retain_managed_identity(hearth, old.content.clone(), &input.selection, &context).await;
+    let mut base_content = old.content.clone();
+    if languages.any_set() {
+        base_content.languages = languages;
+    }
+    let content = retain_managed_identity(hearth, base_content, &input.selection, &context).await;
     let claimed = content
         .managed_ref
         .as_ref()
@@ -1346,6 +1439,35 @@ async fn tracks(
     current.requested_subtitle = subtitle.to_string();
     complete(&mut state, auth, "tracks", &input.request_id, Outcome::Session(session_id.into()));
     session_response(&state, auth, session_id)
+}
+
+async fn heartbeat(hearth: &Arc<Hearth>, auth: &Auth, session_id: &str) -> Response<Body> {
+    if !auth.grant("start") && !auth.grant("renew") {
+        return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    let (_session, prep) = match owned_session_and_preparation(hearth, auth, session_id).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let Some(url) = heartbeat_url_of(&prep.result) else {
+        return reply(StatusCode::OK, json!({"alive":true,"v":1}));
+    };
+    let Some(remux) = hearth.remux.clone() else {
+        return reply(StatusCode::OK, json!({"alive":true,"v":1}));
+    };
+    let Ok(request) =
+        Request::builder().method(Method::POST).uri(&url).body(http_body_util::Empty::new())
+    else {
+        return error(StatusCode::BAD_GATEWAY, "temporarily_unavailable");
+    };
+    let response = den_remux::handle_request(remux, request).await;
+    if response.status().is_success() {
+        reply(StatusCode::OK, json!({"alive":true,"v":1}))
+    } else if matches!(response.status(), StatusCode::GONE | StatusCode::NOT_FOUND) {
+        error(StatusCode::GONE, "session_expired")
+    } else {
+        error(StatusCode::BAD_GATEWAY, "temporarily_unavailable")
+    }
 }
 
 async fn close_preparation(
@@ -1559,7 +1681,14 @@ async fn run_inner(
             {
                 return unavailable_result("not_found", "This managed source is no longer available.");
             }
-            resolved = Content { imdb: Some(imdb), season, episode, managed_ref: None, addon: None };
+            resolved = Content {
+                imdb: Some(imdb),
+                season,
+                episode,
+                managed_ref: None,
+                addon: None,
+                languages: content.languages.clone(),
+            };
             &resolved
         } else {
             return addon_prepared(hearth, stream);
@@ -1578,6 +1707,7 @@ async fn run_inner(
         replaces,
         audio_track,
         subtitle_track,
+        sources.remux_subtitles.is_some(),
     );
     let bytes = Bytes::from(serde_json::to_vec(&body).expect("legacy playback request serializes"));
     let mut request =
@@ -1603,6 +1733,7 @@ async fn run_inner(
     prepared(saved)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn legacy_playback_body(
     headers: &hyper::HeaderMap,
     imdb: &str,
@@ -1611,6 +1742,7 @@ fn legacy_playback_body(
     replaces: Option<&str>,
     audio_track: Option<u64>,
     subtitle_track: Option<i64>,
+    has_subtitles: bool,
 ) -> Value {
     let mut body = json!({"imdb": imdb});
     if let Some(season) = content.season {
@@ -1630,6 +1762,23 @@ fn legacy_playback_body(
     }
     if let Some(subtitle_track) = subtitle_track {
         body["subtitleTrack"] = json!(subtitle_track);
+    }
+    if let Some(audio) = content.languages.audio.as_ref() {
+        let filtered: Vec<&str> = audio.iter().map(String::as_str).filter(|tag| !tag.is_empty()).collect();
+        if !filtered.is_empty() {
+            body["audio"] = json!(filtered);
+        }
+    }
+    if let Some(original) = content.languages.original_language.as_deref().filter(|tag| !tag.is_empty()) {
+        body["originalLanguage"] = json!(original);
+    }
+    let subtitle_languages: Vec<String> = match content.languages.subtitle_languages.as_ref() {
+        Some(languages) => languages.iter().filter(|tag| !tag.is_empty()).cloned().collect(),
+        None if has_subtitles => default_subtitle_languages(headers),
+        None => Vec::new(),
+    };
+    if !subtitle_languages.is_empty() {
+        body["subtitleLanguages"] = json!(subtitle_languages);
     }
     if matches!(
         headers.get("x-den-client").and_then(|value| value.to_str().ok()),
@@ -2152,6 +2301,36 @@ fn sidecar_format(url: &str) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
+fn heartbeat_url_of(result: &Prepared) -> Option<String> {
+    let Prepared::Ready(value) = result else { return None };
+    value.get("session")?.get("heartbeatUrl")?.as_str().map(str::to_owned)
+}
+
+fn valid_language_preferences(prefs: &LanguagePreferences) -> bool {
+    let short_tags = |values: Option<&Vec<String>>| {
+        values.is_none_or(|values| values.len() <= 8 && values.iter().all(|value| value.len() <= 35))
+    };
+    short_tags(prefs.audio.as_ref())
+        && short_tags(prefs.subtitle_languages.as_ref())
+        && prefs.original_language.as_ref().is_none_or(|value| value.len() <= 35)
+}
+
+fn default_subtitle_languages(headers: &hyper::HeaderMap) -> Vec<String> {
+    let mut languages = Vec::new();
+    if let Some(primary) = headers
+        .get("x-den-interface-locale")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|locale| locale.split(['-', '_']).next())
+        .filter(|tag| !tag.is_empty())
+    {
+        languages.push(primary.to_ascii_lowercase());
+    }
+    if !languages.iter().any(|tag| tag == "en") {
+        languages.push("en".to_string());
+    }
+    languages
+}
+
 fn underlying_sid(result: &Prepared) -> Option<String> {
     let Prepared::Ready(value) = result else { return None };
     value.get("session")?.get("id")?.as_str().map(str::to_owned)
@@ -2289,6 +2468,7 @@ mod tests {
                 episode: None,
                 managed_ref: None,
                 addon: None,
+                languages: LanguagePreferences::default(),
             },
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
@@ -2555,13 +2735,15 @@ mod tests {
             episode: Some(15),
             managed_ref: None,
             addon: None,
+            languages: LanguagePreferences::default(),
         };
         let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
 
         for product in ["apple-tv", "apple-mobile"] {
             let mut headers = hyper::HeaderMap::new();
             headers.insert("x-den-client", HeaderValue::from_static(product));
-            let body = legacy_playback_body(&headers, "tt13875494", &content, &selection, None, None, None);
+            let body =
+                legacy_playback_body(&headers, "tt13875494", &content, &selection, None, None, None, false);
             assert_eq!(body["player"], "native");
             assert_eq!(body["playable"]["hevcMain10"], 153);
             assert_eq!(body["playable"]["hdr"], true);
@@ -2581,8 +2763,145 @@ mod tests {
         let mut web_headers = hyper::HeaderMap::new();
         web_headers.insert("x-den-client", HeaderValue::from_static("web"));
         let web_body =
-            legacy_playback_body(&web_headers, "tt13875494", &content, &selection, None, None, None);
+            legacy_playback_body(&web_headers, "tt13875494", &content, &selection, None, None, None, false);
         assert!(web_body.get("player").is_none());
         assert!(web_body.get("playable").is_none());
+    }
+
+    #[test]
+    fn language_preferences_forward_to_legacy_body_and_fallback_to_locale() {
+        let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-den-client", HeaderValue::from_static("apple-tv"));
+        headers.insert("x-den-interface-locale", HeaderValue::from_static("sv-SE"));
+
+        // Omitted subtitleLanguages falls back to interface locale + English so older clients still get subtitles.
+        let omitted = Content {
+            imdb: Some("tt6773088".into()),
+            season: Some(1),
+            episode: Some(6),
+            managed_ref: None,
+            addon: None,
+            languages: LanguagePreferences::default(),
+        };
+        let body = legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, true);
+        assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));
+        assert!(body.get("audio").is_none());
+        assert!(body.get("originalLanguage").is_none());
+        assert!(crate::playback::validate_request(body).is_ok());
+
+        let no_subs_body =
+            legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, false);
+        assert!(no_subs_body.get("subtitleLanguages").is_none());
+
+        // Explicit preferences pass through untouched and pass Remux validation.
+        let explicit = Content {
+            languages: LanguagePreferences {
+                audio: Some(vec!["en".into(), "sv".into()]),
+                subtitle_languages: Some(vec!["sv".into(), "en".into()]),
+                original_language: Some("en".into()),
+            },
+            ..omitted.clone()
+        };
+        let body =
+            legacy_playback_body(&headers, "tt6773088", &explicit, &selection, None, None, None, true);
+        assert_eq!(body["audio"], json!(["en", "sv"]));
+        assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));
+        assert_eq!(body["originalLanguage"], json!("en"));
+        assert!(crate::playback::validate_request(body).is_ok());
+
+        // Explicit empty subtitleLanguages disables external subtitle lookup instead of falling back.
+        let disabled = Content {
+            languages: LanguagePreferences {
+                audio: None,
+                subtitle_languages: Some(Vec::new()),
+                original_language: None,
+            },
+            ..omitted
+        };
+        let body =
+            legacy_playback_body(&headers, "tt6773088", &disabled, &selection, None, None, None, true);
+        assert!(body.get("subtitleLanguages").is_none());
+        assert!(crate::playback::validate_request(body).is_ok());
+    }
+
+    #[test]
+    fn language_preferences_validation_enforces_remux_bounds() {
+        assert!(valid_language_preferences(&LanguagePreferences {
+            audio: Some(vec!["en".into(); 8]),
+            subtitle_languages: Some(vec!["sv".into(); 8]),
+            original_language: Some("en".into()),
+        }));
+        assert!(!valid_language_preferences(&LanguagePreferences {
+            audio: Some(vec!["en".into(); 9]),
+            subtitle_languages: None,
+            original_language: None,
+        }));
+        assert!(!valid_language_preferences(&LanguagePreferences {
+            audio: None,
+            subtitle_languages: Some(vec!["x".repeat(36)]),
+            original_language: None,
+        }));
+        assert!(!valid_language_preferences(&LanguagePreferences {
+            audio: None,
+            subtitle_languages: None,
+            original_language: Some("x".repeat(36)),
+        }));
+    }
+
+    #[tokio::test]
+    async fn heartbeat_checks_ownership_grants_and_session_liveness() {
+        let den = crate::den::Den::from_env(|_| String::new(), "", "");
+        let hearth = Hearth::new(
+            None,
+            None,
+            None,
+            None,
+            den,
+            crate::Limits::default(),
+            crate::Options::default(),
+        );
+        {
+            let mut state = hearth.playback.neutral.lock().await;
+            state.preparations.insert(
+                "prep-one".into(),
+                preparation(Prepared::Ready(json!({
+                    "url": "/remux/s/abc/sig/master.m3u8",
+                    "session": {
+                        "id": "abc",
+                        "heartbeatUrl": "/remux/s/abc/sig/heartbeat"
+                    }
+                }))),
+            );
+            state.sessions.insert("session-one".into(), session());
+            let mut closed = session();
+            closed.id = "session-closed".into();
+            closed.closed = true;
+            state.sessions.insert("session-closed".into(), closed);
+        }
+
+        assert_eq!(
+            heartbeat_url_of(&Prepared::Ready(json!({
+                "session": {"heartbeatUrl": "/remux/s/abc/sig/heartbeat"}
+            }))),
+            Some("/remux/s/abc/sig/heartbeat".to_string())
+        );
+
+        let ok = heartbeat(&hearth, &auth(), "session-one").await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok_body = snapshot(ok).await;
+        assert_eq!(serde_json::from_slice::<Value>(&ok_body.body).unwrap(), json!({"alive":true,"v":1}));
+
+        let closed = heartbeat(&hearth, &auth(), "session-closed").await;
+        assert_eq!(closed.status(), StatusCode::GONE);
+
+        let missing = heartbeat(&hearth, &auth(), "session-missing").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let other_owner = Auth { owner: "someone-else".into(), ..auth() };
+        assert_eq!(heartbeat(&hearth, &other_owner, "session-one").await.status(), StatusCode::FORBIDDEN);
+
+        let no_grant = Auth { grants: CLOSE, ..auth() };
+        assert_eq!(heartbeat(&hearth, &no_grant, "session-one").await.status(), StatusCode::FORBIDDEN);
     }
 }
