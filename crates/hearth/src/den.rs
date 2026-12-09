@@ -848,7 +848,7 @@ mod tests {
             "BASE + \"/config-key\"",
             "BASE + \"/validate\"",
             "location.origin + BASE + \"/\" + segment + \"/manifest.json\"",
-            "{ debrid: [{ service: $(\"service\").value, token: token }] }",
+            "{ debrid: [{ service: $(\"service\").value, token: token }], indexers: indexers }",
             "{ osKey: osKey, autoSync: $(\"autoSync\").checked }",
             "{ tmdbKey: tmdb }",
             "A service stays off until its main key is added.",
@@ -894,6 +894,28 @@ mod tests {
         for needle in ["scout: collectScout", "subs: collectSubs", "parts.reel = collectReel"] {
             assert!(page.contains(needle), "{needle}");
         }
+    }
+
+    /// Sources are the household's own: the addon links come first, the debrid account is an optional section
+    /// after them, and no third-party indexer is ticked until the household ticks it.
+    #[test]
+    fn the_page_picks_no_source_for_the_household() {
+        let page = include_str!("den_configure.html");
+        let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("missing: {needle}"));
+        assert!(at("<textarea id=\"sources\"") < at("<details class=\"tune\" id=\"debridOptions\">"));
+        assert!(at("id=\"debridOptions\"") < at("name=\"indexer\""));
+        let indexer_inputs: Vec<&str> =
+            page.split("<input").filter(|tag| tag.contains("name=\"indexer\"")).collect();
+        assert!(!indexer_inputs.is_empty());
+        for tag in indexer_inputs {
+            let tag = &tag[..tag.find('>').unwrap()];
+            assert!(!tag.contains("checked"), "an indexer is pre-ticked: {tag}");
+        }
+        assert!(
+            page.contains("setChecks(\"indexer\", s.indexers || [])"),
+            "a reopened link ticks only its own"
+        );
+        assert!(!page.contains("ALL_INDEXERS"));
     }
 
     #[test]

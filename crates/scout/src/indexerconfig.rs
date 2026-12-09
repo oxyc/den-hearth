@@ -36,9 +36,7 @@ use tokio::sync::OnceCell;
 use crate::config::{Config, DebridAccount, DebridService, Indexer};
 use crate::loglimit::log_limited;
 use crate::rank::RawStream;
-use crate::scrape::{
-    DoError, Doer, ScrapeQuery, Scraper, UnaskableError, DEFAULT_INDEXER_URLS, SCRAPE_USER_AGENT,
-};
+use crate::scrape::{DoError, Doer, ScrapeQuery, Scraper, UnaskableError, INDEXER_URLS, SCRAPE_USER_AGENT};
 use crate::util::key_hash;
 
 /// Go `mintedTTL`: how long a minted config is reused. Long enough that minting is rare, short enough that a
@@ -225,7 +223,7 @@ pub(crate) fn primary_debrid(cfg: Option<&Config>) -> Option<DebridAccount> {
 
 /// Go `defaultIndexerURLs`: the public base URL of an indexer, or "" for one that has none.
 fn default_indexer_url(id: &str) -> &'static str {
-    DEFAULT_INDEXER_URLS.iter().find(|(name, _)| *name == id).map_or("", |&(_, url)| url)
+    INDEXER_URLS.iter().find(|(name, _)| *name == id).map_or("", |&(_, url)| url)
 }
 
 /// Go `mintCometURL`: the Comet config built locally from the account, carrying its debrid token. Comet's

@@ -48,9 +48,12 @@ pub struct Indexer(pub String);
 /// Go `allIndexers`: every indexer a config may name.
 pub const ALL_INDEXERS: [&str; 4] = ["torrentio", "comet", "mediafusion", "torz"];
 
-/// What an install gets when it names none — decided HERE rather than per install, so a dead host is
-/// dropped for every client by one deploy instead of a reconfiguration each.
-pub const DEFAULT_INDEXERS: [&str; 2] = ["torrentio", "mediafusion"];
+/// What a debrid config with no `indexers` field gets. Nothing current sends one: the configure page writes the
+/// list the household ticked, an empty one included, so a fresh config asks no indexer it did not choose. Links
+/// built before that, with the page's recommended defaults, carry only the account, and they keep asking these two
+/// so they go on working. Decided here rather than per install, so a dead host is dropped for every such link by
+/// one deploy.
+pub const LEGACY_DEFAULT_INDEXERS: [&str; 2] = ["torrentio", "mediafusion"];
 
 /// Indexers whose stream endpoint lives behind a per-install config segment (`/{config}/stream/...`),
 /// obtainable only from the Den addon's /den/configure page.
@@ -162,6 +165,10 @@ pub struct Config {
     /// serialised in Go (`json:"-"`): verdictPrefix hashes the config, and a verdict does not depend on what
     /// was not asked.
     pub quarantined: Vec<Indexer>,
+    /// `indexers` is `LEGACY_DEFAULT_INDEXERS`, filled in for a config that chose none, rather than the config's own
+    /// choice. Such an indexer is asked as it always was, but never has the account's token minted into a config
+    /// for it (`MINT_INDEXER_CONFIGS`): the token goes only to an indexer the household named.
+    pub indexers_defaulted: bool,
 }
 
 /// Go `hasCountedRepeat` reports whether a user-supplied pattern contains a counted repetition — the one regex
@@ -421,6 +428,9 @@ fn validate(raw: RawConfig) -> Option<Config> {
         return None;
     }
 
+    // An absent field is a link built before indexers were opt-in; a present one, even empty, is the household's
+    // choice. A list naming only indexers this build removed is read as absent, as it always was.
+    let named = raw.indexers.as_ref().map(Vec::len);
     let idx: Vec<Indexer> = raw
         .indexers
         .unwrap_or_default()
@@ -439,10 +449,11 @@ fn validate(raw: RawConfig) -> Option<Config> {
         }
     }
     // Indexers answer only with torrents, so a config with no debrid account asks none of them.
+    let indexers_defaulted = !debrid.is_empty() && kept.is_empty() && named != Some(0);
     let idx = if debrid.is_empty() {
         Vec::new()
-    } else if kept.is_empty() {
-        DEFAULT_INDEXERS.iter().map(|s| Indexer((*s).to_owned())).collect()
+    } else if indexers_defaulted {
+        LEGACY_DEFAULT_INDEXERS.iter().map(|s| Indexer((*s).to_owned())).collect()
     } else {
         kept
     };
@@ -540,5 +551,6 @@ fn validate(raw: RawConfig) -> Option<Config> {
         iid,
         epoch,
         quarantined,
+        indexers_defaulted,
     })
 }

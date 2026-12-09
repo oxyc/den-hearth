@@ -768,8 +768,9 @@ impl Scraper for MintingScraper {
 
 // --- fan-out + dedupe ---
 
-/// Go `defaultIndexerURLs`: the base URL each indexer is asked at unless the config overrides it.
-pub(crate) const DEFAULT_INDEXER_URLS: [(&str, &str); 4] = [
+/// Go `defaultIndexerURLs`: where each named indexer is asked unless the operator overrides it (`<NAME>_URL`). Only
+/// an indexer a config names is ever looked up here, so no host in it is asked by a config that chose none.
+pub(crate) const INDEXER_URLS: [(&str, &str); 4] = [
     ("torrentio", "https://torrentio.strem.fun"),
     ("comet", "https://comet.elfhosted.com"),
     ("mediafusion", "https://mediafusion.elfhosted.com"),
@@ -805,9 +806,10 @@ pub(crate) fn make_scrapers(
         if let (Some(&(_, env_var)), false) =
             (CONFIG_PATH_INDEXERS.iter().find(|(name, _)| *name == id.0), overridden)
         {
-            // Mint one from the debrid account we already hold, when the operator has allowed it. An
-            // explicit URL always wins, so a token-free config that was pasted in stays in use.
-            if mint_indexer_configs_enabled() {
+            // Mint one from the debrid account we already hold, when the operator has allowed it and the household
+            // named this indexer itself: the token never goes to a host the config only defaulted to. An explicit
+            // URL always wins, so a token-free config that was pasted in stays in use.
+            if mint_allowed(mint_indexer_configs_enabled(), config) {
                 out.push(Box::new(MintingScraper {
                     indexer: id.clone(),
                     config: Config { debrid: config.debrid.clone(), ..Default::default() },
@@ -832,6 +834,12 @@ pub(crate) fn make_scrapers(
         }));
     }
     out
+}
+
+/// Whether the account's token may be minted into an indexer config: only with the operator's `MINT_INDEXER_CONFIGS`
+/// (`minting`), and only for indexers the config named itself rather than the legacy defaults it was given.
+pub(crate) fn mint_allowed(minting: bool, config: &Config) -> bool {
+    minting && !config.indexers_defaulted
 }
 
 /// Once per indexer per process: this runs on every request, and the operator needs the line once.
@@ -860,10 +868,7 @@ fn base_url_for(id: &Indexer, urls: &HashMap<Indexer, String>) -> String {
     // URL it already holds. The bare path is warm because the whole world requests it; a private options
     // path is warm essentially never, so scout got a 502 for an episode that served 50 releases to a
     // plain curl from the same machine, and reported it as "no source found".
-    DEFAULT_INDEXER_URLS
-        .iter()
-        .find(|(name, _)| *name == id.0)
-        .map_or_else(String::new, |&(_, url)| url.to_owned())
+    INDEXER_URLS.iter().find(|(name, _)| *name == id.0).map_or_else(String::new, |&(_, url)| url.to_owned())
 }
 
 /// Go `scrapeAll` runs every scraper concurrently under a per-indexer timeout; drops those that error/time
