@@ -139,6 +139,75 @@ pub(super) fn managed_audio_choice(
     }
 }
 
+/// The headers a Den caller is told apart by (`den_client`), named on a stock player's list when releases were held
+/// back from it, so a cache that kept it never hands it to a Den caller asking the same URL.
+const STOCK_LIST_VARY: &str =
+    "X-Request-Id, X-Den-Library-Member, X-Den-Grant, X-Den-Remux-Key, X-Den-Early-Answer";
+
+/// A stream list as a player that did not identify as a Den client (`den_client`) is served it: only the releases that
+/// play now. Such a player shows a play URL's 202 (the debrid is still fetching) or 503 as an error and has no way to
+/// wait for the release, so a release it cannot play at once is one it should not be offered. The list is the one a
+/// Den client is served, built and cached once for both, in the same order, less every release whose
+/// `attributes.cached` is not `true`; a direct link is marked so when it is claimed (`resolver::claim`).
+///
+/// Only a 200 is filtered. A body that is not the list shape (`streams`, `den`) a request without the
+/// source-presentation parameters is answered with is served as it came.
+pub(super) async fn stream_list_for_stock_player(resp: Resp) -> Resp {
+    use http_body_util::BodyExt;
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    struct ListIn<'a> {
+        #[serde(borrow)]
+        streams: Vec<&'a RawValue>,
+        #[serde(borrow, default)]
+        den: Option<&'a RawValue>,
+    }
+    #[derive(Serialize)]
+    struct ListOut<'a> {
+        streams: Vec<&'a RawValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        den: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Release {
+        #[serde(default)]
+        attributes: Option<Facts>,
+    }
+    #[derive(Deserialize)]
+    struct Facts {
+        #[serde(default)]
+        cached: Option<bool>,
+    }
+
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(body) = body.collect().await.map(|b| b.to_bytes()) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    };
+    let Ok(list) = serde_json::from_slice::<ListIn<'_>>(&body) else {
+        return Response::from_parts(parts, full(body));
+    };
+    let ready = |raw: &&RawValue| {
+        serde_json::from_str::<Release>(raw.get())
+            .is_ok_and(|r| r.attributes.and_then(|a| a.cached) == Some(true))
+    };
+    let total = list.streams.len();
+    let streams: Vec<_> = list.streams.into_iter().filter(ready).collect();
+    // Nothing held back: the answer is the Den client's byte for byte, so it is served as it came.
+    if streams.len() == total {
+        return Response::from_parts(parts, full(body));
+    }
+    let filtered = to_json(&ListOut { streams, den: list.den });
+    parts
+        .headers
+        .insert(ETAG, HeaderValue::from_str(&etag_for(&filtered)).expect("an ETag is a header value"));
+    parts.headers.append(VARY, HeaderValue::from_static(STOCK_LIST_VARY));
+    Response::from_parts(parts, full(filtered))
+}
+
 impl Inner {
     // --- stream lists -----------------------------------------------------------------------------------
 
@@ -156,6 +225,9 @@ impl Inner {
         resp.headers_mut().append(VARY, HeaderValue::from_static(PLAYABLE_HEADER));
         if limited {
             resp.headers_mut().insert(X_DEN_FRESH, HeaderValue::from_static("limited"));
+        }
+        if !den_client(req) {
+            return stream_list_for_stock_player(resp).await;
         }
         resp
     }
