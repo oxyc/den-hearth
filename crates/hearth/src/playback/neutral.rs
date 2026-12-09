@@ -661,7 +661,7 @@ async fn retain_managed_identity(
         addon: Some(addon.clone()),
         languages: languages.clone(),
     };
-    let Some(stream) = crate::read::resolve_playback_source(
+    let Some(source) = crate::read::resolve_playback_source(
         hearth,
         &addon.config,
         &addon,
@@ -673,7 +673,7 @@ async fn retain_managed_identity(
     else {
         return unresolved();
     };
-    let Some(reference) = stream["denSource"]["contentRef"].as_str() else { return unresolved() };
+    let Some(reference) = source.stream["denSource"]["contentRef"].as_str() else { return unresolved() };
     let Some((imdb, season, episode)) =
         hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(&addon.config, reference))
     else {
@@ -1658,7 +1658,7 @@ async fn run_inner(
     let RunOptions { request_id, content, selection, replaces, audio_track, subtitle_track } = options;
     let resolved;
     let content = if let Some(addon) = content.addon.as_ref() {
-        let stream = crate::read::resolve_playback_source(
+        let source = crate::read::resolve_playback_source(
             hearth,
             &addon.config,
             addon,
@@ -1667,10 +1667,10 @@ async fn run_inner(
             context.reader.as_ref(),
         )
         .await;
-        let Some(stream) = stream else {
+        let Some(source) = source else {
             return unavailable_result("not_found", "This source is no longer available.");
         };
-        if let Some(reference) = stream["denSource"]["contentRef"].as_str() {
+        if let Some(reference) = source.stream["denSource"]["contentRef"].as_str() {
             let Some((imdb, season, episode)) =
                 hearth.scout.as_ref().and_then(|scout| scout.open_content_ref(&addon.config, reference))
             else {
@@ -1694,7 +1694,7 @@ async fn run_inner(
             };
             &resolved
         } else {
-            return addon_prepared(hearth, stream);
+            return addon_prepared(hearth, source);
         }
     } else {
         content
@@ -1816,7 +1816,8 @@ fn youtube_base(hearth: &Hearth) -> Option<&str> {
         .find(|base| base.starts_with("https://"))
 }
 
-fn addon_prepared(hearth: &Hearth, stream: Value) -> Prepared {
+fn addon_prepared(hearth: &Hearth, source: crate::read::PlaybackSource) -> Prepared {
+    let crate::read::PlaybackSource { stream, direct } = source;
     if let Some(readiness) = stream["denSource"]["readiness"].as_str() {
         let playable = stream["denSource"]["actions"]
             .as_array()
@@ -1828,13 +1829,8 @@ fn addon_prepared(hearth: &Hearth, stream: Value) -> Prepared {
             };
         }
     }
-    let url = if stream["url"].is_string() {
-        let Some(url) = crate::read::direct_url(&stream) else {
-            return unavailable_result(
-                "not_found",
-                "This direct source needs a transport Hearth cannot execute yet.",
-            );
-        };
+    // A direct link arrives already judged playable by Scout's pipeline (`read::playable_links`).
+    let url = if let Some(url) = direct {
         url
     } else if let Some(yt_id) = stream["ytId"].as_str() {
         if yt_id.len() != 11

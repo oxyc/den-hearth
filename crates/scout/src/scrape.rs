@@ -390,60 +390,65 @@ pub(crate) fn parse_stremio_streams(body: &[u8], source: &str) -> Vec<RawStream>
         },
         _ => return Vec::new(),
     };
-    let mut out = Vec::new();
-    for raw in streams {
-        let Some(s) = wire_stream(raw) else { continue }; // tolerate a non-object element
-                                                          // A stream naming an info hash is that torrent. One with only a link is a direct source, which
-                                                          // `resolver::claim` may still read a debrid playback link's hash back out of; a link no player could be
-                                                          // handed keeps the hash its path names, which only a debrid account can play.
-        let file_idx = s.file_idx.filter(|&i| i >= 0);
-        let locator = match normalize_hash(&s.info_hash) {
-            Some(hash) => SourceLocator::torrent(hash, file_idx),
-            None if s.info_hash.is_empty() => {
-                match SourceLocator::direct_url(&s.url, s.proxy_headers, s.not_web_ready) {
-                    Some(direct) => direct,
-                    None => match hash_in_path(&s.url) {
-                        Some(hash) => SourceLocator::torrent(hash, file_idx),
-                        None => continue,
-                    },
-                }
+    streams.iter().filter_map(|raw| parse_stremio_stream(raw, source)).collect()
+}
+
+/// One element of a Stremio `/stream` answer whose keys are already folded to Go's spelling: the release it names,
+/// or `None` for an element Go skips (not an object, a field of the wrong type, neither a hash nor a usable link).
+fn parse_stremio_stream(raw: &Value, source: &str) -> Option<RawStream> {
+    // A non-object element is skipped, not an error.
+    let s = wire_stream(raw)?;
+    // A stream naming an info hash is that torrent. One with only a link is a direct source, which `resolver::claim`
+    // may still read a debrid playback link's hash back out of; a link no player could be handed keeps the hash its
+    // path names, which only a debrid account can play.
+    let file_idx = s.file_idx.filter(|&i| i >= 0);
+    let locator = match normalize_hash(&s.info_hash) {
+        Some(hash) => SourceLocator::torrent(hash, file_idx),
+        None if s.info_hash.is_empty() => {
+            match SourceLocator::direct_url(&s.url, s.proxy_headers, s.not_web_ready) {
+                Some(direct) => direct,
+                None => SourceLocator::torrent(hash_in_path(&s.url)?, file_idx),
             }
-            None => continue,
-        };
-        // Title/metadata come from the release fields only — NOT s.Name, which is the indexer's label
-        // ("Torrentio", "Torrentio\n1080p"): feeding it in made the title fall back to "Torrentio" when
-        // no line looked like a release name.
-        let text = [s.title.as_str(), s.description.as_str()]
-            .into_iter()
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut title = s.hints.as_ref().map_or_else(String::new, |(filename, _)| filename.trim().to_owned());
-        if title.is_empty() {
-            title = first_meaningful_line(&text);
         }
-        if title.is_empty() {
-            title = match &locator {
-                SourceLocator::InfoHash { hash, .. } => hash.clone(),
-                SourceLocator::DirectUrl { url, .. } => {
-                    hash_in_path(url).unwrap_or_else(|| link_file_name(url))
-                }
-            };
-        }
-        let size = match s.hints.as_ref().and_then(|(_, video_size)| *video_size) {
-            Some(v) if v > 0 => Some(v),
-            _ => parse_size(&text),
-        };
-        out.push(RawStream {
-            locator,
-            title,
-            size_bytes: size,
-            seeders: parse_seeders(&text),
-            source: source.to_owned(),
-            ..Default::default()
-        });
+        None => return None,
+    };
+    // Title/metadata come from the release fields only — NOT s.Name, which is the indexer's label
+    // ("Torrentio", "Torrentio\n1080p"): feeding it in made the title fall back to "Torrentio" when
+    // no line looked like a release name.
+    let text = [s.title.as_str(), s.description.as_str()]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut title = s.hints.as_ref().map_or_else(String::new, |(filename, _)| filename.trim().to_owned());
+    if title.is_empty() {
+        title = first_meaningful_line(&text);
     }
-    out
+    if title.is_empty() {
+        title = match &locator {
+            SourceLocator::InfoHash { hash, .. } => hash.clone(),
+            SourceLocator::DirectUrl { url, .. } => hash_in_path(url).unwrap_or_else(|| link_file_name(url)),
+        };
+    }
+    let size = match s.hints.as_ref().and_then(|(_, video_size)| *video_size) {
+        Some(v) if v > 0 => Some(v),
+        _ => parse_size(&text),
+    };
+    Some(RawStream {
+        locator,
+        title,
+        size_bytes: size,
+        seeders: parse_seeders(&text),
+        source: source.to_owned(),
+        ..Default::default()
+    })
+}
+
+/// `parse_stremio_streams` for one element read on its own, outside a whole answer's key folding.
+pub(crate) fn parse_stremio_element(raw: &Value, source: &str) -> Option<RawStream> {
+    let mut raw = raw.clone();
+    fold_json_keys(&mut raw, &STREAM_SHAPE);
+    parse_stremio_stream(&raw, source)
 }
 
 // --- Stremio addon scraper ---

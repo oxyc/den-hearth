@@ -261,11 +261,6 @@ pub(crate) fn source_presentation_fields(
     }
     description.push(readiness_text(readiness, swedish).to_owned());
 
-    let actions = match readiness {
-        Readiness::Ready => vec![Action::Play],
-        Readiness::Unavailable => vec![Action::Prepare],
-        Readiness::Preparing | Readiness::Unknown => Vec::new(),
-    };
     PresentedSource {
         name,
         description: description.join(" · "),
@@ -273,9 +268,29 @@ pub(crate) fn source_presentation_fields(
             source_option_id,
             content_ref,
             readiness,
-            actions,
+            actions: actions(readiness),
             media: source_media(stream, attributes),
         },
+    }
+}
+
+/// The `denSource` facts Scout states about a release listed outside its own stream list: `readiness`, the
+/// `actions` it allows and, when anything is known, `media`. No `sourceOptionId` or `contentRef`: those name a place
+/// in Scout's own lists, and the caller's list names its own.
+pub(crate) fn den_source_facts(stream: &RawStream) -> serde_json::Value {
+    let readiness = readiness(stream);
+    let mut facts = json!({"readiness": readiness, "actions": actions(readiness)});
+    if let Some(media) = source_media(stream, &crate::attributes::stream_attributes_ref(stream)) {
+        facts["media"] = json!(media);
+    }
+    facts
+}
+
+fn actions(readiness: Readiness) -> Vec<Action> {
+    match readiness {
+        Readiness::Ready => vec![Action::Play],
+        Readiness::Unavailable => vec![Action::Prepare],
+        Readiness::Preparing | Readiness::Unknown => Vec::new(),
     }
 }
 

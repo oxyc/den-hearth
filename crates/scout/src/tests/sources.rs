@@ -277,6 +277,45 @@ fn parse_stremio_streams_reads_the_hash_out_of_a_playback_link() {
     assert!(matches!(seeds[3].locator, SourceLocator::DirectUrl { .. }), "{:?}", seeds[3]);
 }
 
+/// A stock addon's answer goes through the scrape's pipeline: what no resolver can play is left out, the rest is
+/// ranked on media facts and each keeps the position it had in the answer. Nothing is dropped for its quality.
+#[test]
+fn rank_addon_streams_claims_and_ranks_an_addon_answer() {
+    use crate::config::{Config, DebridAccount, DebridService};
+    use crate::sources::rank_addon_streams;
+
+    let hash = "d".repeat(40);
+    let streams: Vec<serde_json::Value> = serde_json::from_str(&format!(
+        r#"[
+{{"name":"Addon","title":"Movie.2024.720p.WEB-DL.x264","url":"https://cdn.example/720.mp4"}},
+{{"name":"Addon","title":"Movie.2024.2160p.WEB-DL.HDR.HEVC","url":"https://cdn.example/2160.mkv","behaviorHints":{{"filename":"Movie.2024.2160p.WEB-DL.HDR.HEVC.mkv","videoSize":9000000000}}}},
+{{"name":"Addon","title":"Movie.2024.1080p.BluRay.x264","infoHash":"{hash}"}},
+{{"name":"Addon","title":"Movie.2024.1080p.WEB-DL.x264","url":"http://cdn.example/plain.mp4"}},
+{{"name":"Addon","title":"Movie.2024.CAM","url":"https://cdn.example/cam.mp4"}}
+]"#
+    ))
+    .unwrap();
+
+    let ranked = rank_addon_streams(&Config::default(), &streams, None);
+    let order: Vec<usize> = ranked.iter().map(|s| s.index).collect();
+    assert_eq!(order, [1, 0, 4], "the torrent and the plain-http link have nothing to play them");
+    assert_eq!(ranked[0].locator.direct(), Some("https://cdn.example/2160.mkv"));
+    assert_eq!(ranked[0].den_source["readiness"], "ready");
+    assert_eq!(ranked[0].den_source["actions"], serde_json::json!(["play"]));
+    assert_eq!(ranked[0].den_source["media"]["sizeBytes"], 9_000_000_000_i64);
+    assert_eq!(ranked[0].den_source["media"]["container"], "matroska");
+
+    // With a debrid account the torrent is claimed too, and how ready it is stays unknown until a cache check.
+    let debrid = Config {
+        debrid: vec![DebridAccount { service: DebridService::TorBox, token: "t".into() }],
+        ..Default::default()
+    };
+    let ranked = rank_addon_streams(&debrid, &streams, None);
+    let torrent = ranked.iter().find(|s| s.index == 2).expect("the torrent is claimed with an account");
+    assert_eq!(torrent.locator.info_hash(), Some(hash.as_str()));
+    assert_eq!(torrent.den_source["readiness"], "unknown");
+}
+
 #[tokio::test]
 async fn bounded_host_limiter_forgets_hosts_past_its_ceiling() {
     use crate::hostlimit::{new_bounded_host_limiter, wait};
