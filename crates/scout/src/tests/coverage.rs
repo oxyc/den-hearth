@@ -104,7 +104,7 @@ async fn scrape_covered() {
         Arc::from(fake_scraper("torrentio", || {
             Box::pin(async {
                 Ok(vec![RawStream {
-                    info_hash: "a".repeat(40),
+                    locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
                     title: "Movie 1080p".to_owned(),
                     ..Default::default()
                 }])

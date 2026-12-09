@@ -88,8 +88,7 @@ fn play_ticket_opens_a_pre_upgrade_ciphertext() {
     let ticket = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAv5zoIwr1-Z5uOhHekkrG3qRVGNOmjqBVWXn3pV0g5Og0QREfKd7iDPi_dfyINzio3rFLJwRHZLYeyBhX5aL8ab9lNXrwnPrLAyQDEAOW5p2WhEW24HROS-SZeRUN_1h7Hn_IXydDImzUtS4";
     let keys = ticket_keys(&ticket_keyring());
     let (config, target) = keys.open(ticket, UNIX_EPOCH + Duration::from_secs(1_000)).unwrap();
-    assert_eq!(target.info_hash, "a".repeat(40));
-    assert_eq!(target.file_idx, Some(0));
+    assert_eq!(target.locator, crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)));
     assert_eq!(config.debrid, vec![DebridAccount { service: DebridService::TorBox, token: "tb".into() }]);
 }
 
@@ -108,8 +107,7 @@ fn play_ticket_round_trip() {
         ..Default::default()
     };
     let target = PlayTarget {
-        info_hash: "a".repeat(40),
-        file_idx: Some(4),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(4)),
         season: Some(1),
         episode: Some(2),
         ..Default::default()
@@ -133,8 +131,7 @@ fn play_ticket_carries_the_release_size() {
     let exp = SystemTime::now() + Duration::from_secs(3600);
     for want in [16_000_000_000_i64, 0] {
         let target = PlayTarget {
-            info_hash: "a".repeat(40),
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             release_size: want,
             ..Default::default()
         };
@@ -150,7 +147,10 @@ fn play_ticket_carries_the_release_size() {
     });
     let ticket = legacy_ticket(&tk.keys[0], &serde_json::to_vec(&old).expect("json"));
     let (_, got) = tk.open(&ticket, SystemTime::now()).expect("a ticket from before the size");
-    assert!(got.release_size == 0 && got.file_idx == Some(0), "a ticket from before the size: {got:?}");
+    assert!(
+        got.release_size == 0 && got.locator.file_idx() == Some(0),
+        "a ticket from before the size: {got:?}"
+    );
 }
 
 // Go reads a payload's keys case-insensitively and takes the last of a repeated one; a payload that spells every
@@ -181,8 +181,7 @@ fn play_ticket_payload_keys_open_whatever_their_spelling() {
         let ticket = legacy_ticket(&tk.keys[0], payload.as_bytes());
         let (config, target) =
             tk.open(&ticket, SystemTime::now()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(target.info_hash, hash, "{name}");
-        assert_eq!(target.file_idx, Some(4), "{name}");
+        assert_eq!(target.locator, crate::locator::SourceLocator::torrent(hash.clone(), Some(4)), "{name}");
         assert_eq!(config.debrid.len(), 1, "{name}");
     }
 }
@@ -200,8 +199,7 @@ fn play_ticket_carries_title_and_imdb_for_logging() {
     };
     let exp = SystemTime::now() + Duration::from_secs(3600);
     let target = PlayTarget {
-        info_hash: "a".repeat(40),
-        file_idx: Some(0),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
         title: "Movie.2024.2160p.BluRay.REMUX".to_owned(),
         imdb: "tt1234567".to_owned(),
         ..Default::default()
@@ -232,7 +230,10 @@ fn play_ticket_refuses_what_does_not_open() {
         debrid: vec![DebridAccount { service: DebridService::TorBox, token: "tb".to_owned() }],
         ..Default::default()
     };
-    let target = PlayTarget { info_hash: "a".repeat(40), ..Default::default() };
+    let target = PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+        ..Default::default()
+    };
     let exp = SystemTime::now() + Duration::from_secs(3600);
     let good = tk.mint(&config, &target, exp);
     let raw = b64url_decode(&good).expect("minted tickets are base64url");
@@ -267,7 +268,10 @@ fn play_ticket_opens_with_a_prior_key() {
             debrid: vec![DebridAccount { service: DebridService::TorBox, token: "tb".to_owned() }],
             ..Default::default()
         },
-        &PlayTarget { info_hash: "a".repeat(40), ..Default::default() },
+        &PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+            ..Default::default()
+        },
         SystemTime::now() + Duration::from_secs(3600),
     );
     if let Err(e) = ticket_keys(&other_keyring(VEC_PRIV_B64)).open(&ticket, SystemTime::now()) {
@@ -291,8 +295,7 @@ fn play_ticket_the_largest_config_fits() {
     let ticket = tk.mint(
         &Config { debrid: accounts, iid: test_iid(), epoch: MAX_CONFIG_EPOCH, ..Default::default() },
         &PlayTarget {
-            info_hash: "a".repeat(40),
-            file_idx: Some(9999),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(9999)),
             season: Some(99),
             episode: Some(999),
             release_size: 1 << 50,
@@ -372,7 +375,10 @@ async fn play_ticket_an_expired_ticket_is_gone() {
         decode_config(Some(&kr), &sealed_config(&kr, &format!("{TICKET_CFG}}}"))).unwrap_or_default();
     let expired = tk.mint(
         &config,
-        &PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() },
+        &PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+            ..Default::default()
+        },
         SystemTime::now() - Duration::from_secs(1),
     );
     let r = tk.open(&expired, SystemTime::now());
@@ -393,8 +399,7 @@ async fn play_ticket_a_viewers_episode_play_is_reported() {
     let config =
         decode_config(Some(&kr), &sealed_config(&kr, &format!("{TICKET_CFG}}}"))).unwrap_or_default();
     let episode = PlayTarget {
-        info_hash: "a".repeat(40),
-        file_idx: Some(0),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
         season: Some(1),
         episode: Some(3),
         imdb: "tt2309405".into(),
@@ -404,8 +409,7 @@ async fn play_ticket_a_viewers_episode_play_is_reported() {
     let movie = tk.mint(
         &config,
         &PlayTarget {
-            info_hash: "a".repeat(40),
-            file_idx: Some(0),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             imdb: "tt1234567".into(),
             ..Default::default()
         },
@@ -477,7 +481,10 @@ async fn play_ticket_no_config_key_keeps_the_legacy_url() {
             debrid: vec![DebridAccount { service: DebridService::TorBox, token: "tb".to_owned() }],
             ..Default::default()
         },
-        &PlayTarget { info_hash: "a".repeat(40), ..Default::default() },
+        &PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+            ..Default::default()
+        },
         SystemTime::now() + Duration::from_secs(3600),
     );
     let rr = get(&h, &format!("/p/{ticket}"), &[]).await;
@@ -519,8 +526,10 @@ async fn revoked_install_is_refused_everywhere() {
     forget_logged("install-revoked");
     let out = LogCapture::start();
     let h = with_keyring(|d| d.revocation = revocation(&[&test_iid()], 0, false));
-    let token =
-        encode_play_token(&PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() });
+    let token = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+        ..Default::default()
+    });
     let cases: Vec<(String, u16)> = vec![
         (format!("/{revoked}/stream/movie/tt7654321.json"), 400),
         (format!("/{revoked}/play/{token}"), 400),
@@ -651,7 +660,10 @@ async fn legacy_play_closes_at_legacy_play_until() {
     let kr = ticket_keyring();
     let token = format!(
         "/play/{}",
-        encode_play_token(&PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() })
+        encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+            ..Default::default()
+        })
     );
     // With a keyring only a sealed config is an install; without one the plaintext blob is.
     let sealed_path = format!("/{}{token}", sealed_config(&kr, &format!("{TICKET_CFG}}}")));
@@ -679,7 +691,10 @@ async fn legacy_play_is_logged_once_while_tickets_are_on() {
     let kr = ticket_keyring();
     let token = format!(
         "/play/{}",
-        encode_play_token(&PlayTarget { info_hash: "a".repeat(40), file_idx: Some(0), ..Default::default() })
+        encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+            ..Default::default()
+        })
     );
     let out = LogCapture::start();
     get(&new_handler(test_deps(|_| {})), &format!("/{}{token}", valid_blob()), &[]).await;

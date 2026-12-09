@@ -1828,14 +1828,14 @@ fn addon_prepared(hearth: &Hearth, stream: Value) -> Prepared {
             };
         }
     }
-    let url = if let Some(url) = stream["url"].as_str() {
-        if !url.starts_with("https://") || stream["behaviorHints"].get("proxyHeaders").is_some() {
+    let url = if stream["url"].is_string() {
+        let Some(url) = crate::read::direct_url(&stream) else {
             return unavailable_result(
                 "not_found",
                 "This direct source needs a transport Hearth cannot execute yet.",
             );
-        }
-        url.to_owned()
+        };
+        url
     } else if let Some(yt_id) = stream["ytId"].as_str() {
         if yt_id.len() != 11
             || !yt_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))

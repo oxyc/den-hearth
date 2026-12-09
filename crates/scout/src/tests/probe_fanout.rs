@@ -161,10 +161,19 @@ fn with_probe_empty_fields_do_not_erase() {
 // The file is the identity, not the request: the same release serves every user of this instance.
 #[test]
 fn probe_cache_key_identifies_the_file() {
-    let a = RawStream { info_hash: "h".into(), file_idx: Some(3), ..Default::default() };
-    let b = RawStream { info_hash: "h".into(), file_idx: Some(3), ..Default::default() };
+    let a = RawStream {
+        locator: crate::locator::SourceLocator::torrent("h".into(), Some(3)),
+        ..Default::default()
+    };
+    let b = RawStream {
+        locator: crate::locator::SourceLocator::torrent("h".into(), Some(3)),
+        ..Default::default()
+    };
     assert_eq!(probe_cache_key(&a, None), probe_cache_key(&b, None), "same file produced different keys");
-    let c = RawStream { info_hash: "h".into(), file_idx: Some(4), ..Default::default() };
+    let c = RawStream {
+        locator: crate::locator::SourceLocator::torrent("h".into(), Some(4)),
+        ..Default::default()
+    };
     assert_ne!(
         probe_cache_key(&a, None),
         probe_cache_key(&c, None),
@@ -203,7 +212,7 @@ fn hydrate_pack_only_sizes_never_opened_pack_loses_its_size_as_an_episodes() {
     const PACK_HINT: i64 = 68 << 30;
     let sid = sid_series(1, 3);
     let mut streams = [RawStream {
-        info_hash: "fauda-s1e3".into(),
+        locator: crate::locator::SourceLocator::torrent("fauda-s1e3".into(), None),
         title: "Fauda.S01.COMPLETE.1080p.NF.WEB-DL".into(),
         size_bytes: Some(PACK_HINT),
         ..Default::default()
@@ -230,7 +239,7 @@ fn hydrate_pack_only_sizes_never_opened_pack_loses_its_size_as_an_episodes() {
 fn hydrate_pack_only_sizes_a_plain_episode_file_is_left_alone() {
     let sid = sid_series(1, 3);
     let mut streams = [RawStream {
-        info_hash: "fauda-s1e3-plain".into(),
+        locator: crate::locator::SourceLocator::torrent("fauda-s1e3-plain".into(), None),
         title: "Fauda.S01E03.WEB-DL.1080p.mkv".into(),
         size_bytes: Some(1_136_580_921),
         ..Default::default()
@@ -255,7 +264,7 @@ fn hydrate_pack_only_sizes_a_plain_episode_file_is_left_alone() {
 #[test]
 fn hydrate_pack_only_sizes_movie_is_skipped() {
     let mut streams = [RawStream {
-        info_hash: "movie-hash".into(),
+        locator: crate::locator::SourceLocator::torrent("movie-hash".into(), None),
         title: "Some.Movie.2019.COMPLETE.1080p".into(),
         size_bytes: Some(18 << 30),
         ..Default::default()
@@ -296,7 +305,12 @@ async fn run_size_passes(
 }
 
 fn season_named(size: Option<i64>) -> RawStream {
-    RawStream { info_hash: H.into(), title: SEASON_TITLE.into(), size_bytes: size, ..Default::default() }
+    RawStream {
+        locator: crate::locator::SourceLocator::torrent(H.into(), None),
+        title: SEASON_TITLE.into(),
+        size_bytes: size,
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
@@ -409,7 +423,10 @@ async fn probe_top_opt_in() {
             Vec::new()
         });
     }));
-    let mut streams = vec![RawStream { info_hash: "abc".into(), ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("abc".into(), None),
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &held_on_torbox(&["abc"]));
     // Behind the response is where a probe would run; give it every chance to.
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -424,8 +441,13 @@ async fn probe_top_opt_in() {
 // Every already-cached fact is hydrated before ranking; this is local cache IO, not a debrid probe.
 #[tokio::test]
 async fn probe_top_caps_at_top_n() {
-    let mut streams: Vec<RawStream> =
-        (0..20).map(|_| RawStream { info_hash: "hash".into(), cached: true, ..Default::default() }).collect();
+    let mut streams: Vec<RawStream> = (0..20)
+        .map(|_| RawStream {
+            locator: crate::locator::SourceLocator::torrent("hash".into(), None),
+            cached: true,
+            ..Default::default()
+        })
+        .collect();
     let cache = seeded_cache(&streams, r#"{"audioLanguages":["sv"]}"#);
     // Pre-seed every entry so no resolve is attempted, then count how many were consulted.
     let h = new_handler(test_deps(move |d| {
@@ -442,7 +464,11 @@ async fn probe_top_caps_at_top_n() {
 // A cached probe must not cost a resolve — that is what makes the disk tier worth having across restarts.
 #[tokio::test]
 async fn probe_top_cache_hit_skips_resolve() {
-    let s = RawStream { info_hash: "cached-hash".into(), cached: true, ..Default::default() };
+    let s = RawStream {
+        locator: crate::locator::SourceLocator::torrent("cached-hash".into(), None),
+        cached: true,
+        ..Default::default()
+    };
     let cache = seeded_cache(std::slice::from_ref(&s), r#"{"audioLanguages":["it"],"videoCodec":"h264"}"#);
     let made = Arc::new(AtomicUsize::new(0));
     let counter = made.clone();
@@ -471,7 +497,11 @@ async fn hydrate_probe_facts_season_pack_size_corrects_to_the_episode() {
     const PACK_HINT: i64 = 68 << 30; // what "💾 68 GB" in the title parsed to
     const EPISODE_SIZE: i64 = 1_136_580_921; // what den-remux actually served
     let sid = sid_series(1, 3);
-    let s = RawStream { info_hash: "fauda-s1e3".into(), size_bytes: Some(PACK_HINT), ..Default::default() };
+    let s = RawStream {
+        locator: crate::locator::SourceLocator::torrent("fauda-s1e3".into(), None),
+        size_bytes: Some(PACK_HINT),
+        ..Default::default()
+    };
     let cache = Arc::new(MemoryCache::new(1 << 20));
     cache.put(&probe_cache_key(&s, Some(&sid)), &format!(r#"{{"sizeBytes":{EPISODE_SIZE}}}"#), PROBE_TTL);
     let h = new_handler(test_deps(move |d| d.cache = cache));
@@ -508,8 +538,11 @@ async fn hydrate_known_sizes_corrects_from_a_stores_file_list_with_no_probe() {
         RESOLVE_CACHE_TTL,
     );
     let sid = sid_series(1, 3);
-    let mut streams =
-        vec![RawStream { info_hash: H.into(), size_bytes: Some(PACK_HINT), ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent(H.into(), None),
+        size_bytes: Some(PACK_HINT),
+        ..Default::default()
+    }];
     let h = new_handler(test_deps(move |d| d.make_stores = torbox_stores("t", &cache)));
 
     h.hydrate_known_sizes(&Config::default(), &mut streams, Some(&sid));
@@ -538,7 +571,11 @@ async fn hydrate_known_sizes_does_not_replace_a_probed_size() {
     const STALE_STORE_SIZE: i64 = 10_000_000_000;
     let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(1 << 20));
     let sid = sid_series(1, 3);
-    let stream = RawStream { info_hash: H.into(), size_bytes: Some(INDEXER_SIZE), ..Default::default() };
+    let stream = RawStream {
+        locator: crate::locator::SourceLocator::torrent(H.into(), None),
+        size_bytes: Some(INDEXER_SIZE),
+        ..Default::default()
+    };
     cache.put(&probe_cache_key(&stream, Some(&sid)), &format!(r#"{{"sizeBytes":{PROBED_SIZE}}}"#), PROBE_TTL);
     cache.put(
         &resolve_key("t", H),
@@ -577,8 +614,11 @@ async fn hydrate_known_sizes_does_not_replace_a_probed_size() {
 async fn hydrate_known_sizes_movies_are_skipped() {
     let resolves = Arc::new(AtomicUsize::new(0));
     let counter = resolves.clone();
-    let mut streams =
-        vec![RawStream { info_hash: H.into(), size_bytes: Some(18 << 30), ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent(H.into(), None),
+        size_bytes: Some(18 << 30),
+        ..Default::default()
+    }];
     let h = new_handler(test_deps(move |d| {
         d.make_stores = Arc::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -607,7 +647,11 @@ async fn hydrate_known_sizes_movies_are_skipped() {
 async fn hydrate_probe_facts_movie_gets_no_pack_size() {
     const SIZE: i64 = 18 << 30;
     let sid = sid_movie();
-    let s = RawStream { info_hash: "movie-hash".into(), size_bytes: Some(SIZE), ..Default::default() };
+    let s = RawStream {
+        locator: crate::locator::SourceLocator::torrent("movie-hash".into(), None),
+        size_bytes: Some(SIZE),
+        ..Default::default()
+    };
     let cache = Arc::new(MemoryCache::new(1 << 20));
     cache.put(&probe_cache_key(&s, Some(&sid)), &format!(r#"{{"sizeBytes":{SIZE}}}"#), PROBE_TTL);
     let h = new_handler(test_deps(move |d| d.cache = cache));
@@ -640,8 +684,11 @@ async fn probe_top_uncached_is_never_probed() {
             }
         })) as Box<dyn Store>]
     });
-    let mut streams =
-        vec![RawStream { info_hash: "uncached-hash".into(), cached: false, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("uncached-hash".into(), None),
+        cached: false,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &CacheTruth::default());
 
     assert!(streams[0].probe.is_none(), "an uncached release was probed: {:?}", streams[0].probe);
@@ -670,7 +717,11 @@ async fn probe_top_cached_probes_behind_the_response() {
             }
         })) as Box<dyn Store>]
     });
-    let mut streams = vec![RawStream { info_hash: "held-hash".into(), cached: true, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("held-hash".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &held_on_torbox(&["held-hash"]));
 
     // Returned WITHOUT the probe: that is the whole point — the viewer gets the list now.
@@ -700,7 +751,11 @@ async fn probe_behind_logs_a_failed_resolve() {
             }))
         })) as Box<dyn Store>]
     });
-    let mut streams = vec![RawStream { info_hash: "held-hash".into(), cached: true, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("held-hash".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &held_on_torbox(&["held-hash"]));
 
     wait_for(|| out.text().contains("probe could not resolve a release"), "no failed-resolve line logged")
@@ -725,13 +780,21 @@ async fn probe_behind_panic_does_not_kill_the_process() {
             }
         })) as Box<dyn Store>]
     });
-    let mut streams = vec![RawStream { info_hash: "panic-hash".into(), cached: true, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("panic-hash".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &held_on_torbox(&["panic-hash"]));
 
     wait_for(|| probed.load(Ordering::SeqCst) > 0, "the background probe never ran").await;
     // The handler is still usable afterwards — a dead process would never get here, but a poisoned singleflight or
     // a half-released pool would show up as this second call hanging or panicking.
-    let mut other = vec![RawStream { info_hash: "other".into(), cached: true, ..Default::default() }];
+    let mut other = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("other".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut other, None, &held_on_torbox(&["other"]));
 }
 
@@ -745,7 +808,11 @@ async fn probe_behind_panic_building_the_store_pool() {
         counter.fetch_add(1, Ordering::SeqCst);
         panic!("store construction failed")
     });
-    let mut streams = vec![RawStream { info_hash: "pool-hash".into(), cached: true, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("pool-hash".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &held_on_torbox(&["pool-hash"]));
 
     wait_for(|| built.load(Ordering::SeqCst) > 0, "the background probe never ran").await;
@@ -781,7 +848,11 @@ async fn probe_top_resolves_only_against_a_holding_store() {
         known: HashMap::from([("pm-only".to_owned(), true)]),
         ..Default::default()
     };
-    let mut streams = vec![RawStream { info_hash: "pm-only".into(), cached: true, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("pm-only".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &truth);
 
     wait_for(|| !asked.lock().expect("the lock").is_empty(), "the background probe never ran").await;
@@ -809,7 +880,11 @@ async fn probe_top_marks_its_target_no_add() {
             Ok(String::new())
         })) as Box<dyn Store>]
     });
-    let mut streams = vec![RawStream { info_hash: "held-hash".into(), cached: true, ..Default::default() }];
+    let mut streams = vec![RawStream {
+        locator: crate::locator::SourceLocator::torrent("held-hash".into(), None),
+        cached: true,
+        ..Default::default()
+    }];
     h.probe_top(&Config::default(), &mut streams, None, &held_on_torbox(&["held-hash"]));
 
     wait_for(|| !seen.lock().expect("the lock").is_empty(), "the background probe never ran").await;
@@ -855,11 +930,10 @@ mod size_recovery {
 
     fn release(hash: &str, title: &str, size: Option<i64>) -> RawStream {
         RawStream {
-            info_hash: hash.into(),
+            locator: crate::locator::SourceLocator::torrent(hash.into(), Some(2)),
             title: title.into(),
             size_bytes: size,
             seeders: Some(10),
-            file_idx: Some(2),
             ..Default::default()
         }
     }

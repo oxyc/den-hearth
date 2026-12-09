@@ -34,9 +34,9 @@ fn parse_stremio_streams() {
     // url-only + garbage dropped
     assert_eq!(seeds.len(), 2, "want 2 seeds, got {}: {seeds:?}", seeds.len());
     assert!(
-        seeds[0].info_hash == "aabbccddeeff00112233445566778899aabbccdd"
+        seeds[0].locator.info_hash() == Some("aabbccddeeff00112233445566778899aabbccdd")
             && seeds[0].seeders.unwrap_or(0) == 142
-            && seeds[0].file_idx.is_some(),
+            && seeds[0].locator.file_idx().is_some(),
         "seed0: {:?}",
         seeds[0]
     );
@@ -271,7 +271,7 @@ async fn scrape_all() {
     let ok = FakeScraper {
         name: "torrentio",
         answer: FakeAnswer::Streams(vec![RawStream {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
             title: "first".into(),
             seeders: Some(10),
             ..Default::default()
@@ -282,7 +282,10 @@ async fn scrape_all() {
     let scrapers: Vec<Arc<dyn Scraper>> = vec![Arc::new(ok), Arc::new(boom), Arc::new(hang)];
     let (out, any_ok, complete) =
         crate::scrape::scrape_all(&scrapers, &ScrapeQuery::default(), Duration::from_millis(30)).await;
-    assert!(out.len() == 1 && out[0].info_hash == "a".repeat(40), "scrapeAll gather-what-responded: {out:?}");
+    assert!(
+        out.len() == 1 && out[0].locator.dedupe_key() == "a".repeat(40),
+        "scrapeAll gather-what-responded: {out:?}"
+    );
     // A partial NON-EMPTY answer is still worth serving and worth caching — whatever came back is real.
     // Marking it non-authoritative put the full scrape and a fresh debrid fan-out on every request while
     // one indexer was flaky, which is a worse answer than the slightly short list it was protecting
@@ -295,7 +298,7 @@ async fn scrape_all() {
     let answered_ok = FakeScraper {
         name: "torrentio",
         answer: FakeAnswer::Streams(vec![RawStream {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
             title: "first".into(),
             seeders: Some(10),
             ..Default::default()
@@ -317,7 +320,7 @@ async fn scrape_all() {
     let a = FakeScraper {
         name: "torrentio",
         answer: FakeAnswer::Streams(vec![RawStream {
-            info_hash: "h".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("h".repeat(40), None),
             title: "first".into(),
             seeders: Some(10),
             ..Default::default()
@@ -326,10 +329,9 @@ async fn scrape_all() {
     let b = FakeScraper {
         name: "comet",
         answer: FakeAnswer::Streams(vec![RawStream {
-            info_hash: "h".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("h".repeat(40), Some(3)),
             title: "second".into(),
             seeders: Some(99),
-            file_idx: Some(3),
             size_bytes: Some(500),
             ..Default::default()
         }]),
@@ -341,7 +343,7 @@ async fn scrape_all() {
         merged.len() == 1
             && merged[0].title == "first"
             && merged[0].seeders.unwrap_or(0) == 99
-            && merged[0].file_idx.is_some()
+            && merged[0].locator.file_idx().is_some()
             && merged[0].size_bytes.is_some(),
         "dedupe merge: {:?}",
         merged.first()
@@ -491,7 +493,10 @@ mod beyond_the_go_suite {
             async fn scrape(&self, _q: &ScrapeQuery) -> Result<Vec<RawStream>, DoError> {
                 match self.1 {
                     Some(err) => Err(err()),
-                    None => Ok(vec![RawStream { info_hash: "a".repeat(40), ..Default::default() }]),
+                    None => Ok(vec![RawStream {
+                        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+                        ..Default::default()
+                    }]),
                 }
             }
         }
@@ -546,7 +551,10 @@ mod beyond_the_go_suite {
                 Indexer("comet".into())
             }
             async fn scrape(&self, _q: &ScrapeQuery) -> Result<Vec<RawStream>, DoError> {
-                Ok(vec![RawStream { info_hash: "a".repeat(40), ..Default::default() }])
+                Ok(vec![RawStream {
+                    locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
+                    ..Default::default()
+                }])
             }
         }
 
@@ -610,7 +618,10 @@ mod beyond_the_go_suite {
                 Indexer("comet".into())
             }
             async fn scrape(&self, _q: &ScrapeQuery) -> Result<Vec<RawStream>, DoError> {
-                Ok(vec![RawStream { info_hash: "b".repeat(40), ..Default::default() }])
+                Ok(vec![RawStream {
+                    locator: crate::locator::SourceLocator::torrent("b".repeat(40), None),
+                    ..Default::default()
+                }])
             }
         }
 
@@ -696,10 +707,9 @@ mod beyond_the_go_suite {
         .await;
         assert!(ok && complete && out.len() == 1, "{out:?}");
         assert!(
-            out[0].info_hash == hash
+            out[0].locator == crate::locator::SourceLocator::torrent(hash.clone(), None)
                 && out[0].size_bytes == Some(1234)
                 && out[0].seeders == Some(5)
-                && out[0].file_idx.is_none()
         );
         let (out, ok, complete) = scrape_all_cached(
             &one,
@@ -718,12 +728,15 @@ mod beyond_the_go_suite {
             raw.contains(r#""InfoHash":""#) && raw.contains(r#""Probe":null"#),
             "not Go's spelling: {raw}"
         );
-        assert_eq!(kept_answer(Some(&*cache), &sc, &movie("tt3")).expect("read back")[0].info_hash, hash);
+        assert_eq!(
+            kept_answer(Some(&*cache), &sc, &movie("tt3")).expect("read back")[0].locator.dedupe_key(),
+            hash
+        );
     }
 
     fn out_streams(hash: &str) -> Vec<RawStream> {
         vec![RawStream {
-            info_hash: hash.into(),
+            locator: crate::locator::SourceLocator::torrent(hash.into(), None),
             title: "T".into(),
             size_bytes: Some(7),
             ..Default::default()
@@ -870,7 +883,7 @@ mod beyond_the_go_suite {
             r#"{{"streams":[{{"infoHash":"{h}","fileIdx":-1}},{{"infoHash":"{}"}}]}}"#,
             "g".repeat(39)
         ));
-        assert!(got.len() == 1 && got[0].file_idx.is_none(), "{got:?}");
+        assert!(got.len() == 1 && got[0].locator.file_idx().is_none(), "{got:?}");
         // streams of the wrong type, a body that is not an object, and invalid JSON all read as nothing
         for body in [r#"{"streams":{}}"#, r#"[1]"#, r#"{"streams":[1"#, r#"{"streams":null}"#, ""] {
             assert!(parse(body.to_owned()).is_empty(), "{body}");
@@ -885,13 +898,18 @@ mod beyond_the_go_suite {
         assert_eq!(crate::scrape::parse_seeders("ſeeders: 12"), Some(12));
     }
 
-    // A playback link that does not parse as a URL names no hash, and the hash must be a whole path segment.
+    // A playback link that does not parse as a URL names no hash, and the hash must be a whole path segment. The
+    // torrents a debrid config plays such a link as, once each release is claimed by its resolver.
     #[test]
     fn a_hash_is_read_from_the_path_of_a_link_go_would_parse() {
         let h = "d".repeat(40);
+        let config = config_with(&[], &["https://own.example/cfg"]);
         let from = |url: String| {
             let body = format!(r#"{{"streams":[{{"url":"{url}","title":"Movie 1080p"}}]}}"#);
-            parse_stremio_streams(body.as_bytes(), "own").into_iter().map(|s| s.info_hash).collect::<Vec<_>>()
+            crate::resolver::claim(&config, parse_stremio_streams(body.as_bytes(), "own"))
+                .into_iter()
+                .filter_map(|s| s.locator.info_hash().map(str::to_owned))
+                .collect::<Vec<_>>()
         };
         assert_eq!(from(format!("https://x.example/resolve/{h}/f.mkv")), vec![h.clone()]);
         assert_eq!(from(format!("/playback/{h}")), vec![h.clone()]);

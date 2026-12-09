@@ -1144,6 +1144,16 @@ fn source_family(stream: &Value) -> Option<&'static str> {
     .find_map(|(key, family)| stream.get(key).is_some_and(|value| !value.is_null()).then_some(family))
 }
 
+/// A stream's `url` as a link a player can be handed, under the rule Scout's scrape applies to the same field
+/// (`SourceLocator::direct_url`), or `None`.
+pub(crate) fn direct_url(stream: &Value) -> Option<String> {
+    let url = stream["url"].as_str()?;
+    let proxy_headers = stream["behaviorHints"].get("proxyHeaders").is_some_and(|v| !v.is_null());
+    let not_web_ready = stream["behaviorHints"]["notWebReady"] == Value::Bool(true);
+    den_scout::locator::SourceLocator::direct_url(url, proxy_headers, not_web_ready)
+        .and_then(|locator| locator.direct().map(str::to_owned))
+}
+
 fn source_executable(stream: &Value, dispatch: Option<Dispatch<'_>>) -> bool {
     match source_family(stream) {
         Some("denSource") => dispatch.is_some_and(|dispatch| {
@@ -1155,11 +1165,7 @@ fn source_executable(stream: &Value, dispatch: Option<Dispatch<'_>>) -> bool {
                         .is_some()
                 })
         }),
-        Some("url") => {
-            dispatch.is_none_or(|dispatch| dispatch.enabled)
-                && stream["url"].as_str().is_some_and(|url| url.starts_with("https://"))
-                && stream["behaviorHints"].get("proxyHeaders").is_none()
-        }
+        Some("url") => dispatch.is_none_or(|dispatch| dispatch.enabled) && direct_url(stream).is_some(),
         Some("ytId") => {
             dispatch.is_some_and(|dispatch| dispatch.enabled && dispatch.youtube)
                 && stream["ytId"].as_str().is_some_and(|id| {

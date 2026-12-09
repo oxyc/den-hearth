@@ -57,7 +57,7 @@ async fn drive() -> String {
     let sid = StreamId { kind: "series".into(), imdb: IMDB.into(), season: 77, episode: 88, has_ep: true };
     let release = |title: &str, hash: &str| RawStream {
         title: title.into(),
-        info_hash: hash.into(),
+        locator: crate::locator::SourceLocator::torrent(hash.into(), None),
         size_bytes: Some(4 << 30),
         cached: true,
         ..Default::default()
@@ -111,8 +111,7 @@ async fn drive() -> String {
         "/{}/play/{}?probe=1",
         valid_blob(),
         encode_play_token(&PlayTarget {
-            info_hash: HASH.to_owned(),
-            file_idx: Some(87),
+            locator: crate::locator::SourceLocator::torrent(HASH.to_owned(), Some(87)),
             season: Some(77),
             episode: Some(88),
             title: TITLE.to_owned(),

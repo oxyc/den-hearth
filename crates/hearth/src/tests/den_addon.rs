@@ -2346,7 +2346,10 @@ fn ticket(ring: &den_seal::Keyring, info: &str, iid: &str, exp: std::time::Syste
         iid: iid.into(),
         ..Default::default()
     };
-    let target = den_scout::play::PlayTarget { info_hash: "a".repeat(40), ..Default::default() };
+    let target = den_scout::play::PlayTarget {
+        locator: den_scout::locator::SourceLocator::torrent("a".repeat(40), None),
+        ..Default::default()
+    };
     den_scout::ticket::TicketKeys::with_info(Some(ring), info).unwrap().mint(&config, &target, exp)
 }
 

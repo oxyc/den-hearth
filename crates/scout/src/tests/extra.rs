@@ -56,10 +56,14 @@ fn release_years_and_mismatch() {
 fn rank_drops_year_mistag() {
     let streams = [
         rs("Steven Spielberg el rey midas de Hollywood (2024) [HDTV 1080p]", |s| {
-            s.info_hash = "a".repeat(40)
+            s.locator = crate::locator::SourceLocator::torrent("a".repeat(40), None)
         }),
-        rs("El día de la Revelación (Spielberg's 2026) HdTScr Lat", |s| s.info_hash = "b".repeat(40)),
-        rs("Disclosure Day (2026) CinemaCity", |s| s.info_hash = "c".repeat(40)),
+        rs("El día de la Revelación (Spielberg's 2026) HdTScr Lat", |s| {
+            s.locator = crate::locator::SourceLocator::torrent("b".repeat(40), None)
+        }),
+        rs("Disclosure Day (2026) CinemaCity", |s| {
+            s.locator = crate::locator::SourceLocator::torrent("c".repeat(40), None)
+        }),
     ];
     let out = rank_streams(
         &streams,
@@ -312,13 +316,17 @@ async fn cinemeta_meta_keeps_configured_providers_apart() {
 fn rank_drops_yearless_junk() {
     let streams = [
         // no year, no overlap → drop
-        rs("B-Bead.mp4", |s| s.info_hash = "a".repeat(40)),
+        rs("B-Bead.mp4", |s| s.locator = crate::locator::SourceLocator::torrent("a".repeat(40), None)),
         // no year, no overlap → drop
-        rs("Random Junk File", |s| s.info_hash = "b".repeat(40)),
+        rs("Random Junk File", |s| s.locator = crate::locator::SourceLocator::torrent("b".repeat(40), None)),
         // no year, shares "backrooms" → keep (foreign-lang)
-        rs("Los Backrooms HDTV Lat", |s| s.info_hash = "c".repeat(40)),
+        rs("Los Backrooms HDTV Lat", |s| {
+            s.locator = crate::locator::SourceLocator::torrent("c".repeat(40), None)
+        }),
         // has matching year → keep
-        rs("Backrooms.2026.1080p.WEB.h265", |s| s.info_hash = "d".repeat(40)),
+        rs("Backrooms.2026.1080p.WEB.h265", |s| {
+            s.locator = crate::locator::SourceLocator::torrent("d".repeat(40), None)
+        }),
     ];
     let out = rank_streams(
         &streams,
@@ -485,17 +493,17 @@ fn season_absolute_numbering_no_resolution_match() {
 fn rank_min_seeders_keeps_unknown() {
     let streams = [
         // seeders unknown
-        rs("Movie 1080p WEB", |s| s.info_hash = "a".repeat(40)),
+        rs("Movie 1080p WEB", |s| s.locator = crate::locator::SourceLocator::torrent("a".repeat(40), None)),
         // known, below threshold
         rs("Movie 720p WEB", |s| {
-            s.info_hash = "b".repeat(40);
+            s.locator = crate::locator::SourceLocator::torrent("b".repeat(40), None);
             s.seeders = intp(1);
         }),
     ];
     let out =
         rank_streams(&streams, RankFilters { min_seeders: intp(5), result_cap: 10, ..Default::default() });
     assert!(
-        out.len() == 1 && out[0].info_hash == "a".repeat(40),
+        out.len() == 1 && out[0].locator.info_hash() == Some("a".repeat(40).as_str()),
         "minSeeders should keep unknown-seeder streams and drop known-below-threshold: {out:?}"
     );
 }
@@ -515,10 +523,9 @@ async fn series_stream_and_forwarded_origin() {
             vec![fake_scraper("torrentio", || {
                 Box::pin(async {
                     Ok(vec![RawStream {
-                        info_hash: "a".repeat(40),
+                        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(4)),
                         title: "Show 1080p WEB-DL".into(),
                         size_bytes: Some(3 * (1 << 30)),
-                        file_idx: Some(4),
                         ..Default::default()
                     }])
                 })

@@ -118,8 +118,7 @@ fn play_path() -> String {
         "/{}/play/{}",
         valid_blob(),
         encode_play_token(&PlayTarget {
-            info_hash: PACK.to_owned(),
-            file_idx: Some(1),
+            locator: crate::locator::SourceLocator::torrent(PACK.to_owned(), Some(1)),
             season: Some(1),
             episode: Some(2),
             title: "Show.S01.1080p.WEB-DL".to_owned(),
@@ -196,7 +195,7 @@ async fn play_after(before: Before, lead: Lead) -> Played {
             vec![fake_scraper("torrentio", || {
                 Box::pin(async {
                     Ok(vec![RawStream {
-                        info_hash: PACK.to_owned(),
+                        locator: crate::locator::SourceLocator::torrent(PACK.to_owned(), None),
                         title: "Show.S01.1080p.WEB-DL".to_owned(),
                         seeders: Some(10),
                         ..RawStream::default()

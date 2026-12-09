@@ -204,13 +204,13 @@ async fn availability_cached_only_filters_before_its_first_cache_check() {
     let held = "f".repeat(40);
     let mut streams: Vec<RawStream> = (0..120)
         .map(|i| RawStream {
-            info_hash: format!("{:040x}", i + 1),
+            locator: crate::locator::SourceLocator::torrent(format!("{:040x}", i + 1), None),
             title: "CAM release".to_owned(),
             ..RawStream::default()
         })
         .collect();
     streams.push(RawStream {
-        info_hash: held.clone(),
+        locator: crate::locator::SourceLocator::torrent(held.clone(), None),
         title: "Movie.2026.1080p.WEB-DL".to_owned(),
         ..RawStream::default()
     });
@@ -419,7 +419,7 @@ async fn availability_the_scoped_config() {
         "the scoped config should read the full config's verdict"
     );
     let token = crate::play::encode_play_token(&crate::play::PlayTarget {
-        info_hash: "a".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
         ..crate::play::PlayTarget::default()
     });
     for path in [

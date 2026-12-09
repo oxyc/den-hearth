@@ -45,8 +45,8 @@ impl Inner {
         let Some(sid) = sid.filter(|sid| sid.has_ep) else { return known };
         let mut pool: Option<StorePool> = None;
         for (i, s) in streams.iter_mut().enumerate() {
-            if s.info_hash.is_empty()
-                || s.pack_size_bytes.is_some()
+            let Some(info_hash) = s.locator.info_hash().map(str::to_owned) else { continue };
+            if s.pack_size_bytes.is_some()
                 || s.probe.as_ref().is_some_and(|p| p.size_bytes > 0)
                 || s.size_only_probe
             {
@@ -56,8 +56,8 @@ impl Inner {
             }
             let pool = pool.get_or_insert_with(|| StorePool { stores: (self.deps.make_stores)(config) });
             let target = ResolveTarget {
-                info_hash: s.info_hash.clone(),
-                file_idx: s.file_idx,
+                info_hash,
+                file_idx: s.locator.file_idx(),
                 season: Some(sid.season),
                 episode: Some(sid.episode),
                 ..Default::default()
@@ -95,12 +95,12 @@ impl Inner {
         };
         for (i, s) in streams.iter().enumerate() {
             if !frontier.contains(&i) {
-                if s.cached && !s.probe_settled() {
+                if s.cached && s.locator.direct().is_none() && !s.probe_settled() {
                     metrics().torbox_avoid("probe_frontier");
                 }
                 continue;
             }
-            if !s.probe_settled() && s.cached && !s.info_hash.is_empty() {
+            if !s.probe_settled() && s.cached && s.locator.info_hash().is_some() {
                 metrics().probe_cache_miss.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -377,9 +377,18 @@ impl Inner {
     ) -> Resp {
         let start = Instant::now();
         let rid = rid(req);
+        let info_hash = match (Resolver::for_locator(config, &target.locator), &target.locator) {
+            (Some(Resolver::PassThrough), SourceLocator::DirectUrl { url, .. }) => {
+                let resp = play_pass_through(req, url);
+                self.report_viewer_play(req, target, &resp);
+                return resp;
+            }
+            (Some(Resolver::Debrid), SourceLocator::InfoHash { hash, .. }) => hash.clone(),
+            _ => return error(StatusCode::NOT_FOUND, "no_resolver"),
+        };
         let rt = ResolveTarget {
-            info_hash: target.info_hash.clone(),
-            file_idx: target.file_idx,
+            info_hash,
+            file_idx: target.locator.file_idx(),
             season: target.season,
             episode: target.episode,
             release_size: target.release_size,
@@ -392,7 +401,7 @@ impl Inner {
         let trace = crate::calltrace::new_trace();
         let mut resp = crate::calltrace::scope(
             Some(trace.clone()),
-            self.answer_play(req, config, target, rt.clone(), rid.clone(), start, phases),
+            self.answer_play(req, config, rt.clone(), rid.clone(), start, phases),
         )
         .await;
         push_phase(phases, &crate::calltrace::timings(&trace));
@@ -404,19 +413,24 @@ impl Inner {
         mark_debrid_health(&mut resp, config, self.deps.runtime.torbox.health.state());
         let route = if query_is(req, "probe", "1") { "probe" } else { "play" };
         crate::releaselog::observe(&rt, &rid, route, start.elapsed(), phases, &resp);
-        // A viewer's player now reads this episode straight from the debrid, past this service; the redirect is
-        // the only sign of it there is. A probe, a prefetch and a service's own read play nothing. A legacy
-        // `/<config>/play` token names no title, so only a ticket's play is reported.
-        let viewer =
-            route == "play" && !rt.prefetch && !req.headers().contains_key(den_http::X_DEN_SERVICE_READ);
-        if viewer && !rt.imdb.is_empty() && resp.status().is_redirection() {
-            if let (Some(season), Some(episode)) = (rt.season, rt.episode) {
+        self.report_viewer_play(req, target, &resp);
+        resp
+    }
+
+    /// A viewer's player now reads this episode straight from the debrid or the source, past this service; the
+    /// redirect is the only sign of it there is. A probe, a prefetch and a service's own read play nothing. A legacy
+    /// `/<config>/play` token names no title, so only a ticket's play is reported.
+    fn report_viewer_play(&self, req: &Request<Bytes>, target: &PlayTarget, resp: &Resp) {
+        let viewer = !query_is(req, "probe", "1")
+            && !query_is(req, "prefetch", "1")
+            && !req.headers().contains_key(den_http::X_DEN_SERVICE_READ);
+        if viewer && !target.imdb.is_empty() && resp.status().is_redirection() {
+            if let (Some(season), Some(episode)) = (target.season, target.episode) {
                 if let (Ok(season), Ok(episode)) = (u32::try_from(season), u32::try_from(episode)) {
-                    self.deps.runtime.played(&rt.imdb, season, episode);
+                    self.deps.runtime.played(&target.imdb, season, episode);
                 }
             }
         }
-        resp
     }
 
     /// `resolve_play`'s answer for `rt`, before it is logged as the release's state.
@@ -425,7 +439,6 @@ impl Inner {
         self: &Arc<Self>,
         req: &Request<Bytes>,
         config: &Config,
-        target: &PlayTarget,
         rt: ResolveTarget,
         rid: String,
         start: Instant,
@@ -464,7 +477,7 @@ impl Inner {
             // per store, and stacking a second division on top is how an earlier fix left every store a budget
             // too short to answer in. Left alone deliberately; revisit if a real account is seen hitting it.
             let probe_deadline = Self::deadline_in(status_budget);
-            return self.handle_probe(config, &pool, &target.info_hash, &rt, &rid, probe_deadline).await;
+            return self.handle_probe(config, &pool, &rt.info_hash, &rt, &rid, probe_deadline).await;
         }
 
         // A link minted in the last few minutes for this same file is served as it is: no status read, no
@@ -746,9 +759,9 @@ impl Inner {
         if config.debrid.len() > 1 {
             let check_deadline = Self::deadline_in(status_budget).min(resolve_deadline);
             if let Ok((play_truth, _)) =
-                timeout_at(check_deadline, pool.cache_check(std::slice::from_ref(&target.info_hash))).await
+                timeout_at(check_deadline, pool.cache_check(std::slice::from_ref(&rt.info_hash))).await
             {
-                preferred.extend(play_truth.held_by(&target.info_hash));
+                preferred.extend(play_truth.held_by(&rt.info_hash));
             }
         }
         let resolve_start = Instant::now();
@@ -1312,9 +1325,13 @@ impl Inner {
     ) -> Resp {
         let start = Instant::now();
         let rid = rid(req);
+        // Only a debrid fetch can be cancelled; a direct link was never queued anywhere.
+        let SourceLocator::InfoHash { hash: info_hash, file_idx } = &target.locator else {
+            return error(StatusCode::NOT_FOUND, "not_queued");
+        };
         let rt = ResolveTarget {
-            info_hash: target.info_hash.clone(),
-            file_idx: target.file_idx,
+            info_hash: info_hash.clone(),
+            file_idx: *file_idx,
             season: target.season,
             episode: target.episode,
             title: target.title.clone(),
@@ -1326,7 +1343,7 @@ impl Inner {
         let stores = (self.deps.make_stores)(config);
         let mut saw_canceller = false;
         for st in &stores {
-            let answered = match timeout_at(deadline, st.cancel(&target.info_hash, reannounce)).await {
+            let answered = match timeout_at(deadline, st.cancel(info_hash, reannounce)).await {
                 Ok(None) => continue,
                 Ok(Some(answer)) => answer,
                 Err(_) => Err(StoreError::Cancelled),
@@ -1413,6 +1430,15 @@ fn push_phase(phases: &mut String, entry: &str) {
         phases.push_str(", ");
     }
     phases.push_str(entry);
+}
+
+/// The pass-through resolver's answer: the source's own link, with nothing to check or fetch first. A probe asks
+/// whether a play would start now, which for a direct link it always would.
+fn play_pass_through(req: &Request<Bytes>, url: &str) -> Resp {
+    if query_is(req, "probe", "1") {
+        return json_response(StatusCode::OK, &json!({"state": "ready"}));
+    }
+    write_play_redirect(url)
 }
 
 pub(super) fn write_play_redirect(link: &str) -> Resp {

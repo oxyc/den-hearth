@@ -23,8 +23,7 @@ fn probe(hash: &str, episode: i64, title: &str) -> String {
         "/{}/play/{}?probe=1",
         valid_blob(),
         encode_play_token(&PlayTarget {
-            info_hash: hash.to_owned(),
-            file_idx: Some(episode - 1),
+            locator: crate::locator::SourceLocator::torrent(hash.to_owned(), Some(episode - 1)),
             season: Some(2),
             episode: Some(episode),
             title: title.to_owned(),

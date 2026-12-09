@@ -236,10 +236,14 @@ async fn make_scrapers_asks_household_sources_through_the_guarded_client() {
     assert_eq!(name, "own source mf.example", "name = {name:?}");
 }
 
-// An addon configured with a debrid account links to its own resolver rather than naming the torrent; the
-// hash in that link is what scout checks its own debrid for.
+// An addon configured with a debrid account links to its own resolver rather than naming the torrent; with a debrid
+// account of our own, the hash in that link is what scout checks that debrid for. A link naming no hash stays the
+// direct source it is.
 #[test]
 fn parse_stremio_streams_reads_the_hash_out_of_a_playback_link() {
+    use crate::config::{Config, DebridAccount, DebridService};
+    use crate::locator::SourceLocator;
+
     let h1 = "a".repeat(40);
     let h2 = "B".repeat(40);
     let h3 = "c".repeat(40);
@@ -253,10 +257,24 @@ fn parse_stremio_streams_reads_the_hash_out_of_a_playback_link() {
 {{"name":"field wins","infoHash":"{h3}","url":"https://x.example/playback/{h1}"}}
 ]}}"#
     );
-    let seeds = parse_stremio_streams(body.as_bytes(), "own");
-    let got: Vec<String> = seeds.iter().map(|s| s.info_hash.clone()).collect();
-    let want = [h1.clone(), h2.to_lowercase(), h3.clone(), h3.clone()];
-    assert_eq!(got.join(" "), want.join(" "), "hashes = {got:?}, want {want:?}");
+    let config = Config {
+        debrid: vec![DebridAccount { service: DebridService::TorBox, token: "t".into() }],
+        ..Default::default()
+    };
+    let seeds = crate::resolver::claim(&config, parse_stremio_streams(body.as_bytes(), "own"));
+    let got: Vec<&str> = seeds.iter().map(|s| s.locator.dedupe_key()).collect();
+    // The two links that name no hash are kept as the direct sources they are; the last stream is the same torrent
+    // as the third, merged into it.
+    let play_link = format!("https://x.example/play?h={h1}");
+    let want = [
+        h1.as_str(),
+        &h2.to_lowercase(),
+        h3.as_str(),
+        "https://x.example/playback/short",
+        play_link.as_str(),
+    ];
+    assert_eq!(got, want, "locators = {got:?}, want {want:?}");
+    assert!(matches!(seeds[3].locator, SourceLocator::DirectUrl { .. }), "{:?}", seeds[3]);
 }
 
 #[tokio::test]

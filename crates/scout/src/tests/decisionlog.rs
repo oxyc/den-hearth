@@ -91,7 +91,7 @@ fn top_drop_reasons_ranks_by_count() {
 fn format_pick_labels_a_release() {
     let s = RawStream {
         title: "Movie.2024.2160p.BluRay.REMUX".to_owned(),
-        info_hash: "a".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
         size_bytes: Some(42 * GIB),
         cached: true,
         ..Default::default()
@@ -105,7 +105,7 @@ fn format_pick_labels_a_release() {
     // A release name longer than the cap is cut, never left to grow the log line without bound.
     let long = RawStream {
         title: "x".repeat(MAX_LOGGED_TITLE + 50),
-        info_hash: "b".repeat(40),
+        locator: crate::locator::SourceLocator::torrent("b".repeat(40), None),
         ..Default::default()
     };
     let got = format_pick(&long);

@@ -8,7 +8,9 @@ pub(super) fn managed_candidates<'a>(
     config_blob: &str,
     sid: &StreamId,
 ) -> Result<Vec<&'a RawStream>, ManagedHlsError> {
-    let mut candidates: Vec<&RawStream> = list.ranked.iter().collect();
+    // Managed HLS is a TorBox rendition of a torrent; a direct link is not one TorBox can make.
+    let mut candidates: Vec<&RawStream> =
+        list.ranked.iter().filter(|s| s.locator.direct().is_none()).collect();
     if let Some(wanted) = request.source_option_id.as_deref() {
         candidates.retain(|candidate| source_option_id(config_blob, sid, candidate) == wanted);
     }
@@ -660,6 +662,7 @@ impl Inner {
         let late = scraped.late;
         let answered_early = late.is_some();
         let (mut seeds, scrape_ok, scrape_complete) = (scraped.seeds, scraped.any_ok, scraped.complete);
+        // Restored before the claim, which drops a restored torrent no configured resolver can play.
         let restored = crate::continuity::restore(&*self.deps.cache, config, sid, &mut seeds);
         if restored > 0 {
             log_limited(
@@ -670,6 +673,7 @@ impl Inner {
                 ),
             );
         }
+        let mut seeds = crate::resolver::claim(config, seeds);
         let mut sources = scraped.sources;
         sources.extend(quarantined_reports(config));
         let cov = Coverage { complete: scrape_complete, sources };
@@ -725,7 +729,12 @@ impl Inner {
         let mut truth_ok = true;
         if check_cache {
             let pool = StorePool { stores: (self.deps.make_stores)(config) };
-            let hashes: Vec<String> = seeds.iter().map(|s| s.info_hash.clone()).collect();
+            // Only torrents are asked about: a direct link was marked ready when it was claimed.
+            let hashes: Vec<String> = seeds
+                .iter()
+                .filter(|s| s.locator.direct().is_none())
+                .map(|s| s.locator.dedupe_key().to_owned())
+                .collect();
             phase = Instant::now();
             let unasked =
                 || (CacheTruth { holders: HashMap::new(), known: HashMap::new(), complete: false }, false);
@@ -734,6 +743,9 @@ impl Inner {
             // out TorBox's one recovery probe per window, and a build with no releases would spend it asking nobody.
             (truth, truth_ok) = if !hashes.is_empty() && self.debrid_down(&pool).is_some() {
                 unasked()
+            } else if hashes.is_empty() && config.debrid.is_empty() {
+                // No account, so no torrent was claimed and there is nobody to ask: the list is fully known.
+                (CacheTruth { holders: HashMap::new(), known: HashMap::new(), complete: true }, true)
             } else {
                 match timeout_at(deadline, pool.cache_check(&hashes)).await {
                     Ok(answer) => answer,
@@ -751,15 +763,17 @@ impl Inner {
             timing.push_str(", ");
             timing.push_str(&den_http::timing("cache-check", phase.elapsed()));
             for s in seeds.iter_mut() {
-                s.cached = truth.cached(&s.info_hash);
+                let SourceLocator::InfoHash { hash, .. } = &s.locator else { continue };
+                let hash = hash.clone();
+                s.cached = truth.cached(&hash);
                 // Whether that false means "not held" or "nobody could ask" is decided here, once, and carried —
                 // rather than being re-guessed by every consumer from a header they may not have. Per HASH, not
                 // per request: the checks are batched, so one failed batch leaves 100 releases unknown while the
                 // rest of the list is perfectly well known. Stamping the request-wide `truthOK` on all of them
                 // asserted the answer for exactly the hashes nobody had an answer for.
-                s.cache_known = truth.known(&s.info_hash);
+                s.cache_known = truth.known(&hash);
                 // A cache read per store (a remembered torrent id), never a request.
-                let target = ResolveTarget { info_hash: s.info_hash.clone(), ..Default::default() };
+                let target = ResolveTarget { info_hash: hash, ..Default::default() };
                 s.held = !pool.holding_services(&target).is_empty();
             }
         }
@@ -804,7 +818,7 @@ impl Inner {
         // RD-only: drop releases RD blocks by filename (they'd 404 at resolve).
         if rd_only(config) {
             let before = seeds.len();
-            seeds.retain(|s| !real_debrid_blocked(&s.title));
+            seeds.retain(|s| s.locator.direct().is_some() || !real_debrid_blocked(&s.title));
             // The biggest dropper on an RD-only install by far — realDebridBlocked matches web-dl, webrip,
             // bdrip, hdrip and dvdrip as substrings, which is most of what indexers return. Attributed, or
             // ?debug=1 reports a list that shrank for no stated reason.
@@ -907,7 +921,7 @@ impl Inner {
         };
         log_rank_decision(sid, candidates, &ranked, log_dbg, rank_start.elapsed(), rid);
         if let Some((late, filters)) = late_check {
-            let top = ranked.first().map(|s| s.info_hash.clone());
+            let top = ranked.first().map(|s| s.locator.dedupe_key().to_owned());
             self.judge_late_answers(config, sid, rid, late, seeds, filters, top);
         }
 
@@ -1045,7 +1059,7 @@ impl Inner {
             let mut order = candidates.len();
             for answer in answers {
                 if let Some(streams) = answer.streams {
-                    for stream in streams {
+                    for stream in crate::resolver::claim(&config, streams) {
                         candidates.push(Candidate { order, late: true, stream });
                         order += 1;
                     }
@@ -1055,9 +1069,10 @@ impl Inner {
             // The old path kept the first appearance of a hash. Sorting by hash then original order makes that
             // rule deterministic without retaining an unbounded second hash set; the following quality sort
             // restores the exact cap order used by the foreground path.
-            candidates
-                .sort_by(|a, b| a.stream.info_hash.cmp(&b.stream.info_hash).then(a.order.cmp(&b.order)));
-            candidates.dedup_by(|a, b| a.stream.info_hash == b.stream.info_hash);
+            candidates.sort_by(|a, b| {
+                a.stream.locator.dedupe_key().cmp(b.stream.locator.dedupe_key()).then(a.order.cmp(&b.order))
+            });
+            candidates.dedup_by(|a, b| a.stream.locator.dedupe_key() == b.stream.locator.dedupe_key());
             let new = candidates.iter().filter(|candidate| candidate.late).count();
             let before_cap = candidates.len();
             candidates.sort_by(|a, b| seed_cap_order(&a.stream, &b.stream).then(a.order.cmp(&b.order)));
@@ -1070,27 +1085,31 @@ impl Inner {
             metric.late_diagnostic_dropped.fetch_add(truncated as i64, Ordering::Relaxed);
             metric.late_diagnostic_cache_checked.fetch_add(late_retained as i64, Ordering::Relaxed);
 
+            // A late direct link was marked ready when it was claimed; only late torrents are asked about.
+            let late_torrent =
+                |candidate: &&mut Candidate| candidate.late && candidate.stream.locator.direct().is_none();
             if late_retained > 0 {
                 let pool = StorePool { stores: (this.deps.make_stores)(&config) };
                 let hashes: Vec<String> = candidates
-                    .iter()
-                    .filter(|candidate| candidate.late)
-                    .map(|candidate| candidate.stream.info_hash.clone())
+                    .iter_mut()
+                    .filter(late_torrent)
+                    .map(|candidate| candidate.stream.locator.dedupe_key().to_owned())
                     .collect();
                 if let Ok((truth, _)) = timeout(this.status_budget(), pool.cache_check(&hashes)).await {
-                    for candidate in candidates.iter_mut().filter(|candidate| candidate.late) {
-                        candidate.stream.cached = truth.cached(&candidate.stream.info_hash);
-                        candidate.stream.cache_known = truth.known(&candidate.stream.info_hash);
+                    for candidate in candidates.iter_mut().filter(late_torrent) {
+                        candidate.stream.cached = truth.cached(candidate.stream.locator.dedupe_key());
+                        candidate.stream.cache_known = truth.known(candidate.stream.locator.dedupe_key());
                     }
                 }
-                for candidate in candidates.iter_mut().filter(|candidate| candidate.late) {
-                    let target =
-                        ResolveTarget { info_hash: candidate.stream.info_hash.clone(), ..Default::default() };
+                for candidate in candidates.iter_mut().filter(late_torrent) {
+                    let info_hash = candidate.stream.locator.dedupe_key().to_owned();
+                    let target = ResolveTarget { info_hash, ..Default::default() };
                     candidate.stream.held = !pool.holding_services(&target).is_empty();
                 }
             }
             let seeds: Vec<RawStream> = candidates.into_iter().map(|candidate| candidate.stream).collect();
-            let top = rank_streams_debug(&seeds, filters, None).first().map(|s| s.info_hash.clone());
+            let top =
+                rank_streams_debug(&seeds, filters, None).first().map(|s| s.locator.dedupe_key().to_owned());
             let changed = new > 0 && top != served_top;
             let identity = title_identity(&sid.imdb, sid.has_ep, sid.season, sid.episode);
             let mut line = decision_line(
@@ -1250,8 +1269,13 @@ impl Inner {
     ) -> Box<dyn Fn(&PlayTarget) -> String + Send> {
         let origin = origin.to_owned();
         let Some(_) = &self.tickets else {
+            // Keyless, the config rides in the clear in every play URL, so a direct link has nothing a ticket would
+            // hide and is handed out as the source served it; a legacy token names only a torrent.
             let blob = config_blob.to_owned();
-            return Box::new(move |t| format!("{origin}/{blob}/play/{}", encode_play_token(t)));
+            return Box::new(move |t| match t.locator.direct() {
+                Some(url) => url.to_owned(),
+                None => format!("{origin}/{blob}/play/{}", encode_play_token(t)),
+            });
         };
         let exp = SystemTime::now() + self.deps.play_ticket_ttl;
         let (this, config) = (self.clone(), config.clone());

@@ -30,6 +30,7 @@ use crate::indexerconfig::{
     indexer_base_with_config, mint_indexer_configs_enabled, read_capped, UnaskableScraper,
 };
 use crate::label::MIB;
+use crate::locator::SourceLocator;
 use crate::loglimit::{emit, log_limited};
 use crate::metrics::metrics;
 use crate::probe::Probe;
@@ -265,9 +266,9 @@ fn go_url_path(link: &str) -> Option<Vec<u8>> {
 /// answers with links to its own resolver instead of an `infoHash` — MediaFusion's
 /// `/streaming_provider/<secret>/playback/<provider>/<hash>`, Comet's `/<config>/playback/<hash>/…`,
 /// Torrentio's `/resolve/<service>/<key>/<hash>/…` — and the hash is all scout needs to check its own
-/// debrid. Only a whole path segment of 40 hex characters counts, and only in the path: the query is where a
-/// link would carry a key.
-fn hash_in_path(link: &str) -> Option<String> {
+/// debrid (`resolver::claim`). Only a whole path segment of 40 hex characters counts, and only in the path: the
+/// query is where a link would carry a key.
+pub(crate) fn hash_in_path(link: &str) -> Option<String> {
     let path = go_url_path(link)?;
     path.split(|&b| b == b'/')
         .find(|seg| seg.len() == 40 && seg.iter().all(u8::is_ascii_hexdigit))
@@ -284,7 +285,12 @@ fn first_meaningful_line(text: &str) -> String {
 }
 
 /// The fields of Go's `wireStream` that `json.Unmarshal` reads, in their exact spelling.
-static BEHAVIOR_SHAPE: Shape = Shape::Object(&[("filename", &LEAF), ("videoSize", &LEAF)]);
+static BEHAVIOR_SHAPE: Shape = Shape::Object(&[
+    ("filename", &LEAF),
+    ("videoSize", &LEAF),
+    ("notWebReady", &LEAF),
+    ("proxyHeaders", &LEAF),
+]);
 static STREAM_SHAPE: Shape = Shape::Object(&[
     ("name", &LEAF),
     ("title", &LEAF),
@@ -306,6 +312,11 @@ struct WireStream {
     file_idx: Option<i64>,
     /// `BehaviorHints.Filename`, and `BehaviorHints.VideoSize`; `None` when the object is absent.
     hints: Option<(String, Option<i64>)>,
+    /// `BehaviorHints.notWebReady` is true, and `BehaviorHints.proxyHeaders` is present: how a direct link must be
+    /// fetched. Read leniently, since Go's wire never had them: anything but `true` is not a refusal of the web, and
+    /// any non-null value asks for headers.
+    not_web_ready: bool,
+    proxy_headers: bool,
 }
 
 /// A JSON string field as Go's decoder reads it into a `string`: absent and `null` leave it empty, anything but a
@@ -334,10 +345,14 @@ fn wire_stream(v: &Value) -> Option<WireStream> {
     // skipped all the same.
     let Value::Object(o) = v else { return None };
     wire_string(o, "name")?;
-    let hints = match o.get("behaviorHints") {
+    let behavior = match o.get("behaviorHints") {
         None | Some(Value::Null) => None,
-        Some(Value::Object(h)) => Some((wire_string(h, "filename")?, wire_int(h, "videoSize")?)),
+        Some(Value::Object(h)) => Some(h),
         Some(_) => return None,
+    };
+    let hints = match behavior {
+        Some(h) => Some((wire_string(h, "filename")?, wire_int(h, "videoSize")?)),
+        None => None,
     };
     Some(WireStream {
         title: wire_string(o, "title")?,
@@ -346,7 +361,18 @@ fn wire_stream(v: &Value) -> Option<WireStream> {
         url: wire_string(o, "url")?,
         file_idx: wire_int(o, "fileIdx")?,
         hints,
+        not_web_ready: behavior.is_some_and(|h| h.get("notWebReady") == Some(&Value::Bool(true))),
+        proxy_headers: behavior.is_some_and(|h| h.get("proxyHeaders").is_some_and(|v| !v.is_null())),
     })
+}
+
+/// The last segment of a link's path, decoded: what a direct link with no release name is called.
+fn link_file_name(link: &str) -> String {
+    go_url_path(link)
+        .and_then(|path| {
+            path.rsplit(|&b| b == b'/').next().map(|seg| String::from_utf8_lossy(seg).into_owned())
+        })
+        .unwrap_or_default()
 }
 
 /// Go `parseStremioStreams`: the streams in a Stremio `/stream` response, `source` naming the indexer
@@ -367,11 +393,23 @@ pub(crate) fn parse_stremio_streams(body: &[u8], source: &str) -> Vec<RawStream>
     let mut out = Vec::new();
     for raw in streams {
         let Some(s) = wire_stream(raw) else { continue }; // tolerate a non-object element
-        let mut hash = normalize_hash(&s.info_hash);
-        if hash.is_none() && s.info_hash.is_empty() {
-            hash = hash_in_path(&s.url);
-        }
-        let Some(hash) = hash else { continue };
+                                                          // A stream naming an info hash is that torrent. One with only a link is a direct source, which
+                                                          // `resolver::claim` may still read a debrid playback link's hash back out of; a link no player could be
+                                                          // handed keeps the hash its path names, which only a debrid account can play.
+        let file_idx = s.file_idx.filter(|&i| i >= 0);
+        let locator = match normalize_hash(&s.info_hash) {
+            Some(hash) => SourceLocator::torrent(hash, file_idx),
+            None if s.info_hash.is_empty() => {
+                match SourceLocator::direct_url(&s.url, s.proxy_headers, s.not_web_ready) {
+                    Some(direct) => direct,
+                    None => match hash_in_path(&s.url) {
+                        Some(hash) => SourceLocator::torrent(hash, file_idx),
+                        None => continue,
+                    },
+                }
+            }
+            None => continue,
+        };
         // Title/metadata come from the release fields only — NOT s.Name, which is the indexer's label
         // ("Torrentio", "Torrentio\n1080p"): feeding it in made the title fall back to "Torrentio" when
         // no line looked like a release name.
@@ -385,15 +423,19 @@ pub(crate) fn parse_stremio_streams(body: &[u8], source: &str) -> Vec<RawStream>
             title = first_meaningful_line(&text);
         }
         if title.is_empty() {
-            title = hash.clone();
+            title = match &locator {
+                SourceLocator::InfoHash { hash, .. } => hash.clone(),
+                SourceLocator::DirectUrl { url, .. } => {
+                    hash_in_path(url).unwrap_or_else(|| link_file_name(url))
+                }
+            };
         }
         let size = match s.hints.as_ref().and_then(|(_, video_size)| *video_size) {
             Some(v) if v > 0 => Some(v),
             _ => parse_size(&text),
         };
         out.push(RawStream {
-            info_hash: hash,
-            file_idx: s.file_idx.filter(|&i| i >= 0),
+            locator,
             title,
             size_bytes: size,
             seeders: parse_seeders(&text),
@@ -858,6 +900,11 @@ fn answer_cache_key(sc: &dyn Scraper, q: &ScrapeQuery) -> Option<String> {
 struct CachedStream {
     info_hash: String,
     file_idx: Option<i64>,
+    /// A direct link, in place of `info_hash`. Absent for a torrent, so a torrent's entry reads as it always did.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    url: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    not_web_ready: bool,
     title: String,
     size_bytes: Option<i64>,
     pack_size_bytes: Option<i64>,
@@ -870,9 +917,17 @@ struct CachedStream {
 
 impl From<&RawStream> for CachedStream {
     fn from(s: &RawStream) -> CachedStream {
+        let (info_hash, file_idx, url, not_web_ready) = match &s.locator {
+            SourceLocator::InfoHash { hash, file_idx } => (hash.clone(), *file_idx, String::new(), false),
+            SourceLocator::DirectUrl { url, not_web_ready } => {
+                (String::new(), None, url.clone(), *not_web_ready)
+            }
+        };
         CachedStream {
-            info_hash: s.info_hash.clone(),
-            file_idx: s.file_idx,
+            info_hash,
+            file_idx,
+            url,
+            not_web_ready,
             title: s.title.clone(),
             size_bytes: s.size_bytes,
             pack_size_bytes: s.pack_size_bytes,
@@ -887,9 +942,13 @@ impl From<&RawStream> for CachedStream {
 
 impl From<CachedStream> for RawStream {
     fn from(s: CachedStream) -> RawStream {
+        let locator = if s.url.is_empty() {
+            SourceLocator::torrent(s.info_hash, s.file_idx)
+        } else {
+            SourceLocator::DirectUrl { url: s.url, not_web_ready: s.not_web_ready }
+        };
         RawStream {
-            info_hash: s.info_hash,
-            file_idx: s.file_idx,
+            locator,
             title: s.title,
             size_bytes: s.size_bytes,
             pack_size_bytes: s.pack_size_bytes,
@@ -1318,16 +1377,18 @@ pub(crate) async fn scrape_covered_until(
     ScrapeResult { seeds: dedupe(all), any_ok, complete, sources: reports, late }
 }
 
-/// Go `dedupe` by infohash, merging the richest facts (fill missing fileIdx/size, max seeders); first-seen
-/// order preserved.
-fn dedupe(seeds: Vec<RawStream>) -> Vec<RawStream> {
+/// Go `dedupe` by infohash (or by link, `SourceLocator::dedupe_key`), merging the richest facts (fill missing
+/// fileIdx/size, max seeders); first-seen order preserved.
+pub(crate) fn dedupe(seeds: Vec<RawStream>) -> Vec<RawStream> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<RawStream> = Vec::new();
     for s in seeds {
-        if let Some(&pos) = index.get(&s.info_hash) {
+        if let Some(&pos) = index.get(s.locator.dedupe_key()) {
             let e = &mut out[pos];
-            if e.file_idx.is_none() && s.file_idx.is_some() {
-                e.file_idx = s.file_idx;
+            if let (SourceLocator::InfoHash { file_idx: kept @ None, .. }, Some(idx)) =
+                (&mut e.locator, s.locator.file_idx())
+            {
+                *kept = Some(idx);
             }
             if e.size_bytes.is_none() && s.size_bytes.is_some() {
                 e.size_bytes = s.size_bytes;
@@ -1337,7 +1398,7 @@ fn dedupe(seeds: Vec<RawStream>) -> Vec<RawStream> {
             }
             continue;
         }
-        index.insert(s.info_hash.clone(), out.len());
+        index.insert(s.locator.dedupe_key().to_owned(), out.len());
         out.push(s);
     }
     out

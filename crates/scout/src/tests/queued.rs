@@ -249,8 +249,7 @@ async fn play_queued_add_answers_202() {
             "/{}/play/{}",
             valid_blob(),
             crate::play::encode_play_token(&crate::play::PlayTarget {
-                info_hash: hash,
-                file_idx: Some(0),
+                locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
                 ..Default::default()
             })
         ),
@@ -318,8 +317,7 @@ async fn probe_queued_release_answers_202_not_not_queued() {
             "/{}/play/{}?probe=1",
             valid_blob(),
             crate::play::encode_play_token(&crate::play::PlayTarget {
-                info_hash: hash,
-                file_idx: Some(0),
+                locator: crate::locator::SourceLocator::torrent(hash, Some(0)),
                 ..Default::default()
             })
         ),

@@ -412,7 +412,12 @@ fn validate(raw: RawConfig) -> Option<Config> {
             break;
         }
     }
-    if debrid.is_empty() {
+    let sources: Vec<String> =
+        raw.sources.unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
+    let sources = normalize_sources(&sources);
+    // A config needs something to play from: a debrid account for the indexers' torrents, or sources whose direct
+    // links play as they are (`resolver.rs`).
+    if debrid.is_empty() && sources.is_empty() {
         return None;
     }
 
@@ -433,7 +438,10 @@ fn validate(raw: RawConfig) -> Option<Config> {
             kept.push(i);
         }
     }
-    let idx = if kept.is_empty() {
+    // Indexers answer only with torrents, so a config with no debrid account asks none of them.
+    let idx = if debrid.is_empty() {
+        Vec::new()
+    } else if kept.is_empty() {
         DEFAULT_INDEXERS.iter().map(|s| Indexer((*s).to_owned())).collect()
     } else {
         kept
@@ -521,12 +529,10 @@ fn validate(raw: RawConfig) -> Option<Config> {
         }
     };
 
-    let sources: Vec<String> =
-        raw.sources.unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();
     Some(Config {
         debrid,
         indexers: idx,
-        sources: normalize_sources(&sources),
+        sources,
         filters: f,
         cached_only,
         result_cap,

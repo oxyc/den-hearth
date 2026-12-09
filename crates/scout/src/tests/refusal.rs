@@ -478,7 +478,7 @@ async fn scrape_all_unaskable_indexer_does_not_block_an_empty_verdict() {
     // A non-empty list is trusted whatever the coverage: whatever came back is real.
     let found = FakeScraper {
         result: Ok(vec![RawStream {
-            info_hash: "d".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("d".repeat(40), None),
             title: "a release".into(),
             ..Default::default()
         }]),
@@ -699,7 +699,10 @@ async fn handle_play_names_scout_not_the_debrid_for_its_own_refusals() {
         &format!(
             "/{}/play/{}",
             valid_blob(),
-            encode_play_token(&PlayTarget { info_hash: H.into(), ..Default::default() })
+            encode_play_token(&PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(H.into(), None),
+                ..Default::default()
+            })
         ),
         &[],
     )
@@ -760,7 +763,10 @@ async fn handle_play_an_in_flight_add_is_queued_not_refused() {
         &format!(
             "/{}/play/{}",
             valid_blob(),
-            encode_play_token(&PlayTarget { info_hash: H.into(), ..Default::default() })
+            encode_play_token(&PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(H.into(), None),
+                ..Default::default()
+            })
         ),
         &[],
     )
@@ -869,7 +875,10 @@ async fn probe_a_torrent_real_debrid_already_holds_reads_as_ready() {
         Ok(resp(200, "{}"))
     }));
     let h = route_handler(&cache, Arc::new(real_debrid(token, &cache, client)));
-    let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+    let tok = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash, None),
+        ..Default::default()
+    });
 
     // The config must name the same service the pool holds, or the route stops at "cache check
     // unavailable" — hasCacheTruth reads the CONFIG — before reaching the branch under test.
@@ -1089,7 +1098,10 @@ async fn probe_and_play_agree_when_a_queued_premiumize_transfer_is_refused() {
     let pm_blob = blob(&format!(
         r#"{{"debrid":[{{"service":"premiumize","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
     ));
-    let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+    let tok = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash, None),
+        ..Default::default()
+    });
 
     // The PROBE goes first, which is the order a real client uses — it polls to draw its progress bar and
     // only calls /play when told the release is ready. An earlier version issued a /play first, which
@@ -1165,7 +1177,10 @@ async fn probe_and_play_agree_when_a_premiumize_transfer_completes() {
         let pm_blob = blob(&format!(
             r#"{{"debrid":[{{"service":"premiumize","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
         ));
-        let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+        let tok = encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent(hash, None),
+            ..Default::default()
+        });
 
         // THREE polls, because a client polls. One poll cannot see a route that destroys the state
         // its own next answer depends on: the readiness enquiry used to clear the queue marker, so
@@ -1327,7 +1342,10 @@ async fn probe_and_play_agree_when_the_account_key_is_rejected() {
     let tb_blob = blob(&format!(
         r#"{{"debrid":[{{"service":"torbox","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
     ));
-    let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+    let tok = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash, None),
+        ..Default::default()
+    });
 
     let probe = get(&h, &format!("/{tb_blob}/play/{tok}?probe=1"), &[]).await;
     let play = get(&h, &format!("/{tb_blob}/play/{tok}"), &[]).await;
@@ -1389,7 +1407,10 @@ async fn probe_and_play_agree_when_one_accounts_key_is_dead_and_another_is_fetch
     let two_blob = blob(&format!(
         r#"{{"debrid":[{{"service":"torbox","token":"{token}"}},{{"service":"realdebrid","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
     ));
-    let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+    let tok = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash, None),
+        ..Default::default()
+    });
 
     let probe = get(&h, &format!("/{two_blob}/play/{tok}?probe=1"), &[]).await;
     let play = get(&h, &format!("/{two_blob}/play/{tok}"), &[]).await;
@@ -1541,7 +1562,10 @@ async fn play_does_not_buy_a_release_another_account_already_holds() {
         &h,
         &format!(
             "/{two_blob}/play/{}",
-            encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() })
+            encode_play_token(&PlayTarget {
+                locator: crate::locator::SourceLocator::torrent(hash, None),
+                ..Default::default()
+            })
         ),
         &[],
     )
@@ -1597,7 +1621,7 @@ async fn probe_and_play_agree_on_a_later_episode_after_premiumize_served_the_fir
     ));
     let ep = |n: i64| {
         encode_play_token(&PlayTarget {
-            info_hash: hash.clone(),
+            locator: crate::locator::SourceLocator::torrent(hash.clone(), None),
             season: Some(1),
             episode: Some(n),
             ..Default::default()
@@ -1723,7 +1747,10 @@ async fn real_debrid_a_downloading_release_is_not_reported_dead() {
         let rd_blob = blob(&format!(
             r#"{{"debrid":[{{"service":"realdebrid","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
         ));
-        let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+        let tok = encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent(hash, None),
+            ..Default::default()
+        });
 
         let play = get(&h, &format!("/{rd_blob}/play/{tok}"), &[]).await;
         let probe = get(&h, &format!("/{rd_blob}/play/{tok}?probe=1"), &[]).await;
@@ -1785,7 +1812,10 @@ async fn probe_and_play_agree_when_scouts_own_budget_is_spent() {
     let tb_blob = blob(&format!(
         r#"{{"debrid":[{{"service":"torbox","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
     ));
-    let tok = encode_play_token(&PlayTarget { info_hash: hash, ..Default::default() });
+    let tok = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash, None),
+        ..Default::default()
+    });
 
     let probe = get(&h, &format!("/{tb_blob}/play/{tok}?probe=1"), &[]).await;
     let play = get(&h, &format!("/{tb_blob}/play/{tok}"), &[]).await;
@@ -1849,7 +1879,10 @@ async fn probe_and_play_agree_that_an_in_flight_add_is_downloading() {
             DebridService::TorBox => torbox("tok", &cache, quiet),
         };
         let h = route_handler(&cache, store);
-        let tok = encode_play_token(&PlayTarget { info_hash: H.into(), ..Default::default() });
+        let tok = encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent(H.into(), None),
+            ..Default::default()
+        });
 
         let probe = get(&h, &format!("/{}/play/{tok}?probe=1", valid_blob()), &[]).await;
         let play = get(&h, &format!("/{}/play/{tok}", valid_blob()), &[]).await;
@@ -1889,7 +1922,10 @@ async fn play_and_probe_bodies(cache: &Arc<dyn Cache>, token: &str, hash: &str) 
     let config = blob(&format!(
         r#"{{"debrid":[{{"service":"torbox","token":"{token}"}}],"indexers":["torrentio"],"resultCap":20}}"#
     ));
-    let tok = encode_play_token(&PlayTarget { info_hash: hash.to_owned(), ..Default::default() });
+    let tok = encode_play_token(&PlayTarget {
+        locator: crate::locator::SourceLocator::torrent(hash.to_owned(), None),
+        ..Default::default()
+    });
     let play = get(&h, &format!("/{config}/play/{tok}"), &[]).await;
     let probe = get(&h, &format!("/{config}/play/{tok}?probe=1"), &[]).await;
     [(play.status().as_u16(), body_str(&play)), (probe.status().as_u16(), body_str(&probe))]

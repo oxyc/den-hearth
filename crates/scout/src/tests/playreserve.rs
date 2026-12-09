@@ -184,7 +184,10 @@ async fn handle_play_prefetch_is_held_back_and_play_is_served() {
     let path = format!(
         "/{}/play/{}",
         valid_blob(),
-        encode_play_token(&PlayTarget { info_hash: H.to_owned(), ..Default::default() })
+        encode_play_token(&PlayTarget {
+            locator: crate::locator::SourceLocator::torrent(H.to_owned(), None),
+            ..Default::default()
+        })
     );
 
     let rec = get(&h, &format!("{path}?prefetch=1"), &[]).await;

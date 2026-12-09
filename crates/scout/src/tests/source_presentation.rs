@@ -148,7 +148,7 @@ fn source_presentation_contract_fixture_covers_all_readiness_states() {
     for case in fixture["cases"].as_array().expect("fixture cases") {
         let input = &case["stream"];
         let stream = RawStream {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), None),
             title: "Movie 2160p WEB-DL HDR EAC3.mkv".to_owned(),
             size_bytes: Some(12 * (1_i64 << 30)),
             seeders: input["seeders"].as_i64(),
@@ -168,7 +168,7 @@ fn source_presentation_contract_fixture_covers_all_readiness_states() {
         };
         let mut truth = CacheTruth::default();
         if case["holder"] == "torbox" {
-            truth.holders.insert(stream.info_hash.clone(), vec![DebridService::TorBox]);
+            truth.holders.insert(stream.locator.dedupe_key().to_owned(), vec![DebridService::TorBox]);
         }
         let request =
             SourcePresentationRequest { interface_locale: case["locale"].as_str().unwrap().to_owned() };

@@ -34,9 +34,8 @@ impl Scraper for ReleasingScraper {
             return Ok(Vec::new());
         }
         Ok(vec![RawStream {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             title: "Show S02E01 1080p WEB-DL".into(),
-            file_idx: Some(0),
             ..Default::default()
         }])
     }
@@ -67,9 +66,8 @@ impl Scraper for PartialOnFreshScraper {
             Err("fresh secondary failure".into())
         } else {
             Ok(vec![RawStream {
-                info_hash: "b".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
                 title: "Ordinary secondary 720p WEB-DL".into(),
-                file_idx: Some(0),
                 ..Default::default()
             }])
         }
@@ -99,9 +97,8 @@ impl Scraper for CancelledFreshScraper {
         let _ = started.send(());
         release.acquire().await.expect("the test never closes its release gate").forget();
         Ok(vec![RawStream {
-            info_hash: hash.repeat(40),
+            locator: crate::locator::SourceLocator::torrent(hash.repeat(40), Some(0)),
             title: title.into(),
-            file_idx: Some(0),
             ..Default::default()
         }])
     }
@@ -123,18 +120,16 @@ impl Scraper for RacingScraper {
                 return Err("fresh indexer failure".into());
             }
             return Ok(vec![RawStream {
-                info_hash: "b".repeat(40),
+                locator: crate::locator::SourceLocator::torrent("b".repeat(40), Some(0)),
                 title: "Fresh generation 1080p WEB-DL".into(),
-                file_idx: Some(0),
                 ..Default::default()
             }]);
         }
         let _ = self.ordinary_started.send(());
         self.ordinary_release.acquire().await.expect("the test never closes its release gate").forget();
         Ok(vec![RawStream {
-            info_hash: "a".repeat(40),
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
             title: "Ordinary generation 1080p WEB-DL".into(),
-            file_idx: Some(0),
             ..Default::default()
         }])
     }

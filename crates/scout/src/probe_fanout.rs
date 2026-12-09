@@ -54,7 +54,8 @@ pub(crate) fn hydrate_probe_facts(
 ) {
     let Some(cache) = cache else { return };
     for s in streams.iter_mut() {
-        if s.info_hash.is_empty() {
+        // Probe facts are read from a torrent's file through a debrid link; nothing probes a direct link yet.
+        if s.locator.info_hash().is_none() {
             continue;
         }
         let Some(raw) = cache.get(&probe_cache_key(s, sid)) else { continue };
@@ -195,7 +196,7 @@ pub(crate) fn size_recovery_candidates(
                 && s.pack_size_bytes.is_none()
                 && !known.contains(i)
                 && s.cached
-                && !s.info_hash.is_empty()
+                && s.locator.info_hash().is_some()
         })
         .map(|(_, s)| RawStream { size_bytes: None, ..s.clone() })
         .collect();
@@ -235,16 +236,14 @@ pub(crate) fn held_probe_job(s: &RawStream, sid: Option<&StreamId>, truth: &Cach
     // for free the first time it is listed after it becomes cached. It also self-heals during a
     // cache-check outage — everything reads as not-held, so nothing is probed, which is precisely
     // when touching the debrid is least wise.
-    if !s.cached || s.info_hash.is_empty() {
-        return None;
-    }
+    let info_hash = s.locator.info_hash().filter(|_| s.cached)?;
     // WHICH services hold it, not just that one does. `s.Cached` is the union across accounts, so on a
     // two-account install a release only the second holds still reads as cached here — and resolving
     // it through the pool would reach the first account, which adds it. Carrying the holders lets the
     // probe resolve read-only.
     let key = probe_cache_key(s, sid);
     metrics().probe_cache_miss.fetch_add(1, Ordering::Relaxed);
-    let holders = truth.held_by(&s.info_hash);
+    let holders = truth.held_by(info_hash);
     if holders.is_empty() {
         return None;
     }
@@ -252,8 +251,8 @@ pub(crate) fn held_probe_job(s: &RawStream, sid: Option<&StreamId>, truth: &Cach
         key,
         holders,
         target: ResolveTarget {
-            info_hash: s.info_hash.clone(),
-            file_idx: s.file_idx,
+            info_hash: info_hash.to_owned(),
+            file_idx: s.locator.file_idx(),
             season: season_of(sid),
             episode: episode_of(sid),
             // Enforced by the store, not promised by this caller. Picking only held releases was not
@@ -288,7 +287,7 @@ pub(crate) fn select_probe_jobs(
     let mut pending = Vec::new();
     for (i, s) in streams.iter().enumerate() {
         if !frontier.contains(&i) {
-            if s.cached && !s.probe_settled() {
+            if s.cached && s.locator.direct().is_none() && !s.probe_settled() {
                 metrics().torbox_avoid("probe_frontier");
             }
             continue;
@@ -353,13 +352,10 @@ pub(crate) fn browser_probe_candidates(
 }
 
 /// Go `probeCacheKey` identifies the FILE, not the request: the same release serves every user of this instance
-/// and every episode request that maps onto it. The key carries the info hash, the file index and the episode the file
-/// was picked for.
+/// and every episode request that maps onto it. The key carries the locator (a torrent's info hash and file index) and
+/// the episode the file was picked for.
 pub(crate) fn probe_cache_key(s: &RawStream, sid: Option<&StreamId>) -> String {
-    let mut key = format!("probe:v1:{}", s.info_hash);
-    if let Some(idx) = s.file_idx {
-        key.push_str(&format!(":{idx}"));
-    }
+    let mut key = format!("probe:v1:{}", s.locator.cache_key());
     if let Some(sid) = sid.filter(|sid| sid.has_ep) {
         key.push_str(&format!(":{}:{}", sid.season, sid.episode));
     }
