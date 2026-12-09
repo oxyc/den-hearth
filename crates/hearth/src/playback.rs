@@ -535,11 +535,10 @@ fn stamp(response: &mut Response<Body>) {
 /// Scout's own `debrid_down` refusal, in the same shape (`write_debrid_down`): TorBox is known down, so the play was
 /// answered without asking it, and `Retry-After` is when the next recovery probe is let through.
 fn debrid_down(reason: &str, retry_after: Duration) -> Response<Body> {
-    let mut response = den_http::json(
-        StatusCode::SERVICE_UNAVAILABLE,
-        &json!({"error": "debrid_down", "service": "torbox", "reason": reason}),
-        &[("cache-control", "no-store")],
-    );
+    let mut body = json!({"error": "debrid_down", "service": "torbox", "reason": reason});
+    den_scout::client_names::name_provider(&mut body);
+    let mut response =
+        den_http::json(StatusCode::SERVICE_UNAVAILABLE, &body, &[("cache-control", "no-store")]);
     let seconds = retry_after.min(MAX_DIRECT_RETRY_AFTER).as_secs().max(1);
     if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
         response.headers_mut().insert("retry-after", value);
@@ -1056,11 +1055,18 @@ fn error_code(snapshot: &Snapshot) -> &'static str {
 fn annotate_direct_failure(snapshot: &mut Snapshot, failure: DirectFailure) {
     let Ok(mut value) = serde_json::from_slice::<Value>(&snapshot.body) else { return };
     let Some(object) = value.as_object_mut() else { return };
+    // The neutral alias rides beside the provider-named code while clients move to it.
+    let (field, neutral_field) = if snapshot.status.is_success() {
+        ("directFailure", "directFailureNeutral")
+    } else {
+        ("cause", "causeNeutral")
+    };
     if snapshot.status.is_success() {
         object.insert("degraded".to_string(), Value::Bool(true));
-        object.insert("directFailure".to_string(), Value::String(failure.code.to_string()));
-    } else {
-        object.insert("cause".to_string(), Value::String(failure.code.to_string()));
+    }
+    object.insert(field.to_string(), Value::String(failure.code.to_string()));
+    if let Some(neutral) = den_scout::client_names::neutral_code(failure.code) {
+        object.insert(neutral_field.to_string(), Value::String(neutral.to_string()));
     }
     let Ok(body) = serde_json::to_vec(&value) else { return };
     if body.len() > MAX_ANSWER {
@@ -2073,11 +2079,16 @@ mod tests {
 
     #[test]
     fn final_error_names_only_sanitized_auth_and_entitlement_causes() {
-        for (error, expected) in [
-            (den_scout::managed_hls::ManagedHlsError::Authentication, "torbox_authentication_failed"),
+        for (error, expected, neutral) in [
+            (
+                den_scout::managed_hls::ManagedHlsError::Authentication,
+                "torbox_authentication_failed",
+                "source_auth_refused",
+            ),
             (
                 den_scout::managed_hls::ManagedHlsError::Entitlement,
                 "torbox_managed_streaming_unavailable_for_plan",
+                "source_plan_unsupported",
             ),
         ] {
             let mut snapshot = error_snapshot(HeaderMap::new());
@@ -2085,6 +2096,7 @@ mod tests {
             let value: Value = serde_json::from_slice(&snapshot.body).unwrap();
             assert_eq!(value["error"], "source_unavailable");
             assert_eq!(value["cause"], expected);
+            assert_eq!(value["causeNeutral"], neutral, "the neutral alias rides beside the old code");
             assert_eq!(snapshot.headers[CONTENT_LENGTH], snapshot.body.len().to_string());
             assert!(!snapshot.headers.contains_key("retry-after"));
         }
@@ -2093,6 +2105,7 @@ mod tests {
         annotate_direct_failure(&mut timed_out, DirectFailure::TIMEOUT);
         let value: Value = serde_json::from_slice(&timed_out.body).unwrap();
         assert_eq!(value["cause"], "managed_prepare_timeout");
+        assert!(value.get("causeNeutral").is_none(), "a code that names no provider needs no alias: {value}");
     }
 
     #[test]
@@ -2128,7 +2141,8 @@ mod tests {
             json!({
                 "url": "/remux/s/id/signature/master.m3u8",
                 "degraded": true,
-                "directFailure": "torbox_authentication_failed"
+                "directFailure": "torbox_authentication_failed",
+                "directFailureNeutral": "source_auth_refused"
             })
         );
         assert_eq!(snapshot.headers[CONTENT_LENGTH], snapshot.body.len().to_string());
@@ -2184,7 +2198,11 @@ mod tests {
         let text = String::from_utf8(first.2.to_vec()).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap(),
-            json!({"error": "source_unavailable", "cause": "torbox_authentication_failed"})
+            json!({
+                "error": "source_unavailable",
+                "cause": "torbox_authentication_failed",
+                "causeNeutral": "source_auth_refused"
+            })
         );
         for private in ["token", "signed", "torrent", "file_id", "config", "grant", "idempotency"] {
             assert!(!text.contains(private), "replayed final failure disclosed {private:?}: {text}");

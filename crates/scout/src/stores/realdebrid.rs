@@ -448,6 +448,9 @@ impl RealDebridStore {
     }
 }
 
+/// The provider's name as a client shows it, beside the `realdebrid` id.
+pub(crate) const DISPLAY_NAME: &str = "Real-Debrid";
+
 #[async_trait]
 impl Store for RealDebridStore {
     fn service(&self) -> DebridService {

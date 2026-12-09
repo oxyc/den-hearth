@@ -328,4 +328,5 @@ async fn probe_queued_release_answers_202_not_not_queued() {
     let body: serde_json::Value = serde_json::from_slice(rr.body()).expect("probe body did not decode");
     assert_eq!(body["state"], "queued", "probe state");
     assert_eq!(body["service"], "torbox", "probe service");
+    assert_eq!(body["serviceName"], "TorBox", "the display name rides beside the id");
 }

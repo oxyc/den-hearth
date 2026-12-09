@@ -190,7 +190,12 @@ impl DebridHealth {
         if !h.observed {
             return None;
         }
-        let mut out = json!({"provider": "torbox", "state": h.state.as_str(), "since": h.since_ms});
+        let mut out = json!({
+            "provider": "torbox",
+            "providerName": super::DISPLAY_NAME,
+            "state": h.state.as_str(),
+            "since": h.since_ms,
+        });
         if !h.reason.is_empty() {
             out["reason"] = json!(h.reason);
         }

@@ -1946,7 +1946,7 @@ async fn store_unavailable_names_a_release_scoped_backoff() {
         assert_eq!(status, 503, "{route}: {body}");
         assert_eq!(
             body.trim(),
-            r#"{"error":"store_unavailable","scope":"release","service":"torbox"}"#,
+            r#"{"error":"store_unavailable","scope":"release","service":"torbox","serviceName":"TorBox"}"#,
             "{route}: a per-release backoff must say it is only this release"
         );
     }
@@ -1967,7 +1967,7 @@ async fn store_unavailable_names_an_account_scoped_backoff() {
         assert_eq!(status, 503, "{route}: {body}");
         assert_eq!(
             body.trim(),
-            r#"{"error":"store_unavailable","scope":"account","service":"torbox"}"#,
+            r#"{"error":"store_unavailable","scope":"account","service":"torbox","serviceName":"TorBox"}"#,
             "{route}: a rejected key must say it is the whole account"
         );
     }
@@ -1988,7 +1988,7 @@ async fn store_unavailable_names_a_rate_limit_as_the_account() {
         assert_eq!(status, 503, "{route}: {body}");
         assert_eq!(
             body.trim(),
-            r#"{"error":"store_unavailable","scope":"account","service":"torbox"}"#,
+            r#"{"error":"store_unavailable","scope":"account","service":"torbox","serviceName":"TorBox"}"#,
             "{route}: a rate limit is the whole account, not this release"
         );
     }

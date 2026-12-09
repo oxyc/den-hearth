@@ -448,7 +448,7 @@
 < content-type: application/json
 < server-timing: status;dur=*, total;dur=*
 < timing-allow-origin: *
-{"etaSeconds":90,"progress":0.25,"seeds":4,"service":"torbox","state":"downloading"}
+{"etaSeconds":90,"progress":0.25,"seeds":4,"service":"torbox","serviceName":"TorBox","state":"downloading"}
 
 == play, downloading at zero
 > GET /eyJkZWJyaWQiOlt7InNlcnZpY2UiOiJ0b3Jib3giLCJ0b2tlbiI6InRiLXNlY3JldCJ9XSwiaW5kZXhlcnMiOlsidG9ycmVudGlvIl0sImZpbHRlcnMiOnsiZXhjbHVkZUNhbSI6dHJ1ZX0sImNhY2hlZE9ubHkiOnRydWUsInJlc3VsdENhcCI6MjB9/play/eyJoIjoiY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsImYiOjB9
@@ -459,7 +459,7 @@
 < content-type: application/json
 < server-timing: status;dur=*, total;dur=*
 < timing-allow-origin: *
-{"progress":0,"service":"torbox","state":"downloading"}
+{"progress":0,"service":"torbox","serviceName":"TorBox","state":"downloading"}
 
 == play, store refused
 > GET /eyJkZWJyaWQiOlt7InNlcnZpY2UiOiJ0b3Jib3giLCJ0b2tlbiI6InRiLXNlY3JldCJ9XSwiaW5kZXhlcnMiOlsidG9ycmVudGlvIl0sImZpbHRlcnMiOnsiZXhjbHVkZUNhbSI6dHJ1ZX0sImNhY2hlZE9ubHkiOnRydWUsInJlc3VsdENhcCI6MjB9/play/eyJoIjoiY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjYyIsImYiOjB9
@@ -471,7 +471,7 @@
 < retry-after: 60
 < server-timing: status;dur=*, resolve;dur=*, total;dur=*
 < timing-allow-origin: *
-{"error":"store_unavailable","scope":"account","service":"torbox"}
+{"error":"store_unavailable","scope":"account","service":"torbox","serviceName":"TorBox"}
 
 == cancel, legacy route, no store can
 > DELETE /eyJkZWJyaWQiOlt7InNlcnZpY2UiOiJ0b3Jib3giLCJ0b2tlbiI6InRiLXNlY3JldCJ9XSwiaW5kZXhlcnMiOlsidG9ycmVudGlvIl0sImZpbHRlcnMiOnsiZXhjbHVkZUNhbSI6dHJ1ZX0sImNhY2hlZE9ubHkiOnRydWUsInJlc3VsdENhcCI6MjB9/play/eyJoIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImYiOjB9
@@ -512,7 +512,7 @@
 < cache-control: no-store
 < content-type: application/json
 < timing-allow-origin: *
-[{"service":"torbox"}]
+[{"service":"torbox","serviceName":"TorBox"}]
 
 == account, bad config
 > GET /not-a-config/account

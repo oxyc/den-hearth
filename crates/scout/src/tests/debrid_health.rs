@@ -95,6 +95,8 @@ async fn a_torbox_that_stopped_answering_is_answered_at_once_and_recovers_on_its
     let body: serde_json::Value = serde_json::from_str(&body_str(&r)).unwrap();
     assert_eq!(body["error"], "debrid_down");
     assert_eq!(body["service"], "torbox");
+    assert_eq!(body["serviceName"], "TorBox");
+    assert_eq!(body["errorNeutral"], "source_service_down");
     assert_eq!(body["reason"], "timeout");
 
     // Polling while down asks TorBox nothing.
@@ -109,6 +111,7 @@ async fn a_torbox_that_stopped_answering_is_answered_at_once_and_recovers_on_its
     assert_eq!(report["status"], "degraded");
     assert_eq!(report["reason"], "debrid");
     assert_eq!(report["debrid"]["provider"], "torbox");
+    assert_eq!(report["debrid"]["providerName"], "TorBox");
     assert_eq!(report["debrid"]["state"], "down");
     assert_eq!(report["debrid"]["reason"], "timeout");
     assert!(report["debrid"]["since"].as_u64().is_some_and(|ms| ms > 1_700_000_000_000), "since: {report}");

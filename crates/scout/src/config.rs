@@ -31,6 +31,16 @@ impl DebridService {
         }
     }
 
+    /// The name a client shows for the provider, owned by its store module. Sent beside the id so a client never
+    /// keeps its own table of provider names.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            DebridService::TorBox => crate::stores::torbox::DISPLAY_NAME,
+            DebridService::RealDebrid => crate::stores::realdebrid::DISPLAY_NAME,
+            DebridService::Premiumize => crate::stores::premiumize::DISPLAY_NAME,
+        }
+    }
+
     /// Go `isDebridService` for a single value: `None` for anything not one of the three.
     pub fn parse(s: &str) -> Option<DebridService> {
         DEBRID_SERVICES.into_iter().find(|d| d.as_str() == s)

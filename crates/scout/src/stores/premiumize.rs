@@ -144,6 +144,9 @@ impl PremiumizeStore {
     }
 }
 
+/// The provider's name as a client shows it, beside the `premiumize` id.
+pub(crate) const DISPLAY_NAME: &str = "Premiumize";
+
 #[async_trait]
 impl Store for PremiumizeStore {
     fn service(&self) -> DebridService {

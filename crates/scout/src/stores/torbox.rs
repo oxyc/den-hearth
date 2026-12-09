@@ -270,6 +270,7 @@ impl TorboxRuntime {
         };
         let mut report = serde_json::json!({
             "provider": "torbox",
+            "providerName": DISPLAY_NAME,
             "state": state,
             "since": public["checkedAt"],
             "source": "status_page",
@@ -2413,6 +2414,9 @@ pub(crate) fn select_file_id(files: &[TorrentFile], t: &ResolveTarget) -> Result
 }
 
 // --- the Store ---
+
+/// The provider's name as a client shows it, beside the `torbox` id.
+pub(crate) const DISPLAY_NAME: &str = "TorBox";
 
 #[async_trait]
 impl Store for TorBoxStore {

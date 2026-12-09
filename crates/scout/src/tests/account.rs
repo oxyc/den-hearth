@@ -74,6 +74,7 @@ async fn account_known_plan() {
         out.len() == 1 && out[0]["service"] == "torbox" && out[0]["plan"] == "pro",
         "account body = {out:?}"
     );
+    assert_eq!(out[0]["serviceName"], "TorBox", "the display name rides beside the id");
     // "active" counts the active, unfinished entries only.
     assert_eq!(out[0]["slots"]["active"], 1, "slots = {:?}, want active=1", out[0]["slots"]);
     assert_eq!(out[0]["queued"], 2, "queued = {:?}, want 2", out[0]["queued"]);
@@ -112,6 +113,7 @@ async fn account_refused_upstream() {
     assert_eq!(rr.status(), 200, "account: degraded per-account, not a route failure");
     let out = decode_account_body(rr.body());
     assert!(out.len() == 1 && out[0]["service"] == "torbox", "account body = {out:?}");
+    assert_eq!(out[0]["serviceName"], "TorBox");
     assert!(!out[0].contains_key("plan"), "a refused read must not report a plan: {:?}", out[0]);
 }
 
@@ -131,8 +133,8 @@ async fn account_cache_reuse_within_30s() {
     assert_eq!(second, first, "a second read within 30s made {} more upstream calls, want 0", second - first);
 }
 
-// A non-TorBox account answers with only its service name — Real-Debrid and Premiumize publish nothing
-// comparable.
+// A non-TorBox account answers with only its service id and display name — Real-Debrid and Premiumize publish
+// nothing comparable.
 #[tokio::test]
 async fn account_non_torbox_service() {
     let store: Arc<dyn Store> = Arc::new(RealDebridStore {
@@ -145,8 +147,11 @@ async fn account_non_torbox_service() {
     let rr = get(&h, &format!("/{}/account", valid_blob()), &[]).await;
     let out = decode_account_body(rr.body());
     assert!(
-        out.len() == 1 && out[0]["service"] == "realdebrid" && out[0].len() == 1,
-        "account body = {out:?}, want only {{service: realdebrid}}"
+        out.len() == 1
+            && out[0]["service"] == "realdebrid"
+            && out[0]["serviceName"] == "Real-Debrid"
+            && out[0].len() == 2,
+        "account body = {out:?}, want only {{service: realdebrid, serviceName: Real-Debrid}}"
     );
 }
 
