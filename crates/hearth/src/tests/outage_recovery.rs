@@ -290,6 +290,10 @@ impl Node {
         if path.ends_with("/metrics") {
             req = req.header("authorization", format!("Bearer {TOKEN}"));
         }
+        if path.contains("/stream/") {
+            // What the Apple apps' AddonClient stamps on every request: a Den client, served the whole list.
+            req = req.header("x-request-id", "outage-recovery");
+        }
         let resp = req.send().await.unwrap();
         let (status, headers) = (resp.status().as_u16(), resp.headers().clone());
         (status, headers, resp.bytes().await.unwrap())

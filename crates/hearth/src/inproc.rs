@@ -188,8 +188,10 @@ async fn call_den_scout(hearth: Weak<Hearth>, req: Request<Bytes>) -> hyper::Res
     // `/p/<ticket>`: the play URL the stream list just named on this same base.
     let ticket = req.uri().path().starts_with("/p/");
     if ticket || matches!(resource, Some("stream" | "play" | "account" | "availability")) {
+        let mut req = req.map(Full::new);
+        req.extensions_mut().insert(den_scout::handler::InProcessCaller);
         return match &hearth.scout {
-            Some(scout) => scout.serve_den_local(req.map(Full::new)).await,
+            Some(scout) => scout.serve_den_local(req).await,
             None => den_http::not_found(),
         };
     }
@@ -214,6 +216,7 @@ async fn call_den(hearth: Weak<Hearth>, req: Request<Bytes>) -> hyper::Response<
         }
         _ => return den_http::not_found(),
     }
+    parts.extensions.insert(den_scout::handler::InProcessCaller);
     let rooted = format!("/den{}", parts.uri.path_and_query().map_or("/", |p| p.as_str()));
     match rooted.parse() {
         Ok(uri) => parts.uri = uri,
@@ -229,6 +232,7 @@ async fn call(hearth: Weak<Hearth>, own: bool, req: Request<Bytes>) -> hyper::Re
         return crate::json(StatusCode::SERVICE_UNAVAILABLE, &serde_json::json!({"error": "shutting_down"}));
     };
     let (mut parts, body) = req.into_parts();
+    parts.extensions.insert(den_scout::handler::InProcessCaller);
     if !own {
         let rooted = format!("/scout{}", parts.uri.path_and_query().map_or("/", |p| p.as_str()));
         match rooted.parse() {
