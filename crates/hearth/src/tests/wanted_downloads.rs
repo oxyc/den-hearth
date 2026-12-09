@@ -92,9 +92,9 @@ fn season_pack() -> Value {
     json!({
         "streams": [{
             "name": "Den",
-            "title": "Rebecka.Martinsson.S02.1080p.AMZN.WEB-DL.DD+2.0.H.264-playWEB",
+            "title": "Show.Name.S02.1080p.AMZN.WEB-DL.DD+2.0.H.264-GROUP",
             "url": "http://node.test/den/p/TICKET3",
-            "behaviorHints": {"filename": "Rebecka.Martinsson.S02E03.1080p.AMZN.WEB-DL.DD+2.0.H.264-playWEB.mkv"},
+            "behaviorHints": {"filename": "Show.Name.S02E03.1080p.AMZN.WEB-DL.DD+2.0.H.264-GROUP.mkv"},
             "attributes": {"resolution": "1080p", "cached": false, "seeders": 4},
             "denSource": {"sourceOptionId":"src-season-pack","readiness":"preparing"},
         }],
@@ -142,7 +142,7 @@ fn plain_node() -> (Arc<Hearth>, Arc<Fake>) {
     node(den::Den::new(None, false, Default::default(), Some("http://node.test/den".into()), "none"))
 }
 
-/// The wanted row for Rebecka Martinsson S02E`episode`, as a client describes it.
+/// The wanted row for Show Name S02E`episode`, as a client describes it.
 fn episode(episode: u32, since: i64) -> Value {
     json!({"key": format!("tv:70742:2:{episode}"), "imdb": "tt6189176", "season": 2, "episode": episode,
            "tried": [], "retries": 0, "since": since})
@@ -199,7 +199,7 @@ async fn a_wanted_episode_starts_by_itself_once_a_release_is_listed() {
     let item = &answer["items"][0];
     assert_eq!(item["state"], "started", "{answer}");
     assert_eq!(item["key"], "tv:70742:2:3");
-    assert_eq!(item["identity"], "rebecka.martinsson.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-playweb.mkv");
+    assert_eq!(item["identity"], "show.name.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-group.mkv");
     assert_eq!(item["startedAt"], t0 + 60 * MINUTE);
     assert_eq!(item["candidates"], 1);
     assert_eq!(item["stream"]["url"], "http://node.test/den/p/TICKET3");
@@ -269,7 +269,7 @@ async fn the_active_job_scheduler_selects_an_alternative_after_the_first_release
     let mut alternative = season_pack();
     alternative["streams"][0]["url"] = json!("http://node.test/den/p/TICKET4");
     alternative["streams"][0]["behaviorHints"]["filename"] =
-        json!("Rebecka.Martinsson.S02E03.720p.WEB-DL-alternative.mkv");
+        json!("Show.Name.S02E03.720p.WEB-DL-alternative.mkv");
     alternative["streams"][0]["denSource"]["sourceOptionId"] = json!("src-alternative");
     fake.list("tt6189176:2:3", alternative);
 
@@ -440,7 +440,7 @@ async fn the_active_job_scheduler_advances_later_work_and_cancellation_fairly() 
     let mut fourth = season_pack();
     fourth["streams"][0]["url"] = json!("http://node.test/den/p/TICKET4");
     fourth["streams"][0]["behaviorHints"]["filename"] =
-        json!("Rebecka.Martinsson.S02E04.1080p.AMZN.WEB-DL.DD+2.0.H.264-playWEB.mkv");
+        json!("Show.Name.S02E04.1080p.AMZN.WEB-DL.DD+2.0.H.264-GROUP.mkv");
     fourth["streams"][0]["denSource"]["sourceOptionId"] = json!("src-episode-four");
     fake.list("tt6189176:2:4", fourth);
     let first = hearth.jobs.enqueue_for_test(&config(), serde_json::from_value(episode(3, t0)).unwrap(), t0);
@@ -529,7 +529,7 @@ async fn a_list_sent_again_keeps_what_hearth_learned_until_the_row_moves_on() {
     wanted::tick(&hearth, t0 + 60 * MINUTE).await;
     assert_eq!(read(&hearth, &config()).await.1["items"][0]["state"], "started");
     let mut gave_up = episode(3, t0 + 90 * MINUTE);
-    gave_up["tried"] = json!(["rebecka.martinsson.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-playweb.mkv"]);
+    gave_up["tried"] = json!(["show.name.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-group.mkv"]);
     gave_up["retries"] = json!(2);
     let (_, answer) = post(&hearth, &config(), json!({"items": [gave_up]})).await;
     assert_eq!(answer["items"][0]["state"], "searching");
@@ -565,7 +565,7 @@ async fn the_lists_and_the_search_rate_are_bounded() {
 async fn den_core_decides_and_never_adds_a_release_tried_or_in_flight_again() {
     let (hearth, fake) = plain_node();
     let t0 = wanted::now_ms();
-    let identity = "rebecka.martinsson.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-playweb.mkv";
+    let identity = "show.name.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-group.mkv";
     fake.list("tt6189176:2:3", season_pack());
     fake.list("tt6189176:2:4", season_pack());
     let mut fetching = episode(3, t0);
@@ -591,7 +591,7 @@ async fn converted_adoption_sends_the_durable_operation_id() {
     let (hearth, fake) = plain_node();
     fake.list("tt6189176:2:3", season_pack());
     let item: wanted::Item = serde_json::from_value(episode(3, wanted::now_ms())).unwrap();
-    let identity = "rebecka.martinsson.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-playweb.mkv";
+    let identity = "show.name.s02e03.1080p.amzn.web-dl.dd+2.0.h.264-group.mkv";
     let result =
         wanted::start_converted_preparation(&hearth, &config(), &item, identity, "op_00e2e7f827aeccd2", true)
             .await;

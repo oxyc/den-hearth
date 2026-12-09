@@ -1787,7 +1787,7 @@ pub async fn revive(st: &Arc<AppState>, sid: &str, sig: &str) -> Revived {
     Revived::Session(session)
 }
 
-/// oxyc/den#100's follow-up: tell den-edge how long a guest grant's session played, so its "your guests" list can
+/// Tell den-edge how long a guest grant's session played, so its "your guests" list can
 /// show plays and hours without this box ever naming a title, a release or an address — only `gid` and `seconds`
 /// leave. Fire-and-forget, on the one secret the two already share (`EDGE_SECRET`/`x-den-edge-secret`): a lost
 /// report costs the host an undercount, never a session that fails to end.
@@ -2355,7 +2355,7 @@ mod tests {
         assert!(!chrome.takes(&info(VideoCodec::Vp9, "vp09.01.41.08.03.01.01.01.00", false)), "profile 1");
         // Every player now gets the report as the browser gave it. Profile 2 was cleared for a native session
         // while 10-bit VP9 in Apple's own player was unmeasured; codec lab played it there on an iPhone (842
-        // frames of a thirty-second clip) and in every path on macOS Safari (oxyc/den#37).
+        // frames of a thirty-second clip) and in every path on macOS Safari.
         let sent = serde_json::to_value(chrome).unwrap();
         assert!(sent["vp9"] == true && sent["vp9Profile2"] == true, "scout is sent it as it holds: {sent}");
         assert!(chrome.to_string().ends_with("AV1 10-bit L0, VP9, VP9 profile 2"), "{chrome}");

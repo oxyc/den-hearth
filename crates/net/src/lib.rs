@@ -156,7 +156,7 @@ mod tests {
             ("10.0.0.1", "RFC 1918"),
             ("172.16.0.1", "RFC 1918"),
             ("172.31.255.255", "RFC 1918"),
-            ("192.168.86.193", "RFC 1918, den itself"),
+            ("192.168.1.20", "RFC 1918, den itself"),
             ("100.64.0.1", "CGNAT / tailnet"),
             ("100.127.255.255", "CGNAT's last address"),
             ("169.254.169.254", "link-local, cloud metadata"),
@@ -204,7 +204,7 @@ mod tests {
             ("64:ff9b:1::1", "local-use NAT64"),
             ("64:ff9b:1:ffff::808:808", "local-use NAT64 of a public address"),
             ("2002:c0a8:101::1", "6to4 of 192.168.1.1"),
-            ("2002:c0a8:5601::1", "6to4 of 192.168.86.1"),
+            ("2002:c0a8:101::1", "6to4 of 192.168.1.1"),
             ("2002:7f00:1::", "6to4 of loopback"),
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} ({what}) counted as public");

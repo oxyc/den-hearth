@@ -51,7 +51,7 @@ async fn request_download_transport_error_never_carries_the_token() {
     assert!(msg.contains("timeout"), "the reason was lost along with the URL: {msg}");
 }
 
-// den#204's cancel route authenticates controltorrent/controlqueued/mylist by header, not query string —
+// The cancel route authenticates controltorrent/controlqueued/mylist by header, not query string —
 // unlike requestdl above, the token is never on the URL at all. But a misbehaving proxy can still echo it
 // into a response BODY, and every error path here must redact that the same way addMagnet already does.
 #[tokio::test]

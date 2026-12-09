@@ -81,7 +81,7 @@ fn rank_drops_year_mistag() {
 // would come back as an empty list.
 #[test]
 fn title_tokens_would_empty_real_series() {
-    // Shōgun and Pokémon were cases here until titleTokens folded diacritics; these two cannot be folded away.
+    // Shōgun and Créature were cases here until titleTokens folded diacritics; these two cannot be folded away.
     let cases = [
         ("Attack on Titan", "[Erai-raws] Shingeki no Kyojin - 01 [1080p].mkv", "anime released under romaji"),
         ("Money Heist", "La.Casa.de.Papel.S01E01.1080p.WEB-DL.mkv", "released under its original title"),
@@ -99,7 +99,7 @@ fn title_tokens_would_empty_real_series() {
     }
     // The one case that does work, which is what made the first attempt at this look fine.
     assert!(
-        title_overlap("The.Bear.S04E01.1080p.WEB-DL.mkv", &title_tokens("The Bear")),
+        title_overlap("The.Show.S04E01.1080p.WEB-DL.mkv", &title_tokens("The Show")),
         "an ASCII, English-titled show should overlap"
     );
 }
@@ -157,13 +157,13 @@ async fn cinemeta_meta() {
             *seen.lock().expect("lock") = r.url().path().to_owned();
             Ok(crate::tests::mock::resp(
                 200,
-                r#"{"meta":{"id":"tt1","name":"The Bear","releaseInfo":"2022–2025"}}"#,
+                r#"{"meta":{"id":"tt1","name":"The Show","releaseInfo":"2022–2025"}}"#,
             ))
         }));
     let series =
         cinemeta_meta(series_client, "https://cinemeta.example", Arc::new(MemoryCache::new(1 << 20)));
     let (m, found) = series.lookup("series", "tt1").await;
-    assert!(found && m.title == "The Bear", "series meta: {m:?} found={found}");
+    assert!(found && m.title == "The Show", "series meta: {m:?} found={found}");
     assert_eq!(
         path.lock().expect("lock").as_str(),
         "/meta/series/tt1.json",

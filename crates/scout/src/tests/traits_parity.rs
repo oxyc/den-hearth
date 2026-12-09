@@ -1001,10 +1001,10 @@ fn bench_titles() -> Vec<String> {
 /// Names built from every tag the patterns and tag tables know, in many orders and separators, from a fixed seed.
 fn generated_titles(n: usize) -> Vec<String> {
     const NAMES: &[&str] = &[
-        "Dune Part Two",
+        "Film Part Two",
         "The Batman",
         "Mr Hollands Opus",
-        "Pokémon",
+        "Créature",
         "Fin",
         "Il Divo",
         "Toy Story 5",
@@ -1258,7 +1258,7 @@ fn generated_titles(n: usize) -> Vec<String> {
         "",
         "-FLUX",
         "-NTb",
-        "-RARBG",
+        "-GRPA",
         ".mkv",
         ".mp4",
         ".m4v",
@@ -1478,7 +1478,7 @@ fn ranking_matches_the_regex_code() {
             expected_year: Some(2024),
             min_seeders: Some(3),
             resolutions: vec!["2160p".into(), "1080p".into()],
-            expected_title_tokens: title_tokens("Dune Part Two"),
+            expected_title_tokens: title_tokens("Film Part Two"),
             ..Default::default()
         },
         RankFilters {
@@ -1486,7 +1486,7 @@ fn ranking_matches_the_regex_code() {
             result_cap: 50,
             prefer_resolution: "1080p".into(),
             episode: Some([1, 5]),
-            show_tokens: title_tokens("Pokemon"),
+            show_tokens: title_tokens("Creature"),
             languages: legacy::tokens(&["ja", "en"]),
             ..Default::default()
         },

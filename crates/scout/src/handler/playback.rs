@@ -1255,7 +1255,7 @@ impl Inner {
 
     // --- cancel -----------------------------------------------------------------------------------------
 
-    /// handleCancel is DELETE /p/<ticket> (and, for parity, DELETE /<config>/play/<token>) — den#204. Both
+    /// handleCancel is DELETE /p/<ticket> (and, for parity, DELETE /<config>/play/<token>). Both
     /// routes open to the same target as their GET siblings and share resolveCancel.
     pub(super) async fn handle_cancel(self: &Arc<Self>, req: &Request<Bytes>, path: &str) -> Resp {
         let parts = split_path(path);

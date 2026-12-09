@@ -1005,7 +1005,7 @@ async fn routes_reject_non_read_methods() {
         assert_eq!(got.status(), 405, "{m} /play");
         assert!(!hdr(&got, "allow").is_empty(), "{m} /play: 405 without an Allow header");
     }
-    // DELETE is den#204's cancel route, not a plain read: it is handled, never 405'd — and against a store
+    // DELETE is the cancel route, not a plain read: it is handled, never 405'd — and against a store
     // that cannot cancel (the fake here has no Cancel method) it answers 501, not a resolve.
     assert_eq!(method(&h, http::Method::DELETE, &play_path, &[]).await.status(), 501, "DELETE /play");
     assert_eq!(resolves.load(Ordering::SeqCst), 1, "a non-GET verb reached the debrid");

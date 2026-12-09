@@ -332,7 +332,7 @@ fn rank_streams() {
                 s.seeders = intp(10);
                 s.size_bytes = intp(90 * GIB);
             }),
-            rs("V 2160p WEB YIFY", |s| {
+            rs("V 2160p WEB GRPX", |s| {
                 s.cached = true;
                 s.seeders = intp(10);
                 s.size_bytes = intp(5 * GIB);
@@ -345,7 +345,7 @@ fn rank_streams() {
             resolutions: vec!["2160p".into()],
             min_seeders: intp(1),
             max_size_gb: intp(40),
-            exclude_regex: "yify".into(),
+            exclude_regex: "grpx".into(),
             ..Default::default()
         },
     );

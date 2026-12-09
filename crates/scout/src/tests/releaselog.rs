@@ -72,7 +72,7 @@ async fn each_episode_logs_its_own_state_changes() {
         d.cache = deps_cache.clone();
         d.make_stores = shared_stores(shared.clone());
     }));
-    let title = "Rebecka.Martinsson.S02.1080p.AMZN.WEB-DL.DD+2.0.H.264-playWEB";
+    let title = "Show.Name.S02.1080p.AMZN.WEB-DL.DD+2.0.H.264-GROUP";
     let log = Capture::start();
     // The episode coordinates are identity, off by default: this test reads which episode each line is about.
     set_log_identity(true);

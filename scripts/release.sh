@@ -168,4 +168,4 @@ fi
     exit 1
 }
 echo "v$version is signed and published. Deploy with:"
-echo "  ssh root@pve 'incus exec den -- env TUF_ROOT=/var/lib/den/sigstore den-update ${slug#*/}'"
+echo "  den-update ${slug#*/}   (on the host that runs the stack; see deploy docs)"

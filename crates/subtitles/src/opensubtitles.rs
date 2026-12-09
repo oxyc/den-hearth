@@ -951,18 +951,18 @@ mod tests {
     /// (which only the sort's stability orders).
     fn varied_candidates() -> Vec<Subtitle> {
         const RELEASES: &[&str] = &[
-            "Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3",
-            "dune part two 2024 2160p BluRay REMUX HEVC-grp3",
-            "Dune.Part.Two.2024.720p.HDTV.x264-OTHER",
-            "Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3.mkv",
-            "Dune.Part.Two.2024.DUBBED.1080p.WEB-DL.x265-GRP3",
-            "Dune-Part-Two.2024.480p.DVDRip.XviD",
+            "Film.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3",
+            "film part two 2024 2160p BluRay REMUX HEVC-grp3",
+            "Film.Part.Two.2024.720p.HDTV.x264-OTHER",
+            "Film.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3.mkv",
+            "Film.Part.Two.2024.DUBBED.1080p.WEB-DL.x265-GRP3",
+            "Film-Part-Two.2024.480p.DVDRip.XviD",
             "",
             "Random.CAM",
-            "DUNE.PART.TWO.2024.1080P.BLURAY.X264-GRP3",
-            "Dune.Part.Two.2024.WEBRip.AVC-Grp3.srt",
-            "Dune.Part.Two.dub.2024.HDRip",
-            "dune_part_two_2024_web_h265-grp9",
+            "FILM.PART.TWO.2024.1080P.BLURAY.X264-GRP3",
+            "Film.Part.Two.2024.WEBRip.AVC-Grp3.srt",
+            "Film.Part.Two.dub.2024.HDRip",
+            "film_part_two_2024_web_h265-grp9",
         ];
         let mut state = 0x2545_f491_4f6c_dd1du64;
         let mut next = move || {
@@ -1003,8 +1003,8 @@ mod tests {
             rank(&mut subs, filename);
             subs.iter().map(|s| s.file_id).collect::<Vec<_>>()
         };
-        let with_group = order(Some("Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3.mkv"));
-        let no_group = order(Some("dune part two 2024 720p hdtv x264.mkv"));
+        let with_group = order(Some("Film.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3.mkv"));
+        let no_group = order(Some("film part two 2024 720p hdtv x264.mkv"));
         let none = order(None);
         assert_eq!(with_group, EXPECTED_WITH_GROUP);
         assert_eq!(no_group, EXPECTED_NO_GROUP);

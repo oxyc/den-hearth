@@ -16,7 +16,7 @@ fn base(req: &reqwest::Request) -> String {
 }
 
 // Decoding `queued_id`: createtorrent answering it rather than `torrent_id` used to fall through to the
-// generic "no torrent_id" DeadLinkError (stores.go, pre-den#204), which the client blacklisted a release
+// generic "no torrent_id" DeadLinkError (stores.go, before queued_id was decoded), which the client blacklisted a release
 // over while TorBox still held the add and would start it eventually. addMagnet must read it as a
 // genuine success — a torrent id of 0 is not "nothing happened".
 #[tokio::test]
@@ -231,7 +231,7 @@ async fn add_magnet_already_queued_but_hash_missing_from_listing_stays_a_dead_li
     );
 }
 
-// /play answers 202 for a release TorBox queued, never 404 — den#204.
+// /play answers 202 for a release TorBox queued, never 404.
 #[tokio::test]
 async fn play_queued_add_answers_202() {
     let hash = "b".repeat(40);

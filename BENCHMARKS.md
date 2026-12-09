@@ -1,6 +1,6 @@
 # Benchmarks
 
-Every optimisation in [oxyc/den#282](https://github.com/oxyc/den/issues/282) is judged against what is measured here:
+Every optimisation is judged against what is measured here:
 measure first, adopt complexity only for about 2x on the target workload. This page says how to re-run each harness and
 holds the baseline tables. The raw results are JSONL under `bench/results/`, one object per benchmark or case.
 
@@ -349,7 +349,7 @@ the container because Linux's loopback and veth are faster than macOS's loopback
 
 ### Allocators
 
-Does another global allocator, or glibc tuning, pay for itself ([#282](https://github.com/oxyc/den/issues/282))? Four
+Does another global allocator, or glibc tuning, pay for itself? Four
 builds of the same code through the container run above, six full runs each (24 in all, order rotated; the closed
 experiment is [#22](https://github.com/oxyc/den-hearth/pull/22), branch `perf/allocator`, with the per-run tables in
 `bench/results/allocator/tables.md`): glibc, glibc with `MALLOC_ARENA_MAX=2`, mimalloc 0.1.52, and jemalloc 5.3.1

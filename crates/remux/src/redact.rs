@@ -76,7 +76,7 @@ pub use den_http::log::request_id;
 mod tests {
     use super::*;
 
-    const INSTALL: &str = "http://192.168.86.193:8080/eyJzZWFsZWQiOiJ4In0";
+    const INSTALL: &str = "http://192.168.1.20:8080/eyJzZWFsZWQiOiJ4In0";
 
     #[test]
     fn the_install_url_never_survives() {
@@ -84,7 +84,7 @@ mod tests {
             format!("scout list failed: error sending request for url ({INSTALL}/stream/movie/tt1.json)");
         let s = scrub(&line, &[INSTALL]);
         assert!(!s.contains("eyJzZWFsZWQ"), "{s}");
-        assert!(!s.contains("192.168.86.193"), "{s}");
+        assert!(!s.contains("192.168.1.20"), "{s}");
         // The config segment alone — no scheme, no host — is still a secret.
         let bare = scrub("bad config eyJzZWFsZWQiOiJ4In0 rejected", &["eyJzZWFsZWQiOiJ4In0"]);
         assert_eq!(bare, "bad config <scout> rejected");

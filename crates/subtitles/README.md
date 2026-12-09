@@ -221,8 +221,8 @@ it optional (`.env.example` lists the same):
 | `METRICS_TOKEN` | unset (`/metrics` 404s) | Bearer token for `/metrics`. |
 | `LOG_REQUESTS` | unset (off; `0` is off too) | One stderr line per request, `<METHOD> <path> <status> <ms>ms`, with the config segment as `<config>` and no query string. |
 | `LOG_IDENTITY` | unset (on; `0`/`false`/`off`/`no` turns it off) | Whether the decision-log lines below (`event=rank`/`serve`/`sync`/`translate`) may carry identity fields — title id, season/episode, file ids, language, release names. Off drops those fields only; the rest of each line (event, outcome, reason, timing, `rid`) is unaffected. |
-| `SCOUT_ORIGINS` | unset (Tier 2 off) | Comma-separated den-scout origins (`http://192.168.86.193:8080`) a `?resync=` target may be at — the origin of the stream URLs scout hands the app. |
-| `SCOUT_ALIASES` | unset | `<public origin>=<LAN origin>` pairs (`https://d-play.oxy.fi=http://192.168.86.193:8080`): a resync target on scout's public name is fetched at its LAN address, so two services on one box never go through the WAN and the tunnel. Both sides must also be in `SCOUT_ORIGINS`. |
+| `SCOUT_ORIGINS` | unset (Tier 2 off) | Comma-separated den-scout origins (`http://192.0.2.10:8080`) a `?resync=` target may be at — the origin of the stream URLs scout hands the app. |
+| `SCOUT_ALIASES` | unset | `<public origin>=<LAN origin>` pairs (`https://play.example=http://192.0.2.10:8080`): a resync target on scout's public name is fetched at its LAN address, so two services on one box never go through the WAN and the tunnel. Both sides must also be in `SCOUT_ORIGINS`. |
 | `ALASS_PATH` | `alass` (image: `/usr/local/bin/alass`) | The `alass` binary for Tier-1 reference and Tier-2 audio sync. |
 | `FFMPEG_PATH` | `ffmpeg` (image: `/usr/local/bin/ffmpeg`) | The purpose-built software `ffmpeg` binary used to extract Tier-2's bounded partial-audio sample. |
 

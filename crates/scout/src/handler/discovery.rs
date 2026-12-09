@@ -1362,7 +1362,7 @@ mod managed_audio_tests {
         stream
     }
 
-    // The Sopranos S02E12 release: Russian first, English second. An untagged track, or a repeated language, made
+    // The Show S02E12 release: Russian first, English second. An untagged track, or a repeated language, made
     // the probe's de-duplicated set a wrong list of indices, and the choice fell back to TorBox's track 0 (Russian).
     #[test]
     fn a_wanted_language_is_found_by_track_position_despite_untagged_or_repeated_tracks() {

@@ -2700,7 +2700,7 @@ impl Store for TorBoxStore {
     }
 
     /// Go `torBoxStore.Cancel` drops (or reannounces) the release this account is fetching for infoHash. See
-    /// `CancelOutcome` for what each answer means, and den#204 for the safety rules the route layers on top:
+    /// `CancelOutcome` for what each answer means, and the safety rules the route layers on top:
     /// never a torrent scout did not add, never one already finished — both checked here — and never one a
     /// sibling queue entry still needs, which only the CLIENT can know and so is not this store's job.
     async fn cancel(&self, info_hash: &str, reannounce: bool) -> Option<Result<CancelOutcome, StoreError>> {

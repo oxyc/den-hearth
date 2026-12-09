@@ -13,7 +13,7 @@ use crate::scrape::{parse_seeders, parse_size, DoError, Doer, ScrapeQuery, Scrap
 use super::mock::{resp, MockDoer};
 
 const TORRENTIO_FIXTURE: &str = r#"{"streams":[
-{"name":"Torrentio\n4k HDR","title":"The.Movie.2024.2160p.WEB-DL.DDP5.1.DV.HDR.HEVC-GROUP\n👤 142 💾 18.4 GB ⚙️ ThePirateBay","infoHash":"AABBCCDDEEFF00112233445566778899AABBCCDD","fileIdx":0},
+{"name":"Torrentio\n4k HDR","title":"The.Movie.2024.2160p.WEB-DL.DDP5.1.DV.HDR.HEVC-GROUP\n👤 142 💾 18.4 GB ⚙️ SiteA","infoHash":"AABBCCDDEEFF00112233445566778899AABBCCDD","fileIdx":0},
 {"name":"Torrentio","title":"already resolved somehow"},
 {"infoHash":"bbbbccddeeff00112233445566778899aabbccdd","behaviorHints":{"filename":"Exact.Name.mkv","videoSize":2048}},
 "garbage"

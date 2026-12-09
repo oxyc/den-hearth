@@ -83,7 +83,7 @@ fn rank_streams_for_the_browser_that_asked() {
     }
 }
 
-/// A guest's Chrome on macOS, one episode's list (The Sopranos S02E05, 2026-11-14): a 3.5 GB H.264 "4K" ranked
+/// A guest's Chrome on macOS, one episode's list (The Show S02E05, 2026-11-14): a 3.5 GB H.264 "4K" ranked
 /// first and never played, and a 0.9 GB 10-bit x265 re-encode won the pick over the Blu-ray and web releases,
 /// because converting their DTS or DD+ cost more than their source and three times their size were worth.
 #[test]
@@ -95,12 +95,12 @@ fn rank_a_bigger_release_of_one_resolution_above_a_small_re_encode() {
             s.size_bytes = size;
         })
     };
-    let remux = release("The.Sopranos.S02E05.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-EPSiLON.mkv", gb(10.4));
-    let bluray = release("The.Sopranos.S02E05.1080p.BluRay.x264.DTS-SbR.mkv", gb(4.4));
-    let web = release("The.Sopranos.S02E05.1080p.WEB-DL.DD+5.1.H.264-NTb.mkv", gb(2.9));
-    let fake_4k = release("The.Sopranos.S02E05.2160p.WEB-DL.H.264.AAC-XEBEC.mp4", gb(3.5));
-    let hazmatt = release("The Sopranos S02E05 1080p Bluray 10bit x265 AAC 5.1 HazMatt.mkv", gb(0.87));
-    let small = release("The.Sopranos.S02E05.1080p.BluRay.x264.AAC-YTS.mp4", gb(0.41));
+    let remux = release("The.Show.S02E05.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-GRPA.mkv", gb(10.4));
+    let bluray = release("The.Show.S02E05.1080p.BluRay.x264.DTS-GRPE.mkv", gb(4.4));
+    let web = release("The.Show.S02E05.1080p.WEB-DL.DD+5.1.H.264-NTb.mkv", gb(2.9));
+    let fake_4k = release("The.Show.S02E05.2160p.WEB-DL.H.264.AAC-GRPB.mp4", gb(3.5));
+    let hazmatt = release("The Show S02E05 1080p Bluray 10bit x265 AAC 5.1 GRPD.mkv", gb(0.87));
+    let small = release("The.Show.S02E05.1080p.BluRay.x264.AAC-GRPC.mp4", gb(0.41));
     let all = [fake_4k.clone(), hazmatt.clone(), small.clone(), web.clone(), bluray.clone(), remux.clone()];
     let got = titles(&rank_streams(
         &all,
@@ -115,7 +115,7 @@ fn rank_a_bigger_release_of_one_resolution_above_a_small_re_encode() {
 }
 
 /// An install that prefers 2160p sank every other resolution below the "2160p H.264" re-encode, so it led the list
-/// although its score ranks it as 1080p (The Sopranos S01E01, 2026-11-15). A starved "4K" is a 1080p release to the
+/// although its score ranks it as 1080p (The Show S01E01, 2026-11-15). A starved "4K" is a 1080p release to the
 /// preference and the resolutions filter too, and a real 4K keeps the preference.
 #[test]
 fn a_starved_4k_does_not_ride_a_2160p_preference() {
@@ -126,8 +126,8 @@ fn a_starved_4k_does_not_ride_a_2160p_preference() {
             s.size_bytes = size;
         })
     };
-    let fake = release("The Sopranos S01E01 2160p H.264 (moviesbyrizzoconv).mp4", gb(4.0));
-    let remux = release("The.Sopranos.S01E01.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-NOGRP.mkv", gb(14.3));
+    let fake = release("The Show S01E01 2160p H.264 (somesiteconv).mp4", gb(4.0));
+    let remux = release("The.Show.S01E01.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-NOGRP.mkv", gb(14.3));
     let real = release("Show.S01E01.2160p.WEB-DL.DDP5.1.HEVC-X.mkv", gb(8.0));
     let ranked = |all: &[RawStream], prefer: &str, resolutions: Vec<String>| {
         titles(&rank_streams(

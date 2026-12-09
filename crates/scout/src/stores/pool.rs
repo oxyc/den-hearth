@@ -254,7 +254,7 @@ impl StorePool {
             // errAddQueued ranks with errAddInFlight for the same reason: TorBox accepted this add too, it is
             // merely parked behind the account's slot limit rather than unanswered — "coming", not refused and
             // not dead. Without this a parked add fell through to the generic dead_link below the moment any
-            // OTHER configured store also failed, which is exactly the regression den#204 decoding queued_id
+            // OTHER configured store also failed, which is exactly the regression that decoding queued_id
             // was meant to remove.
             if coming.is_none() && matches!(err, StoreError::AddInFlight | StoreError::AddQueued) {
                 coming = Some(err.clone());

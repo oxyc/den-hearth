@@ -1,4 +1,4 @@
-//! Intro and credits detection for series episodes (oxyc/den#227): Jellyfin Intro Skipper's audio-fingerprint
+//! Intro and credits detection for series episodes: Jellyfin Intro Skipper's audio-fingerprint
 //! method, on the box, for the shows SkipDB has no times for.
 //!
 //!   POST /remux/segments/scan {imdb, season, episode, scout?}   X-Den-Segments-Key, or a valid `scout` install

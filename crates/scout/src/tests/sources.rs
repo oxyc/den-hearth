@@ -89,7 +89,7 @@ fn public_addr() {
         ("10.0.0.1", false),
         ("172.16.5.4", false),
         // den itself
-        ("192.168.86.193", false),
+        ("192.168.1.20", false),
         ("127.0.0.1", false),
         // cloud metadata
         ("169.254.169.254", false),
@@ -290,7 +290,7 @@ async fn source_client_refuses_an_ip_literal_on_the_first_request() {
         "https://127.0.0.1:1/manifest.json",
         "https://[::1]:1/manifest.json",
         "https://10.0.0.5/cfg",
-        "https://192.168.86.193:8080/",
+        "https://192.168.1.20:8080/",
         "https://169.254.169.254/latest/meta-data/",
         "https://100.101.102.103/cfg",
         "https://[::ffff:127.0.0.1]/cfg",
