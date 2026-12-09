@@ -19,10 +19,6 @@ use crate::stores::{
 };
 use crate::util::key_hash;
 
-/// Go `errScoutSide`: a refusal scout made itself (its own add allowance, an add already in flight), not
-/// one the service made. `recordRefusal` must never remember it.
-pub(crate) const ERR_SCOUT_SIDE: &str = "refused by scout, not by the service";
-
 /// Go `addAttemptTTL` (stores.go:817): how long an add attempt marker stays live.
 pub(crate) const ADD_ATTEMPT_TTL: Duration = Duration::from_secs(90);
 /// Go `queuedTTL` (stores.go:895): how long a queued-transfer marker stays live.

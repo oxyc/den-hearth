@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::cache::CacheClass;
 use crate::handler::{write_queued, Inner, Resp};
-use crate::stores::{ResolveTarget, StoreStatus};
+use crate::store::{ResolveTarget, StoreStatus};
 
 /// How long /play remembers answering "downloading" for a file, so the next poll skips the held step and
 /// asks status straight away. Refreshed by every such answer, so it lasts as long as the polling does and

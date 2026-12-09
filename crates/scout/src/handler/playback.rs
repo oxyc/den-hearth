@@ -1454,7 +1454,7 @@ pub(super) fn write_cancel_outcome(
     target: &ResolveTarget,
     request_id: &str,
     started: Instant,
-    outcome: &crate::stores::CancelOutcome,
+    outcome: &crate::store::CancelOutcome,
 ) -> Resp {
     match outcome.reason.as_str() {
         "finished" | "not_ours" => {

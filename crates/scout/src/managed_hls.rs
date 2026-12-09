@@ -19,9 +19,9 @@ use crate::loglimit::log_limited;
 use crate::managed_subtitles::Sidecar;
 use crate::metrics::metrics;
 use crate::scrape::Doer;
+use crate::store::{ResolveTarget, StoreError};
 use crate::stores::refusal::{is_torrent_gone, refusal_is_about_the_account};
 use crate::stores::torbox::{TorBoxStore, TORBOX_API};
-use crate::stores::{ResolveTarget, StoreError};
 
 const CREATE_STREAM_URL: &str = "https://api.torbox.app/v1/api/stream/createstream";
 const CREATE_BODY_LIMIT: usize = 64 << 10;
@@ -533,7 +533,7 @@ impl ManagedHlsResolver for TorBoxManagedHls {
     }
 }
 
-fn classify_store_error(error: crate::stores::StoreError) -> ManagedHlsError {
+fn classify_store_error(error: crate::store::StoreError) -> ManagedHlsError {
     if is_torrent_gone(&error) {
         ManagedHlsError::NotFound
     } else if matches!(
@@ -922,7 +922,7 @@ mod tests {
 
     #[test]
     fn item_preparation_log_names_which_store_answer_ended_it_and_nothing_else() {
-        use crate::stores::{dead_link, unavailable};
+        use crate::store::{dead_link, unavailable};
         let backoff =
             unavailable(DebridService::TorBox, "createtorrent http 400 secret-detail (backing off)", 0);
         let cases = [
@@ -932,7 +932,7 @@ mod tests {
             (dead_link("torbox createtorrent http 400 secret-detail"), "add_failed"),
             (unavailable(DebridService::TorBox, "mylist gave no usable answer", 0), "mylist_unusable"),
             (
-                StoreError::ScoutSide(crate::stores::StoreUnavailableError {
+                StoreError::ScoutSide(crate::store::StoreUnavailableError {
                     service: DebridService::TorBox,
                     reason: "secret-detail".to_owned(),
                     status: 0,

@@ -26,7 +26,7 @@ use crate::id::StreamId;
 use crate::loglimit::log_limited;
 use crate::rank::{RankDebug, RawStream, GIB};
 use crate::scrape::ScrapeQuery;
-use crate::stores::ResolveTarget;
+use crate::store::ResolveTarget;
 
 /// Go `maxLoggedTitle`: a release name in a log line is cut here; the line must stay one line.
 pub const MAX_LOGGED_TITLE: usize = 140;

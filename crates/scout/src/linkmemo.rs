@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use crate::config::Config;
-use crate::stores::ResolveTarget;
+use crate::store::ResolveTarget;
 use crate::util::key_hash;
 
 /// Go `linkMemoTTL`: how long a minted playback link is reused before /play mints another.

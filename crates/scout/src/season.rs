@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use fancy_regex::{Captures, Regex as FancyRegex, RegexBuilder as FancyRegexBuilder};
 
 use crate::rank::re2;
-use crate::stores::StoreError;
+use crate::store::StoreError;
 
 /// fancy-regex gives up on a match after this many backtracks and reports an error, where Go's regexp2 has no
 /// limit and always answers. Callers read an error as "no match", so with the default (1,000,000) a long enough

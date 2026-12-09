@@ -76,13 +76,14 @@ use crate::releaselog::ReleaseAnswer;
 use crate::reqlog::redact_path;
 use crate::resolver::Resolver;
 use crate::scrape::{scrape_covered_until, Doer, LateAnswers, ScrapeQuery, Scraper, LATE_GRACE};
+use crate::store::{
+    CacheTruth, ProviderStatus, ResolveTarget, Store, StoreError, StoreStatus, StoreUnavailableError,
+    FETCH_DOWNLOADING, FETCH_QUEUED,
+};
+use crate::stores::join_all;
 use crate::stores::pool::{has_cache_truth, status_outcome_among, StorePool};
 use crate::stores::refusal::{as_unavailable, refusal_scope, scout_side_reason};
 use crate::stores::torbox::health::{DebridDown, DebridState};
-use crate::stores::{
-    join_all, CacheTruth, ProviderStatus, ResolveTarget, Store, StoreError, StoreStatus,
-    StoreUnavailableError, FETCH_DOWNLOADING, FETCH_QUEUED,
-};
 use crate::ticket::{TicketError, TicketKeys, TICKET_ROUTE};
 use crate::util::{etag_hex, fold_json_keys, key_hash, Shape, LEAF};
 use crate::validate::{validate_debrid_token, ValidateResult, MAX_VALIDATE_BODY, VALIDATE_BUDGET};

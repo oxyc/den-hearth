@@ -45,6 +45,7 @@ pub mod scrape;
 pub mod seal;
 pub mod season;
 pub mod sources;
+pub mod store;
 pub mod stores;
 pub mod ticket;
 mod traits;

@@ -24,8 +24,8 @@ use crate::manifest::manifest_version;
 use crate::runtime::{shared_runtime, ScoutRuntime};
 use crate::scrape::{make_scrapers, new_source_doer, DoError, Doer, Scraper};
 use crate::seal::{parse_seal_keyring, SealKeyring};
+use crate::store::Store;
 use crate::stores::pool::build_stores;
-use crate::stores::Store;
 use crate::ticket::DEFAULT_PLAY_TICKET_TTL;
 use crate::upstreampause::pause_on_refusal;
 

@@ -17,7 +17,7 @@ use http::StatusCode;
 use crate::decisionlog::{decision_line, resolve_suffix};
 use crate::handler::Resp;
 use crate::loglimit::emit;
-use crate::stores::ResolveTarget;
+use crate::store::ResolveTarget;
 
 /// How many releases' states are remembered. A season pack polled for every episode is one entry per episode; past
 /// the cap the longest-remembered goes, and its next answer logs again as a first sight.

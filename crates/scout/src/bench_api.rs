@@ -19,7 +19,7 @@ use crate::probe::Probe;
 use crate::rank::{self, RankFilters, RawStream};
 use crate::scrape::{DoError, ScrapeQuery, Scraper};
 use crate::season::{self, TorrentFile};
-use crate::stores::{ProviderStatus, ResolveTarget, Store, StoreError};
+use crate::store::{ProviderStatus, ResolveTarget, Store, StoreError};
 
 /// A movie request: the filters a configured install sets, a release year and the title's tokens.
 pub fn rank_movie(streams: &[RawStream]) -> Vec<RawStream> {

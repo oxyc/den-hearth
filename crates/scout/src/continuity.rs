@@ -17,7 +17,7 @@ use crate::handler::to_json;
 use crate::id::StreamId;
 use crate::locator::SourceLocator;
 use crate::rank::RawStream;
-use crate::stores::ResolveTarget;
+use crate::store::ResolveTarget;
 use crate::util::key_hash;
 
 const LEDGER_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);

@@ -7,9 +7,9 @@ use tokio::time::{timeout_at, Instant};
 use crate::loglimit::log_limited;
 use crate::scrape::Doer;
 use crate::season::TorrentFile;
+use crate::store::ResolveTarget;
 use crate::stores::realdebrid::rd_torrent_key;
 use crate::stores::refusal::transport_kind;
-use crate::stores::ResolveTarget;
 use crate::util::go_url_parse;
 
 /// How long /play waits on the check of a link it just minted. One ranged GET for a single byte; a CDN

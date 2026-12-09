@@ -30,9 +30,9 @@ use crate::handler::{
 use crate::id::{parse_stream_id, StreamId};
 use crate::metrics::metrics;
 use crate::rank::RawStream;
+use crate::store::CacheTruth;
 use crate::stores::pool::{config_has_service, has_cache_truth, StorePool};
 use crate::stores::torbox::CACHE_BATCH;
-use crate::stores::CacheTruth;
 use crate::util::{fold_json_keys, key_hash, Shape, LEAF};
 
 /// The TV's verdict lifetimes, asymmetric for its reason: a title with streams keeps them, while a

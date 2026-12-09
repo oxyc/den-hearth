@@ -18,7 +18,7 @@ use crate::probe::ProbeFact;
 use crate::rank::{
     quality_score_ref, rank_streams_debug, ranked_resolution, RankFilters, RawStream, GIB, PREFERENCE_SINK,
 };
-use crate::stores::{CacheTruth, ResolveTarget};
+use crate::store::{CacheTruth, ResolveTarget};
 
 /// Go `probeTopN`: how many of the ranked releases get probed. The list is already in the order the client will show,
 /// so the ones a viewer actually considers are at the top — probing all twenty would spend a debrid resolve
