@@ -3,7 +3,7 @@
  *   • TweetNaCl 1.0.3  (nacl.box = X25519 + XSalsa20-Poly1305)  https://github.com/dchest/tweetnacl-js  (public domain)
  *   • BlakeJS  1.2.1   (blake2b)                                https://github.com/dcposch/blakejs      (CC0/MIT)
  * Bundled with esbuild, minify OFF, names kept — so anyone can read and verify it against upstream.
- * It implements libsodium crypto_box_seal; see den-scout/docs/SEALED-CONFIG.md. Exposes window.DenSeal.denSeal.
+ * It implements libsodium crypto_box_seal; see docs/SEALED-CONFIG.md. Exposes window.DenSeal.denSeal.
  */
 var DenSeal = (() => {
   var __create = Object.create;

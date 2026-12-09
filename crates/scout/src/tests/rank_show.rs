@@ -4,7 +4,7 @@ use crate::rank::{rank_streams, title_overlap, title_tokens, RankFilters, RawStr
 
 use super::rank::{rs, titles};
 
-// Pokémon S1E1 as the indexers answered it on 2026-10-11, and the Horizons release Den Web auto-played.
+// Créature S1E1 as the indexers answered it on 2026-10-11, and the Horizons release Den Web auto-played.
 // Every name here is from that list; the only thing invented is which ones are cached.
 #[test]
 fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
@@ -13,18 +13,18 @@ fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
         s.cache_known = true;
     };
     let streams = [
-        rs("Pokemon.Horizons.The.Series.S01E01.The.Pendant.That.Starts.It.All.Part.One.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG.mkv", cached),
-        rs("Pokemon.Master.Journeys.The.Series.S01E01.to.Train.or.Not.to.Train!.1080p.NF.WEB-DL.DDP2.0.x264-NanDesuKa.mkv", cached),
-        rs("www.UIndex.org - Pokemon S00E82 Distant Blue Sky 1080p AMZN WEB-DL DDP2 0 H 264-Kitsune", cached),
-        rs("Pokémon Horizons - 01 (1920x1080 - Cartoon Network CA).mkv", cached),
-        rs("Pokémon (1997) - S01E01 - Pokémon - I Choose You! (1080p BluRay x265 ImE).mkv", |_| {}),
-        rs("Pokemon - Temporada 1 - 001.mp4", |_| {}),
+        rs("Creature.Horizons.The.Series.S01E01.The.Pendant.That.Starts.It.All.Part.One.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG.mkv", cached),
+        rs("Creature.Master.Journeys.The.Series.S01E01.to.Train.or.Not.to.Train!.1080p.NF.WEB-DL.DDP2.0.x264-NanDesuKa.mkv", cached),
+        rs("www.site.org - Creature S00E82 Distant Blue Sky 1080p AMZN WEB-DL DDP2 0 H 264-Kitsune", cached),
+        rs("Créature Horizons - 01 (1920x1080 - Cartoon Network CA).mkv", cached),
+        rs("Créature (1997) - S01E01 - Créature - I Choose You! (1080p BluRay x265 ImE).mkv", |_| {}),
+        rs("Creature - Temporada 1 - 001.mp4", |_| {}),
     ];
     let ranked = rank_streams(
         &streams,
         RankFilters {
             result_cap: 10,
-            show_tokens: title_tokens("Pokémon"),
+            show_tokens: title_tokens("Créature"),
             episode: Some([1, 1]),
             ..Default::default()
         },
@@ -42,16 +42,16 @@ fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
 
 #[test]
 fn other_show() {
-    let expected = title_tokens("Pokémon");
+    let expected = title_tokens("Créature");
     let cases = [
-        ("Pokemon.Horizons.The.Series.S01E01.1080p.mkv", true),
-        ("Pokémon Horizons - 01 (1920x1080).mkv", true),
+        ("Creature.Horizons.The.Series.S01E01.1080p.mkv", true),
+        ("Créature Horizons - 01 (1920x1080).mkv", true),
         // a season name reads as a spin-off: sunk, not dropped
-        ("[DragsterPS] Pokémon Indigo League E01 [1080p].mkv", true),
-        ("Pokémon (1997) - S01E01 - Pokémon - I Choose You.mkv", false),
-        ("Pokemon S01E01 Pokemon, I Choose You!.mkv", false),
+        ("[DragsterPS] Créature Indigo League E01 [1080p].mkv", true),
+        ("Créature (1997) - S01E01 - Créature - I Choose You.mkv", false),
+        ("Creature S01E01 Creature, I Choose You!.mkv", false),
         // the marker comes first: nothing to judge
-        ("EP01 Pokémon! Minä valitsen sinut!.mp4", false),
+        ("EP01 Créature! Minä valitsen sinut!.mp4", false),
         // no marker this reads
         ("[PM]Pocket_Monsters_Best_Wishes_001.mkv", false),
     ];
@@ -64,13 +64,13 @@ fn other_show() {
 #[test]
 fn other_episode() {
     let cases = [
-        ("Pokemon S00E82 Distant Blue Sky 1080p", true),
-        ("Pokemon.S01E01.1080p.mkv", false),
+        ("Creature S00E82 Distant Blue Sky 1080p", true),
+        ("Creature.S01E01.1080p.mkv", false),
         // a range holding it names it
-        ("Pokemon.S01E01-E10.1080p", false),
+        ("Creature.S01E01-E10.1080p", false),
         // a pack labels no episode
-        ("Pokemon.S01.Complete.1080p", false),
-        ("Pokemon - 001.mkv", false),
+        ("Creature.S01.Complete.1080p", false),
+        ("Creature - 001.mkv", false),
     ];
     for (title, want) in cases {
         let got = crate::rank::other_episode(title, 1, 1);
@@ -174,7 +174,7 @@ fn other_show_reads_season_words_in_the_languages_releases_use() {
 #[test]
 fn title_tokens_folds_diacritics() {
     assert!(
-        title_overlap("Pokemon.S04E25.From.Ghost.to.Ghost.mkv", &title_tokens("Pokémon")),
-        "Pokémon and Pokemon are the same word"
+        title_overlap("Creature.S04E25.From.Ghost.to.Ghost.mkv", &title_tokens("Créature")),
+        "Créature and Creature are the same word"
     );
 }

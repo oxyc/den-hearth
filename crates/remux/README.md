@@ -253,7 +253,7 @@ media): a seek back to a segment already pruned from scratch comes from the play
 ffmpeg. Errors, a 503 not-ready and an empty subtitle are `no-store`. A retry is a new session with its own URLs, so
 nothing cached reaches it. Login and session
 creation answer CORS only for `WEB_ORIGINS`: the Den web app on its public name, whose player plays from this
-service's tailnet address because video never goes through the Cloudflare tunnel (oxyc/den#15).
+service's direct address because video never goes through a proxying tunnel.
 
 A logged-in browser that creates a session while it already has one ends the old one (it has moved on to
 another title), and an install past `MAX_SESSIONS_PER_INSTALL` ends its oldest, so `MAX_SESSIONS` counts
@@ -277,7 +277,7 @@ in-flight result. Native system playback and remote casting require separate del
 
 ## Intro and credits detection
 
-For episodes SkipDB has no times for (oxyc/den#227), Jellyfin Intro Skipper's audio-fingerprint method
+For episodes SkipDB has no times for, Jellyfin Intro Skipper's audio-fingerprint method
 (`src/segments.rs`, which cites the thresholds taken from its source). A scan resolves the episode through
 the scout install the request names (`"scout"`, kept in memory only) or, for a keyed request, `SCOUT_INSTALL_URL`, and reads the smallest cached release, anything up to 1080p before a 4K copy. ffmpeg decodes two
 windows of its first audio track — the intro window from the start (a quarter of the runtime, at most 6 min) and
@@ -313,7 +313,7 @@ windows.
 ## Security model
 
 - **The scout install is the credential.** Every device in a Den library holds the library's plugin
-  list, scout's full install URL included (one trust level, oxyc/den#12), and the web app sends that URL
+  list, scout's full install URL included (one trust level), and the web app sends that URL
   with each session request. That URL is what every Den addon's credential is, so it admits a session on
   its own: no login, and nothing per browser or per household to configure. Scout alone decides —
   den-remux sends no key of its own for such a request — so an install scout revokes (`REVOKED_INSTALLS`,
@@ -453,7 +453,7 @@ Every variable is unprefixed; `.env.example` lists them with their defaults.
 | `REMUX_SCOUT_KEY` | — | **Secret.** Sent to scout (and only to scout's origin) as `X-Den-Remux-Key`; a scope=availability config lists and plays only with it (a full install URL doesn't need it). `/health` says `scout_key_missing` when origins are set without it. |
 | `SCOUT_INSTALL_URL` | — | Fallback when a request names no scout: an install of this service's own, sealed config included (`http://<scout>:8080/<config>`). **Secret**; never logged. |
 | `SUBTITLE_ORIGINS` | — | Origins a request's den-subtitles install, and the subtitle URLs it answers with, may be on. Empty turns subtitles off. |
-| `ORIGIN_ALIASES` | — | `<public origin>=<LAN origin>` pairs (`https://d-scout.oxy.fi=http://192.168.86.193:8080,…`). An install, play or subtitle URL on a public name is fetched at the LAN address: scout and den-subtitles are on this box, so the WAN and the tunnel never sit between them, and this service never needs the Access token the public names ask for. The public name must still be in `SCOUT_ORIGINS`/`SUBTITLE_ORIGINS`. |
+| `ORIGIN_ALIASES` | — | `<public origin>=<LAN origin>` pairs (`https://scout.example=http://192.0.2.10:8080,…`). An install, play or subtitle URL on a public name is fetched at the LAN address: scout and den-subtitles are on this box, so the WAN and the tunnel never sit between them, and this service never needs the Access token the public names ask for. The public name must still be in `SCOUT_ORIGINS`/`SUBTITLE_ORIGINS`. |
 | `BROWSER_KEY_HASHES` | — | Optional. Comma-separated hex SHA-256 of each browser key, for an availability-only scout install or `SCOUT_INSTALL_URL`. Removing one logs that browser out. |
 | `REMUX_URL_KEY` | random | **Secret.** Signs cookies and session URLs. **Set it**: unset, every restart logs the browsers out (`/health` says `url_key_ephemeral`). Rotating it kills every cookie and session URL. |
 | `MAX_SESSIONS` | `2` | Logical sessions kept at once; the next gets 429 `too_many_sessions`. Raise only after the bounded-producer image is verified in production. |
@@ -541,8 +541,8 @@ dependabot cannot bump it, so bump both lines by hand.
   remote session is bounded by it — a 4K remux will not fit. A player that sends `maxBitrate` gets a release that
   fits, or a 1080p or 720p transcode, or failing both the smallest copy; its measure is taken once, before the
   session, and nothing adapts to a link that changes mid-film (one variant, no ABR ladder).
-- **One listener.** The public `/remux/s/` listener for Cast/AirPlay (#11 §C, #31) is Caddy in front of this service,
-  deployed by oxyc/den's `deploy/`; it forwards only strict signed-session paths.
+- **One listener.** The public `/remux/s/` listener for Cast/AirPlay is Caddy in front of this service,
+  deployed alongside it; it forwards only strict signed-session paths.
 
 ### Hardware transcode
 
@@ -597,7 +597,7 @@ curl -b jar -H 'content-type: application/json' \
   -d '{"imdb":"tt0111161","scout":"http://<scout>:8080/<scoped-config>"}' http://localhost:8095/remux/session
 ```
 
-The cookie is `Secure`: a browser keeps it over HTTPS (tailscale serve) or on `localhost` only.
+The cookie is `Secure`: a browser keeps it over HTTPS (a TLS-terminating reverse proxy) or on `localhost` only.
 
 ## Tests
 

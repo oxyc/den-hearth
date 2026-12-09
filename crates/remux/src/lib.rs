@@ -382,7 +382,7 @@ where
     let path = parts.uri.path();
     let get = matches!(parts.method, Method::GET | Method::HEAD);
     match path {
-        // `/remux/health` too: under tailscale serve and on the LAN the service is mounted at `/remux`, and clients
+        // `/remux/health` too: behind a path-mounting reverse proxy and on the LAN the service is mounted at `/remux`, and clients
         // probe each route's `<url>/health` (den-spec routes-v1).
         "/health" | "/remux/health" if get => httputil::json(StatusCode::OK, &health_body(state), &[]),
         "/metrics" => den_http::metrics_response(
@@ -847,7 +847,7 @@ where
     let id = scout::title_id(&req.imdb, episode);
     // As the browser reported it, for every player. 10-bit VP9 used to be cleared for a native session because
     // nobody had played it in Apple's own player; codec lab has now done so, on an iPhone and on a Mac, and it
-    // plays (oxyc/den#37).
+    // plays.
     let rid = redact::request_id(&parts.headers);
     let audio = req.audio.as_deref().unwrap_or_default();
     let subtitle_languages = req.subtitle_languages.as_deref().unwrap_or_default();

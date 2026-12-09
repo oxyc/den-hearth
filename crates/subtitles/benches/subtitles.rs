@@ -96,7 +96,7 @@ fn candidates(n: usize) -> Vec<Subtitle> {
             hash_match: i % 17 == 0,
             downloads: (i as i64 * 7919) % 100_000,
             release: format!(
-                "Dune.Part.Two.2024.{}.WEB-DL.DDP5.1.H.264-GRP{}",
+                "Film.Part.Two.2024.{}.WEB-DL.DDP5.1.H.264-GRP{}",
                 ["1080p", "2160p", "720p"][i % 3],
                 i % 13
             ),
@@ -117,7 +117,7 @@ fn candidates(n: usize) -> Vec<Subtitle> {
 fn rank_candidates(bencher: Bencher, n: usize) {
     let subs_in = candidates(n);
     bencher.with_inputs(|| subs_in.clone()).bench_local_refs(|list| {
-        subs::rank(black_box(list), Some("Dune.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3.mkv"))
+        subs::rank(black_box(list), Some("Film.Part.Two.2024.1080p.WEB-DL.DDP5.1.H.264-GRP3.mkv"))
     });
 }
 

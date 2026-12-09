@@ -67,11 +67,11 @@ func BenchmarkRank(b *testing.B) {
 	movie := func() rankFilters {
 		return rankFilters{ExcludeCam: true, ResultCap: 100, ExpectedYear: &year, MinSeeders: &minSeeders,
 			Resolutions:         []string{"2160p", "1080p"},
-			ExpectedTitleTokens: titleTokens("Dune Part Two")}
+			ExpectedTitleTokens: titleTokens("Film Part Two")}
 	}
 	episode := func() rankFilters {
 		return rankFilters{ExcludeCam: true, ResultCap: 100, PreferResolution: "1080p",
-			Episode: &[2]int{1, 5}, ShowTokens: titleTokens("Pokemon")}
+			Episode: &[2]int{1, 5}, ShowTokens: titleTokens("Creature")}
 	}
 	for _, n := range []int{100, 500, 2000} {
 		streams := releases(b, n)

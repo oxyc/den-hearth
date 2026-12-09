@@ -11,7 +11,7 @@
 //!      DIRECT_MEDIA_CONCURRENCY / DIRECT_MEDIA_IDLE_SECS / DIRECT_MEDIA_LIFETIME_SECS bound direct streaming.
 //!      TMDB_KEY / KINOCHECK_KEY are the legacy server-side discovery keys — now a MIGRATION FALLBACK
 //!      used only when a request carries no per-install config; new installs carry a BYOK TMDB key
-//!      sealed in the URL (den-scout/docs/SEALED-CONFIG.md). Drop the env keys once installs migrate.
+//!      sealed in the URL (docs/SEALED-CONFIG.md). Drop the env keys once installs migrate.
 
 use std::env;
 use std::path::PathBuf;
@@ -55,7 +55,7 @@ pub struct Config {
     /// per-install config. New installs seal a BYOK TMDB (+ optional KinoCheck) key into the URL.
     pub tmdb_key: Option<String>,
     pub kinocheck_key: Option<String>,
-    /// Sealed config-in-URL (den-scout/docs/SEALED-CONFIG.md). `config_key` = current X25519 private key
+    /// Sealed config-in-URL (docs/SEALED-CONFIG.md). `config_key` = current X25519 private key
     /// (base64); `config_keys_prev` = comma-separated prior keys (rotation). Empty → sealed URLs disabled.
     pub config_key: String,
     pub config_keys_prev: String,

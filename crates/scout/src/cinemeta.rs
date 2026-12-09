@@ -24,7 +24,7 @@
 //!   Attack on Titan → vs [Erai-raws] Shingeki no Kyojin - 01          (romaji)              → dropped
 //!   Money Heist     → vs La.Casa.de.Papel.S01E01…                     (original title)      → dropped
 //!
-//! (Shōgun and Pokémon were dropped too, until titleTokens folded diacritics.) The whole filter is
+//! (Shōgun and Créature were dropped too, until titleTokens folded diacritics.) The whole filter is
 //! speculative for series: the junk it was written to remove has only ever been observed on movies. So no
 //! drop filter is applied to them.
 

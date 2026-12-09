@@ -15,7 +15,7 @@ pub struct Config {
     pub public_base_url: Option<String>,
     pub alass: String,
     pub ffmpeg: String,
-    /// Sealed config-in-URL (den-scout/docs/SEALED-CONFIG.md). `config_key` = current X25519 private key
+    /// Sealed config-in-URL (docs/SEALED-CONFIG.md). `config_key` = current X25519 private key
     /// (base64); `config_keys_prev` = comma-separated prior keys (rotation). Empty → sealed URLs disabled.
     pub config_key: String,
     pub config_keys_prev: String,

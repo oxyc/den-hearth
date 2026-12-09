@@ -25,18 +25,18 @@ OUT.mkdir(parents=True, exist_ok=True)
 rng = random.Random(282)
 
 FILMS = [
-    ("Dune Part Two", 2024), ("The Batman", 2022), ("Oppenheimer", 2023), ("Blade Runner 2049", 2017),
-    ("The Lord of the Rings The Fellowship of the Ring", 2001), ("Spider-Man Across the Spider-Verse", 2023),
-    ("Mad Max Fury Road", 2015), ("Inception", 2010), ("Parasite", 2019), ("Pokemon The First Movie", 1998),
+    ("Film Part Two", 2024), ("The Example Film", 2022), ("Single", 2023), ("Sequel 2049", 2017),
+    ("The Long Saga The First Chapter of the Saga", 2001), ("Hero Across the Hero-Verse", 2023),
+    ("Road Fury Road", 2015), ("Origin", 2010), ("Outsider", 2019), ("Creature The First Movie", 1998),
 ]
 RES = ["2160p", "2160p", "1080p", "1080p", "1080p", "720p", "480p", "4K", "UHD", ""]
 SRC = ["BluRay", "BluRay", "REMUX", "WEB-DL", "WEB-DL", "WEBRip", "HDTV", "BDRip", "DVDRip", "WEB", "AMZN.WEB-DL", "NF.WEB-DL"]
 CODEC = ["x264", "x265", "H.264", "H.265", "HEVC", "AV1", "XviD", "10bit.HEVC"]
 AUDIO = ["DDP5.1", "DDP5.1.Atmos", "AAC", "AC3", "DTS", "DTS-HD.MA.7.1", "TrueHD.7.1.Atmos", "FLAC", "DD+", "5.1", ""]
 HDR = ["", "", "", "HDR", "HDR10+", "DV", "DV.HDR10", "HLG", "SDR"]
-GROUP = ["FLUX", "NTb", "FraMeSToR", "TEPES", "RARBG", "YTS.MX", "SPARKS", "GalaxyRG", "EVO", "ION10", "CMRG", "Tigole", "QxR", "MeGusta"]
+GROUP = ["FLUX", "NTb", "FraMeSToR", "TEPES", "GRPA", "GRPB.XX", "SPARKS", "GalaxyRG", "EVO", "ION10", "CMRG", "Tigole", "QxR", "MeGusta"]
 JUNK = ["HDCAM", "CAMRip", "HD-TS", "TELESYNC", "HDTC", "SCR", "DVDScr", "R5", "1xBET", "AI.Upscaled", "Workprint"]
-SHOWS = ["Pokemon", "Pokemon Horizons", "Pokemon Master Journeys", "Severance", "The Bear"]
+SHOWS = ["Creature", "Creature Horizons", "Creature Master Journeys", "Show Alpha", "The Show"]
 SIZE_RE_UNITS = [("GB", 1 << 30), ("GiB", 1 << 30), ("MB", 1 << 20)]
 
 
@@ -92,7 +92,7 @@ def stremio(rel):
             desc += f"\U0001F464 {r['seeders']} "
         if r["size"]:
             desc += f"\U0001F4BE {gb:.2f} GB "
-        desc += "⚙️ " + rng.choice(["ThePirateBay", "YTS", "1337x", "EZTV", "RARBG"])
+        desc += "⚙️ " + rng.choice(["SiteA", "SiteB", "SiteC", "SiteD", "SiteE"])
         s = {"name": "Torrentio\n" + rng.choice(["4k", "1080p", "720p"]), "title": desc, "infoHash": r["hash"].upper() if i % 7 == 0 else r["hash"]}
         if i % 3 == 0:
             s["fileIdx"] = rng.randrange(0, 40)

@@ -747,7 +747,7 @@ fn to_stremio_stream(
         )
     });
     // Counted here rather than at the scrape: this is the one place every stream a client is actually
-    // offered passes through, which is the population oxyc/den#26 estimates and nothing measures.
+    // offered passes through, which is the population an estimate can only guess at.
     metrics().release(&attrs);
     StreamOut {
         name: presented.as_ref().map_or_else(|| "Den Scout".to_owned(), |p| p.name.clone()),
@@ -1565,7 +1565,7 @@ impl Inner {
             return config_key_invalid();
         }
         // DELETE cancels (or, with ?op=reannounce, reannounces) the release a ticket or a legacy play token
-        // names — den#204. Matched ahead of the GET/HEAD-only gate below, which otherwise answers every other
+        // names. Matched ahead of the GET/HEAD-only gate below, which otherwise answers every other
         // verb with 405; cancel is the one route besides /validate and /availability that is not a read.
         if req.method() == Method::DELETE {
             return self.handle_cancel(req, &path).await;
@@ -1647,7 +1647,7 @@ impl Inner {
     // Probe, play, and cancellation orchestration live in handler::playback.
     // --- /account ---------------------------------------------------------------------------------------
 
-    /// handleAccount is GET /<config>/account — den#204: one quiet line of slot and allowance usage per
+    /// handleAccount is GET /<config>/account: one quiet line of slot and allowance usage per
     /// configured debrid account, in configured order. A non-TorBox account answers with its service name and
     /// nothing else: Real-Debrid and Premiumize publish no comparable facts.
     async fn handle_account(&self, req: &Request<Bytes>, config_blob: &str) -> Resp {
@@ -1928,7 +1928,7 @@ fn known_file_size(pool: &StorePool, rt: &ResolveTarget) -> Option<i64> {
 }
 
 /// Go `torboxPlanName` maps TorBox's plan code (user/me's `plan`) to a name for the account line. No slot-count
-/// table — den#204's owner decision was to show "N active" alone rather than guess a plan's slot ceiling.
+/// table — the decision is to show "N active" alone rather than guess a plan's slot ceiling.
 pub(crate) fn torbox_plan_name(plan: i64) -> &'static str {
     match plan {
         0 => "free",

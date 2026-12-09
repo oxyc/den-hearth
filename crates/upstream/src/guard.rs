@@ -153,7 +153,7 @@ mod tests {
         for refused in [
             "http://127.0.0.1:9/x",
             "http://169.254.169.254/latest/meta-data",
-            "http://192.168.86.193:8080/x",
+            "http://192.168.1.20:8080/x",
             "http://100.64.0.1/x",
             "http://[::1]/x",
             "http://[fd7a:115c:a1e0::1]/x",
