@@ -638,9 +638,10 @@ fn row(tracked: &Tracked) -> Value {
     json!({"kind": "set", "schema": 2, "name": format!("download:{}", item.key), "values": values})
 }
 
-/// One den-core op through its JSON contract, the one both clients call.
+/// One den-core provider-policy op through its JSON contract.
 fn core(request: Value) -> Option<Value> {
-    let mut answer: Value = serde_json::from_str(&den_sync::evaluate(&request.to_string())).ok()?;
+    let mut answer: Value =
+        serde_json::from_str(&den_provider_policy::evaluate(&request.to_string())).ok()?;
     match answer.get_mut("ok") {
         Some(ok) => Some(ok.take()),
         None => {

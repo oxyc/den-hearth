@@ -742,7 +742,7 @@ fn gate(
         "phase":phase(state),
         "minimumClientGeneration":state.marker.as_ref().and_then(|m| m["minimumClientGeneration"].as_u64()).unwrap_or(MINIMUM_CLIENT_GENERATION),
     });
-    let answer = den_sync::hearth_jobs_gate(&input)
+    let answer = den_provider_policy::hearth_jobs_gate(&input)
         .map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "bad_client")))?;
     let status = answer["status"].as_u64().and_then(|value| u16::try_from(value).ok()).unwrap_or(500);
     if status == 200 {
@@ -1559,7 +1559,7 @@ fn release_work_reference(state: &mut State, job_id: &str) -> Option<bool> {
         .find(|reference| reference["jobId"] == job_id && reference["status"] == "active")?["workId"]
         .as_str()?
         .to_owned();
-    let released = den_sync::hearth_jobs_release(&json!({
+    let released = den_provider_policy::hearth_jobs_release(&json!({
         "jobId":job_id,"workReferences":state.work_references,
     }))
     .ok()?;
@@ -1942,10 +1942,11 @@ fn commit_cutover(
         "discardedStoredFields":input["discardedStoredFields"],
         "activatedAt":input["activatedAt"],
     });
-    let converted = den_sync::hearth_jobs_convert(&conversion).map_err(|code| match code.as_str() {
-        "legacy_fence_not_acknowledged" => (StatusCode::CONFLICT, "legacy_fence_not_acknowledged"),
-        _ => (StatusCode::BAD_REQUEST, "bad_conversion"),
-    })?;
+    let converted =
+        den_provider_policy::hearth_jobs_convert(&conversion).map_err(|code| match code.as_str() {
+            "legacy_fence_not_acknowledged" => (StatusCode::CONFLICT, "legacy_fence_not_acknowledged"),
+            _ => (StatusCode::BAD_REQUEST, "bad_conversion"),
+        })?;
     let mut candidate = state.clone();
     candidate.marker = Some(converted["marker"].clone());
     candidate.requests = array(&converted, "requests")?;
