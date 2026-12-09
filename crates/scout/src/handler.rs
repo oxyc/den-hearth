@@ -786,6 +786,33 @@ pub(crate) fn rd_only(config: &Config) -> bool {
     !config.debrid.is_empty() && config.debrid.iter().all(|d| d.service == DebridService::RealDebrid)
 }
 
+/// Marks a request Hearth makes to Scout from inside its own process (Remux's and Subtitles' calls at Hearth's own
+/// bases): a Den caller, whatever headers it happens to carry.
+#[derive(Clone, Copy, Debug)]
+pub struct InProcessCaller;
+
+/// The query parameters only a Den client sends to a stream list.
+const DEN_QUERY: [&str; 5] =
+    ["denSourcePresentationClient", "denInterfaceLocale", "fresh", "allowCinema", "debug"];
+
+/// Whether a stream-list request comes from a Den client, which is served the whole list as it always was. Every Den
+/// caller carries at least one of these: the Apple apps' `AddonClient` stamps `X-Request-Id` on every request, and so
+/// does den-edge's relay on everything it forwards; Den Web's own calls carry its library or grant claim
+/// (`x-den-library-member`, `x-den-grant`) or the source-presentation parameters; Remux sends its key, the browser's
+/// report or the early-answer header, and Hearth's in-process calls are marked (`InProcessCaller`). Anything else is
+/// a stock Stremio player (`stream_list_for_stock_player`).
+///
+/// Deliberately wide: a stock player behind a proxy that adds `X-Request-Id` is served the full list, which is only
+/// what it got before; the narrower test would put a Den caller on the stock list.
+pub(crate) fn den_client(req: &Request<Bytes>) -> bool {
+    req.extensions().get::<InProcessCaller>().is_some()
+        || req.headers().contains_key("x-request-id")
+        || req.headers().keys().any(|name| name.as_str().starts_with("x-den-"))
+        || req.uri().query().is_some_and(|q| {
+            url::form_urlencoded::parse(q.as_bytes()).any(|(key, _)| DEN_QUERY.contains(&key.as_ref()))
+        })
+}
+
 /// The header a browser's report of what it plays arrives in.
 pub(crate) const PLAYABLE_HEADER: &str = "X-Den-Playable";
 /// The report is about 250 bytes; anything much longer is not one.

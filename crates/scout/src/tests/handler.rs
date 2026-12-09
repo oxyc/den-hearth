@@ -759,6 +759,10 @@ pub(crate) async fn send(h: &Handler, req: http::Request<Vec<u8>>) -> http::Resp
     http::Response::from_parts(parts, body)
 }
 
+/// What every Den client's stream request carries (`handler::den_client`): the whole list, not a stock player's
+/// ready-only one.
+pub(crate) const DEN_CALLER: [(&str, &str); 1] = [("x-request-id", "test")];
+
 /// handler_test.go's `do`: a GET with the given headers.
 pub(crate) async fn get(h: &Handler, path: &str, headers: &[(&str, &str)]) -> http::Response<Vec<u8>> {
     method(h, http::Method::GET, path, headers).await
@@ -1736,13 +1740,13 @@ async fn routes_cache_truth_outage_skips_cached_only() {
     }));
     let path = format!("/{}/stream/movie/tt43.json", valid_blob());
     assert!(
-        streams_len(&get(&h, &path, &[]).await) > 0,
+        streams_len(&get(&h, &path, &DEN_CALLER).await) > 0,
         "cache-truth outage should skip cachedOnly (show streams), not drop everything"
     );
     // not cached while degraded: once the store recovers, the request reflects real cache truth
     down.store(0, Ordering::SeqCst);
     assert_eq!(
-        streams_len(&get(&h, &path, &[]).await),
+        streams_len(&get(&h, &path, &DEN_CALLER).await),
         2,
         "after recovery want 2 cached streams (cam dropped)"
     );
@@ -1779,7 +1783,7 @@ async fn routes_rd_only_returns_streams() {
             })]
         });
     }));
-    let rr = get(&h, &format!("/{rd_blob}/stream/movie/tt5.json"), &[]).await;
+    let rr = get(&h, &format!("/{rd_blob}/stream/movie/tt5.json"), &DEN_CALLER).await;
     assert!(streams_len(&rr) > 0, "RD-only should still return streams (cachedOnly skipped)");
 }
 
@@ -1836,7 +1840,7 @@ async fn stream_partial_cache_check_is_degraded() {
             })]
         });
     }));
-    let rec = get(&h, &format!("/{}/stream/movie/tt1234567.json", valid_blob()), &[]).await;
+    let rec = get(&h, &format!("/{}/stream/movie/tt1234567.json", valid_blob()), &DEN_CALLER).await;
     assert_eq!(hdr(&rec, "x-den-degraded"), "cache-check", "a release nobody could check was served as fact");
     // validBlob sets cachedOnly. The held release and the unchecked one are served; the one the store
     // definitively does not hold is dropped.
@@ -1943,10 +1947,128 @@ async fn stream_one_store_entirely_down_is_degraded_and_stops_filtering() {
             ]
         });
     }));
-    let rec = get(&h, &format!("/{}/stream/movie/tt5555555.json", valid_blob()), &[]).await;
+    let rec = get(&h, &format!("/{}/stream/movie/tt5555555.json", valid_blob()), &DEN_CALLER).await;
     assert_eq!(hdr(&rec, "x-den-degraded"), "cache-check", "a store being out is not an ordinary answer");
     assert_eq!(streams_len(&rec), 1, "cachedOnly must stop filtering when a store cannot be asked");
     assert!(hdr(&rec, "cache-control").contains("no-store"), "a degraded list must not be cached");
+}
+
+/// Every shape a Den caller's stream request takes counts as a Den client; a request with none of them is a stock
+/// Stremio player.
+#[test]
+fn den_clients_are_told_from_stock_players() {
+    let request = |uri: &str, header: Option<(&str, &str)>| {
+        let mut req =
+            http::Request::builder().uri(format!("https://scout.example/cfg/stream/movie/tt1.json{uri}"));
+        if let Some((name, value)) = header {
+            req = req.header(name, value);
+        }
+        req.body(bytes::Bytes::new()).unwrap()
+    };
+    for (name, value) in [
+        ("x-request-id", "abc"),
+        ("x-den-library-member", "lib:member"),
+        ("x-den-grant", "deadbeef:secret"),
+        ("x-den-remux-key", "key"),
+        ("x-den-playable", "{}"),
+        ("x-den-early-answer", "1"),
+        ("x-den-client", "remux"),
+    ] {
+        assert!(crate::handler::den_client(&request("", Some((name, value)))), "{name}");
+    }
+    for query in
+        ["?denSourcePresentationClient=1&denInterfaceLocale=en", "?fresh=1", "?allowCinema=1", "?debug=1"]
+    {
+        assert!(crate::handler::den_client(&request(query, None)), "{query}");
+    }
+    let mut in_process = request("", None);
+    in_process.extensions_mut().insert(crate::handler::InProcessCaller);
+    assert!(crate::handler::den_client(&in_process), "in process");
+
+    assert!(!crate::handler::den_client(&request("", None)), "bare");
+    assert!(
+        !crate::handler::den_client(&request("", Some(("user-agent", "Stremio/4")))),
+        "a stock player's agent"
+    );
+    assert!(!crate::handler::den_client(&request("?other=1", None)), "an unrelated parameter");
+}
+
+/// A stock player is served only the releases that play now; every Den caller shape gets the whole list, byte for
+/// byte the same, with no new header.
+#[tokio::test]
+async fn stock_players_get_only_ready_releases_and_den_callers_the_whole_list() {
+    let (held, missing) = ("a".repeat(40), "b".repeat(40));
+    let (h1, m1) = (held.clone(), missing.clone());
+    let h = new_handler(test_deps(move |d| {
+        let (h1, m1) = (h1.clone(), m1.clone());
+        d.make_scrapers = Arc::new(move |_| {
+            let (h1, m1) = (h1.clone(), m1.clone());
+            vec![fake_scraper("torrentio", move || {
+                let (h1, m1) = (h1.clone(), m1.clone());
+                Box::pin(async move {
+                    Ok(vec![
+                        RawStream {
+                            locator: crate::locator::SourceLocator::torrent(h1, None),
+                            title: "A 1080p WEB-DL".to_owned(),
+                            seeders: Some(10),
+                            ..RawStream::default()
+                        },
+                        RawStream {
+                            locator: crate::locator::SourceLocator::torrent(m1, None),
+                            title: "B 2160p WEB-DL".to_owned(),
+                            seeders: Some(10),
+                            ..RawStream::default()
+                        },
+                    ])
+                })
+            })]
+        });
+        d.make_stores = Arc::new(move |_| {
+            vec![Box::new(FakeStore {
+                svc: DebridService::TorBox,
+                check: HashMap::from([(held.clone(), true), (missing.clone(), false)]),
+                check_err: None,
+                resolve: Arc::new(|| Err(dead_link("unused"))),
+                status: None,
+                status_blocks: false,
+            })]
+        });
+    }));
+    let listing = blob(
+        r#"{"debrid":[{"service":"torbox","token":"tb"}],"indexers":["torrentio"],"cachedOnly":false,"resultCap":20}"#,
+    );
+    let path = format!("/{listing}/stream/movie/tt1234567.json");
+
+    let den = get(&h, &path, &DEN_CALLER).await;
+    assert_eq!(den.status(), 200);
+    assert_eq!(streams_len(&den), 2, "a Den client is offered the release still to be fetched");
+    assert_eq!(den.headers().get_all("vary").iter().count(), 1, "no new header for a Den client");
+
+    let shapes: [&[(&str, &str)]; 4] = [
+        &[("x-den-library-member", "lib:member")],
+        &[("x-den-grant", "deadbeef:secret")],
+        &[("x-den-playable", "not a report")],
+        &[("x-den-client", "remux")],
+    ];
+    for headers in shapes {
+        let other = get(&h, &path, headers).await;
+        assert_eq!(other.body(), den.body(), "{headers:?}");
+        assert_eq!(hdr(&other, "etag"), hdr(&den, "etag"), "{headers:?}");
+    }
+    let mut in_process =
+        http::Request::builder().uri(format!("https://scout.example{path}")).body(Vec::new()).unwrap();
+    in_process.extensions_mut().insert(crate::handler::InProcessCaller);
+    assert_eq!(send(&h, in_process).await.body(), den.body(), "in process");
+
+    let stock = get(&h, &path, &[]).await;
+    assert_eq!(stock.status(), 200);
+    assert_eq!(streams_len(&stock), 1, "only the release that plays now");
+    assert!(body_str(&stock).contains("A 1080p WEB-DL"));
+    assert!(!body_str(&stock).contains("B 2160p WEB-DL"));
+    assert_ne!(hdr(&stock, "etag"), hdr(&den, "etag"), "the stock list has a tag of its own");
+    let varies: Vec<_> =
+        stock.headers().get_all("vary").iter().map(|v| v.to_str().unwrap().to_owned()).collect();
+    assert!(varies.iter().any(|v| v.contains("X-Request-Id")), "{varies:?}");
 }
 
 /// A store being out is degraded even when every SERVED release is confirmed held by the survivor.

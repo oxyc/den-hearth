@@ -365,6 +365,9 @@ pub const PLAYABLE_HEADER: &str = "x-den-playable";
 /// The header asking scout for an early stream list: a viewer is waiting on it (scout's `X_DEN_EARLY_ANSWER`).
 pub const EARLY_ANSWER_HEADER: &str = "x-den-early-answer";
 
+/// The header naming the Den service that asks (scout's `den_client`).
+const CLIENT_HEADER: &str = "x-den-client";
+
 /// The stream list for `imdb`, with the service key when the source has one, ranked for the browser whose report
 /// `playable` is. With `early_answer`, scout may answer before its slowest indexer; such a list is for picking what
 /// to open, never for deciding that nothing exists.
@@ -389,6 +392,8 @@ pub async fn list(
             .append_pair("denInterfaceLocale", "en-US");
     }
     let mut headers = reqwest::header::HeaderMap::new();
+    // Names this a Den caller, so scout answers it the whole list rather than a stock player's ready-only one.
+    headers.insert(CLIENT_HEADER, reqwest::header::HeaderValue::from_static("remux"));
     if let Some(k) = &src.key {
         headers.insert(
             KEY_HEADER,
