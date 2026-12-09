@@ -521,7 +521,7 @@ dependencies = [
 [[package]]
 name = "den-assistant"
 version = "0.1.0"
-source = "git+https://github.com/oxyc/den-core.git?rev=04e35a89af6a9f96db115617030111647f20ceca#04e35a89af6a9f96db115617030111647f20ceca"
+source = "git+https://github.com/oxyc/den-core.git?rev=4b13bfb0f58b24e11befdedeeb13a2a4931fdb63#4b13bfb0f58b24e11befdedeeb13a2a4931fdb63"
 dependencies = [
  "aes-gcm",
  "ed25519-dalek",
@@ -556,6 +556,7 @@ dependencies = [
  "bytes",
  "den-assistant",
  "den-http",
+ "den-provider-policy",
  "den-reel",
  "den-remux",
  "den-scout",
@@ -611,6 +612,17 @@ name = "den-process"
 version = "0.0.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "den-provider-policy"
+version = "0.1.0"
+source = "git+https://github.com/oxyc/den-core.git?rev=4b13bfb0f58b24e11befdedeeb13a2a4931fdb63#4b13bfb0f58b24e11befdedeeb13a2a4931fdb63"
+dependencies = [
+ "den-sync",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -748,7 +760,7 @@ dependencies = [
 [[package]]
 name = "den-sync"
 version = "0.1.0"
-source = "git+https://github.com/oxyc/den-core.git?rev=04e35a89af6a9f96db115617030111647f20ceca#04e35a89af6a9f96db115617030111647f20ceca"
+source = "git+https://github.com/oxyc/den-core.git?rev=4b13bfb0f58b24e11befdedeeb13a2a4931fdb63#4b13bfb0f58b24e11befdedeeb13a2a4931fdb63"
 dependencies = [
  "argon2",
  "den-assistant",

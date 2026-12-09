@@ -33,8 +33,10 @@ tokio = "1"
 tokio-util = "0.7"
 
 # den-core's shared rules, pinned like den-atlas pins them: a rule change reaches Hearth with a bump of this rev.
-den-sync = { git = "https://github.com/oxyc/den-core.git", rev = "04e35a89af6a9f96db115617030111647f20ceca" }
-den-assistant = { git = "https://github.com/oxyc/den-core.git", rev = "04e35a89af6a9f96db115617030111647f20ceca" }
+den-sync = { git = "https://github.com/oxyc/den-core.git", rev = "4b13bfb0f58b24e11befdedeeb13a2a4931fdb63" }
+den-assistant = { git = "https://github.com/oxyc/den-core.git", rev = "4b13bfb0f58b24e11befdedeeb13a2a4931fdb63" }
+# Hearth's provider execution policy (download queue, release ranking, jobs cutover); no client links it.
+den-provider-policy = { git = "https://github.com/oxyc/den-core.git", rev = "4b13bfb0f58b24e11befdedeeb13a2a4931fdb63" }
 
 den-cache = { path = "crates/cache" }
 den-http = { path = "crates/http" }

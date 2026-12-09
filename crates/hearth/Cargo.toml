@@ -20,9 +20,10 @@ den-scout = { path = "../scout" }
 den-http.workspace = true
 # The combined Den addon's keys, revocation and config (`den.rs`).
 den-seal.workspace = true
-# The download rules both clients run (`download_retry`, `rank_releases`), for the searches Hearth makes for them
-# (`wanted.rs`).
-den-sync = { workspace = true, features = ["hearth"] }
+den-sync.workspace = true
+# The download rules (`download_retry`, `download_next`), for the searches Hearth makes for the clients (`wanted.rs`),
+# and the Hearth jobs cutover (`jobs.rs`).
+den-provider-policy.workspace = true
 den-assistant.workspace = true
 async-trait.workspace = true
 # The services were written for a current_thread runtime; one process serving all of them has more to
