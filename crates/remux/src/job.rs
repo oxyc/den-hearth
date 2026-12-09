@@ -997,7 +997,9 @@ mod tests {
         };
         let mut job = Job::spawn(script.to_str().unwrap(), 1, 0.0, &spec, permit).unwrap();
         let pgid = job.pid;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // The fake is a freshly written script, so its first exec waits on the OS's assessment
+        // (see TEST_EVENT_BOUND): bound the wait for its exit by that, not by how long it runs.
+        tokio::time::timeout(TEST_EVENT_BOUND, async {
             while !descendant_file.exists() || job.poll_exit().is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1007,7 +1009,7 @@ mod tests {
         assert!(!is_group_live(pgid), "reaped job stayed registered");
 
         let descendant: u32 = std::fs::read_to_string(&descendant_file).unwrap().trim().parse().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(TEST_EVENT_BOUND, async {
             loop {
                 let output = std::process::Command::new("ps")
                     .args(["-o", "stat=", "-p", &descendant.to_string()])
