@@ -851,7 +851,7 @@ mod tests {
             "{ debrid: [{ service: $(\"service\").value, token: token }], indexers: indexers }",
             "{ osKey: osKey, autoSync: $(\"autoSync\").checked }",
             "{ tmdbKey: tmdb }",
-            "A service stays off until its main key is added.",
+            "Each service stays off until you add what it uses.",
             "<details class=\"service\" aria-labelledby=\"streamsTitle\">",
             "<output class=\"service-state\" id=\"streamState\">Off</output>",
             "badge.textContent = state.ready ? \"On\" : state.partial ? \"Needs key\"",

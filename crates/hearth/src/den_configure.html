@@ -148,13 +148,13 @@
 <ol class="journey">
 <li>
   <h2 class="flow-heading">Services</h2>
-  <p class="section-copy">A service stays off until its main key is added.</p>
+  <p class="section-copy">Each service stays off until you add what it uses.</p>
 
   <div class="accordion-list">
   <details class="service" aria-labelledby="streamsTitle">
     <summary class="service-heading"><div>
       <h3 id="streamsTitle">Streams</h3>
-      <p id="streamsHelp">Requires a debrid account.</p>
+      <p id="streamsHelp">Bring your own sources: the Stremio addons you already use.</p>
     </div><output class="service-state" id="streamState">Off</output><span class="disclosure" aria-hidden="true">›</span></summary>
     <div class="service-body">
     <label for="sources">Stremio addon URLs <span class="optional">One per line, up to 3</span></label>
@@ -337,7 +337,7 @@ var BASE = DEN_GUEST ? DEN_GUEST.base :
 STORE_KEY = DEN_GUEST === null ? STORE_KEY : null;
 if (DEN_GUEST) {
   $("mainIntro").textContent = "Personal stream and subtitle settings override shared settings. Leave a service off to use the shared account.";
-  $("streamsHelp").textContent = "Add a debrid token to override shared streams.";
+  $("streamsHelp").textContent = "Add your own addons or debrid account to override shared streams.";
   $("subtitlesHelp").textContent = "Add an OpenSubtitles key to override shared subtitles.";
   $("trailersHelp").textContent = "Uses the shared TMDB settings.";
   $("trailerService").hidden = true;
