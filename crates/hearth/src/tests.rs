@@ -724,6 +724,7 @@ async fn public_torbox_status_warns_without_becoming_a_liveness_gate() {
     let body = json_of(send(&node, "/den/health").await).await;
 
     assert_eq!(body["debrid"]["provider"], "torbox");
+    assert_eq!(body["debrid"]["providerName"], "TorBox");
     assert_eq!(body["debrid"]["state"], "down");
     assert_eq!(body["debrid"]["source"], "status_page");
     assert_eq!(body["debrid"]["statusPage"]["state"], "down");

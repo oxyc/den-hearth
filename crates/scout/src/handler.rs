@@ -1868,7 +1868,9 @@ fn wait_secs(wait: Duration) -> u64 {
 /// writeUnavailable answers 503 with a Retry-After of at least a second, so a client that honours it waits as long as
 /// the refusal behind the answer lasts instead of polling into it.
 fn write_unavailable(wait: Duration, body: &serde_json::Value) -> Resp {
-    let mut resp = json_response(StatusCode::SERVICE_UNAVAILABLE, body);
+    let mut named = body.clone();
+    crate::client_names::name_provider(&mut named);
+    let mut resp = json_response(StatusCode::SERVICE_UNAVAILABLE, &named);
     resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(wait_secs(wait)));
     resp.extensions_mut().insert(ReleaseAnswer::new(
         body["error"].as_str().unwrap_or("unavailable"),
@@ -1944,7 +1946,7 @@ pub(crate) fn torbox_plan_name(plan: i64) -> &'static str {
 /// fails degrades to the bare service name — the add budget below is scout's own and always answerable,
 /// but without slots/queued there is nothing else honest to report.
 async fn account_body(deadline: TokioInstant, st: &dyn Store) -> serde_json::Value {
-    let bare = || json!({"service": st.service().as_str()});
+    let bare = || json!({"service": st.service().as_str(), "serviceName": st.service().display_name()});
     let summary = match timeout_at(deadline, st.account_summary()).await {
         Ok(None) => return bare(),
         Ok(Some(Ok(sum))) => sum,
@@ -1974,6 +1976,7 @@ async fn account_body(deadline: TokioInstant, st: &dyn Store) -> serde_json::Val
     }
     let mut body = json!({
         "service": st.service().as_str(),
+        "serviceName": st.service().display_name(),
         "plan": torbox_plan_name(summary.plan),
         "slots": {"active": summary.active},
         "queued": summary.queued,

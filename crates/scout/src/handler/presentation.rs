@@ -247,7 +247,7 @@ pub(crate) fn source_presentation_fields(
     };
     let mut description = Vec::new();
     if let Some(service) = truth.held_by(stream.locator.dedupe_key()).first().copied() {
-        description.push(service_name(service).to_owned());
+        description.push(service.display_name().to_owned());
     }
     if let Some(seeders) = stream.seeders {
         let seeders = if swedish {
@@ -316,14 +316,6 @@ fn readiness_text(readiness: Readiness, swedish: bool) -> &'static str {
         (Readiness::Preparing, true) => "Förbereder källan",
         (Readiness::Unavailable, true) => "Inte tillgänglig ännu",
         (Readiness::Unknown, true) => "Tillgänglighet okänd",
-    }
-}
-
-fn service_name(service: DebridService) -> &'static str {
-    match service {
-        DebridService::TorBox => "TorBox",
-        DebridService::RealDebrid => "Real-Debrid",
-        DebridService::Premiumize => "Premiumize",
     }
 }
 
@@ -433,6 +425,7 @@ pub(crate) fn queued_body(status: &StoreStatus) -> serde_json::Value {
     body.insert("progress".to_owned(), progress_number(status.progress));
     if let Some(service) = status.service {
         body.insert("service".to_owned(), json!(service.as_str()));
+        body.insert("serviceName".to_owned(), json!(service.display_name()));
     }
     if let Some(seeds) = status.seeds {
         body.insert("seeds".to_owned(), json!(seeds));

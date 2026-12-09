@@ -1950,7 +1950,14 @@ async fn while_torbox_is_down_playback_answers_debrid_down_at_once() {
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             value,
-            serde_json::json!({"error": "debrid_down", "service": "torbox", "reason": "timeout"})
+            serde_json::json!({
+                "error": "debrid_down",
+                "errorNeutral": "source_service_down",
+                "service": "torbox",
+                "serviceName": "TorBox",
+                "reason": "timeout"
+            }),
+            "{name}"
         );
     }
 }

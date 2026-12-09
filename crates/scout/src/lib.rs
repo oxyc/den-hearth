@@ -8,6 +8,7 @@ pub mod cache;
 mod calltrace;
 pub mod cinemeta;
 pub mod client;
+pub mod client_names;
 pub mod config;
 mod continuity;
 pub mod coverage;
