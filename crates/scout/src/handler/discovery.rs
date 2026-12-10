@@ -721,16 +721,27 @@ impl Inner {
         let mut phase = Instant::now();
         let scrapers: Vec<Arc<dyn Scraper>> =
             (self.deps.make_scrapers)(config).into_iter().map(Arc::from).collect();
-        let scraped = scrape_covered_until(
-            &scrapers,
-            &q,
-            self.deps.scrape_timeout,
-            deadline,
-            Some(self.deps.cache.clone()),
-            self.deps.list_ttl,
-            answer_early.then_some(LATE_GRACE),
-        )
-        .await;
+        // The title's own facts depend only on its id, so they are read while the indexers answer rather than after
+        // them. The lookup keeps the build's deadline, and a failed one still means no year/title filter.
+        let meta_lookup = async {
+            let meta = self.deps.meta.as_ref()?;
+            match timeout_at(deadline, meta.lookup(&sid.kind, &sid.imdb)).await {
+                Ok((m, true)) => Some(m),
+                _ => None,
+            }
+        };
+        let (scraped, meta) = tokio::join!(
+            scrape_covered_until(
+                &scrapers,
+                &q,
+                self.deps.scrape_timeout,
+                deadline,
+                Some(self.deps.cache.clone()),
+                self.deps.list_ttl,
+                answer_early.then_some(LATE_GRACE),
+            ),
+            meta_lookup
+        );
         let late = scraped.late;
         let answered_early = late.is_some();
         let (mut seeds, scrape_ok, scrape_complete) = (scraped.seeds, scraped.any_ok, scraped.complete);
@@ -908,23 +919,21 @@ impl Inner {
         let mut show_tokens = HashSet::new();
         let mut show_run = None;
         let mut languages = HashSet::new();
-        if let Some(meta) = &self.deps.meta {
-            if let Ok((m, true)) = timeout_at(deadline, meta.lookup(&sid.kind, &sid.imdb)).await {
-                languages = m.original_languages();
-                if sid.kind == "series" {
-                    if !m.title.is_empty() {
-                        show_tokens = title_tokens(&m.title);
-                    }
-                    if m.year != 0 {
-                        show_run = Some((m.year, (m.end_year != 0).then_some(m.end_year)));
-                    }
-                } else {
-                    if m.year != 0 {
-                        expected_year = Some(m.year);
-                    }
-                    if !m.title.is_empty() {
-                        expected_title_tokens = title_tokens(&m.title);
-                    }
+        if let Some(m) = meta {
+            languages = m.original_languages();
+            if sid.kind == "series" {
+                if !m.title.is_empty() {
+                    show_tokens = title_tokens(&m.title);
+                }
+                if m.year != 0 {
+                    show_run = Some((m.year, (m.end_year != 0).then_some(m.end_year)));
+                }
+            } else {
+                if m.year != 0 {
+                    expected_year = Some(m.year);
+                }
+                if !m.title.is_empty() {
+                    expected_title_tokens = title_tokens(&m.title);
                 }
             }
         }
