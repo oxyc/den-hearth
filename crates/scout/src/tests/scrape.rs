@@ -965,6 +965,8 @@ mod beyond_the_go_suite {
     // indexer unaskable: transient when the host failed, permanent when there is nothing to mint.
     #[tokio::test]
     async fn a_minting_scraper_mints_when_asked_and_says_why_when_it_cannot() {
+        // The mint lands in the process-wide minted-config map, which indexerconfig's tests count.
+        let _guard = crate::tests::indexerconfig::serial();
         let (client, seen) = recording_doer();
         let comet = MintingScraper {
             indexer: Indexer("comet".into()),
