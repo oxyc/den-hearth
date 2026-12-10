@@ -577,6 +577,10 @@ pub fn manifest(install: Option<&Install>) -> Value {
         credits.extend(each("denAttribution"));
     }
     let description = match install {
+        Some(install) if install.members.is_empty() => {
+            "Den: nothing is turned on for this install — configure it to choose streams, subtitles or trailers."
+                .to_owned()
+        }
         Some(install) => {
             let offered: Vec<&str> = install.members.iter().map(|slice| offers(slice)).collect();
             format!("Den: {} from your own node.", offered.join(", "))
@@ -721,6 +725,25 @@ mod tests {
         assert_eq!(route(&format!("/_receipt/{}", "A".repeat(42))), Route::NotFound);
         assert_eq!(route("/CFG/wanted"), Route::Wanted("CFG".into()));
         assert_eq!(route("/CFG/wanted/more"), Route::NotFound);
+    }
+
+    #[test]
+    fn the_description_names_the_configured_members_or_says_there_are_none() {
+        let description = |members: Vec<&'static str>| {
+            manifest(Some(&Install { iid: None, members, addons: Vec::new() }))["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            description(vec!["scout", "subs", "reel"]),
+            "Den: streams, subtitles, trailers from your own node."
+        );
+        assert_eq!(description(vec!["subs"]), "Den: subtitles from your own node.");
+        assert_eq!(
+            description(Vec::new()),
+            "Den: nothing is turned on for this install — configure it to choose streams, subtitles or trailers."
+        );
     }
 
     #[test]
