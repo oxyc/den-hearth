@@ -59,6 +59,9 @@ pub trait Upstream: Send + Sync {
     /// imdb → the title (+ year, e.g. "Backrooms 2025") for a YouTube-search fallback query, or None on
     /// miss. Used only when TMDB/KinoCheck carry no trailer for the title.
     async fn tmdb_title(&self, tmdb_key: &str, imdb: &str, ty: &str) -> Answered<Option<String>>;
+    /// A TMDB id → the title's IMDb id, from TMDB's own `external_ids`. `Ok(None)` when TMDB has no such
+    /// title or names no IMDb id for it. Hearth maps a `tmdb:` stream or subtitles request through this.
+    async fn tmdb_imdb_id(&self, tmdb_key: &str, tmdb_id: u32, ty: &str) -> Answered<Option<String>>;
     /// Consecutive hard upstream faults, for /health (ADDON-02). Non-HTTP upstreams report 0.
     fn recent_failures(&self) -> u32 {
         0
@@ -482,6 +485,18 @@ impl Upstream for HttpUpstream {
             Some(y) => format!("{title} {y}"),
             None => title.to_string(),
         }))
+    }
+
+    async fn tmdb_imdb_id(&self, tmdb_key: &str, tmdb_id: u32, ty: &str) -> Answered<Option<String>> {
+        if tmdb_key.is_empty() {
+            return Err(NoAnswer); // no key, so nothing was asked: not evidence the title has no IMDb id
+        }
+        let tmdb_type = if ty == "series" { "tv" } else { "movie" };
+        let url = format!("{}/{tmdb_type}/{tmdb_id}/external_ids?api_key={tmdb_key}", self.cfg.tmdb_base);
+        let Some(found) = self.get_json(&url, &[]).await? else {
+            return Ok(None);
+        };
+        Ok(found["imdb_id"].as_str().filter(|id| crate::addon::is_imdb(id)).map(str::to_owned))
     }
 
     /// KinoCheck discovery fallback: an imdb OR tmdb id → the official trailer's YouTube id (or None).

@@ -569,6 +569,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "quick_cache",
  "reqwest",
  "serde",
  "serde_json",

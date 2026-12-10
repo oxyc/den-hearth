@@ -134,6 +134,14 @@ impl Upstream for FakeUpstream {
         }
         Ok(self.0.title.lock().unwrap().clone())
     }
+    async fn tmdb_imdb_id(
+        &self,
+        _tmdb_key: &str,
+        _tmdb_id: u32,
+        _ty: &str,
+    ) -> crate::upstream::Answered<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// A clock the test drives, so a TTL can be asserted by advancing time rather than sleeping.

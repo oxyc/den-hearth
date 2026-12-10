@@ -13,7 +13,7 @@ use crate::media::Guarded;
 use crate::route::{Service, Target};
 
 use crate::Body;
-use crate::{activity, admit, den, guest, jobs, media, playback, read, route, wake, wanted};
+use crate::{activity, admit, den, guest, jobs, media, playback, read, route, tmdb_ids, wake, wanted};
 
 pub(crate) struct Hearth {
     pub(crate) reel: Option<Arc<den_reel::AppState>>,
@@ -38,6 +38,8 @@ pub(crate) struct Hearth {
     pub(crate) activity: activity::Activity,
     /// Permissioned local controller socket. It carries target registration only, never queue credentials.
     pub(crate) controller_socket: std::path::PathBuf,
+    /// The IMDb ids `tmdb:` stream and subtitles requests name, shared by every install and both resources.
+    pub(crate) tmdb_ids: Arc<tmdb_ids::TmdbIds>,
 }
 
 /// Every bound the node enforces; `Default` is production, tests shrink it.
@@ -92,6 +94,7 @@ impl Hearth {
             controller_socket: options
                 .controller_socket
                 .unwrap_or_else(|| "/run/den-controller/controller.sock".into()),
+            tmdb_ids: tmdb_ids::TmdbIds::new(),
         })
     }
 }
@@ -223,6 +226,43 @@ where
     }
 }
 
+/// A `/den` resource path as its service is asked it. A `tmdb:` id on the stream or subtitles resource is mapped to
+/// the IMDb id it names, so from here on the request is the `tt` one, or it is answered here when there is none
+/// (`tmdb_ids`). Any other path comes back as it was, before anything is awaited.
+///
+/// Only an install the Den addon admits is looked up for, with its Reel member's TMDB key before the server's: any
+/// other goes on as it came and is refused by the service, so a made-up config cannot spend the key. Only `/den`
+/// maps at all, as it is the only manifest a stock player installs that declares the prefix.
+async fn tmdb_mapped(
+    hearth: &Hearth,
+    method: &hyper::Method,
+    path: String,
+) -> Result<String, Box<Response<Body>>> {
+    if !matches!(*method, hyper::Method::GET | hyper::Method::HEAD) {
+        return Ok(path);
+    }
+    let named = match tmdb_ids::find(&path) {
+        Some(named) => named,
+        None => return Ok(path),
+    };
+    let blob = path.trim_start_matches('/').split('/').next().unwrap_or_default();
+    if hearth.den.open(blob).is_err() {
+        return Ok(path);
+    }
+    let title = named.title;
+    let ask = || {
+        let reel = hearth.reel.clone()?;
+        let key = den_reel::tmdb_key_for(&reel, Some((&hearth.den.reel, blob)))?;
+        Some(Box::pin(async move {
+            den_reel::tmdb_imdb_id(&reel, &key, title.id, title.series).await.map_err(drop)
+        }) as tmdb_ids::Ask)
+    };
+    match hearth.tmdb_ids.resolve(title, ask).await {
+        tmdb_ids::Mapped::Imdb(imdb) => Ok(named.with_imdb(&imdb)),
+        other => Err(Box::new(named.empty(&other))),
+    }
+}
+
 /// A request under `/den`: a resource goes to its service, with the path it routes and, for Subtitles and Reel,
 /// the addon's terms in its extensions (Scout has a handler of its own on them); the rest hearth answers.
 async fn den_dispatch<B>(hearth: &Arc<Hearth>, route: den::Route, req: Request<B>) -> Response<Body>
@@ -237,23 +277,36 @@ where
         })
     };
     match route {
-        den::Route::Scout(path) => match with_path(req, &path) {
-            Some(req) => {
-                if jobs::legacy_provider_mutation(req.method(), req.uri()) {
-                    if let Some(response) = jobs::legacy_retired(hearth.jobs.phase()) {
-                        return response;
+        den::Route::Scout(path) => {
+            let path = match tmdb_mapped(hearth, req.method(), path).await {
+                Ok(path) => path,
+                Err(answered) => return *answered,
+            };
+            match with_path(req, &path) {
+                Some(req) => {
+                    if jobs::legacy_provider_mutation(req.method(), req.uri()) {
+                        if let Some(response) = jobs::legacy_retired(hearth.jobs.phase()) {
+                            return response;
+                        }
                     }
+                    hearth.scout.as_ref().expect("Den requires Scout").serve_den(req).await
                 }
-                hearth.scout.as_ref().expect("Den requires Scout").serve_den(req).await
+                None => bad_path(),
             }
-            None => bad_path(),
-        },
-        den::Route::Subs(path) => match with_terms(req, &path, &hearth.den.subs) {
-            Some(req) => {
-                den_subtitles::handle_request(hearth.subs.clone().expect("Den requires Subtitles"), req).await
+        }
+        den::Route::Subs(path) => {
+            let path = match tmdb_mapped(hearth, req.method(), path).await {
+                Ok(path) => path,
+                Err(answered) => return *answered,
+            };
+            match with_terms(req, &path, &hearth.den.subs) {
+                Some(req) => {
+                    den_subtitles::handle_request(hearth.subs.clone().expect("Den requires Subtitles"), req)
+                        .await
+                }
+                None => bad_path(),
             }
-            None => bad_path(),
-        },
+        }
         den::Route::Reel(path) => match with_terms(req, &path, &hearth.den.reel) {
             Some(req) => den_reel::handle_request(hearth.reel.clone().expect("Den requires Reel"), req).await,
             None => bad_path(),

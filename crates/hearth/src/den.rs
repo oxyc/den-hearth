@@ -558,18 +558,25 @@ pub fn manifest(install: Option<&Install>) -> Value {
         if install.is_some_and(|install| !install.members.contains(&slice)) {
             continue;
         }
+        let each = |key: &str| service[key].as_array().cloned().unwrap_or_default();
+        // Every member takes `tmdb:` here: Reel natively, Scout and Subtitles because hearth maps the id to the
+        // IMDb one before routing (`tmdb_ids.rs`). Their own manifests, served standalone, do not map and so do
+        // not declare it.
+        let mut ids = each("idPrefixes");
+        if !ids.contains(&json!("tmdb:")) {
+            ids.push(json!("tmdb:"));
+        }
         resources.push(json!({
             "name": service["resources"][0],
             "types": service["types"],
-            "idPrefixes": service["idPrefixes"],
+            "idPrefixes": ids.clone(),
         }));
-        let each = |key: &str| service[key].as_array().cloned().unwrap_or_default();
         for value in each("types") {
             if !types.contains(&value) {
                 types.push(value);
             }
         }
-        for value in each("idPrefixes") {
+        for value in ids {
             if !prefixes.contains(&value) {
                 prefixes.push(value);
             }
