@@ -8,18 +8,23 @@ use hyper::HeaderMap;
 
 use super::*;
 
-/// What the stub was asked: indexer stream lists, and TMDB `external_ids`.
+/// What the stub was asked: indexer stream lists, TMDB `external_ids`, den-edge's `/tmdb` records (and whether any
+/// of those carried a key), and the broken den-edge.
 #[derive(Default)]
 struct Asked {
     lists: AtomicUsize,
     tmdb: AtomicUsize,
+    edge: AtomicUsize,
+    edge_keyed: AtomicUsize,
+    broken: AtomicUsize,
 }
 
 /// The one release the indexer stub lists, as Torrentio would.
 const RELEASE: &str = r#"{"streams":[{"name":"Torrentio\n1080p","title":"Film.1994.2160p.BluRay.REMUX.HEVC\n👤 50 💾 58 GB","infoHash":"0123456789abcdef0123456789abcdef01234567","fileIdx":0,"behaviorHints":{"filename":"Film.1994.2160p.BluRay.REMUX.HEVC.mkv"}}]}"#;
 
-/// An indexer, Cinemeta and TMDB in one loopback server, counting what it is asked. TMDB knows film 550 and series
-/// 1399, and has no film 999.
+/// An indexer, Cinemeta, TMDB and den-edge in one loopback server, counting what it is asked. TMDB knows film 550 and
+/// series 1399, and has no film 999; den-edge (`/tmdb/3/…`) holds the same records, and `/broken` is a den-edge
+/// that answers every question with a 502.
 async fn upstream(asked: Arc<Asked>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -28,7 +33,26 @@ async fn upstream(asked: Arc<Asked>) -> String {
             let asked = asked.clone();
             let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
                 let path = req.uri().path().to_owned();
-                let (status, body) = if path.contains("/external_ids") {
+                let query = req.uri().query().unwrap_or_default().to_owned();
+                let (status, body) = if path.starts_with("/broken/") {
+                    asked.broken.fetch_add(1, SeqCst);
+                    (502, r#"{"status":"tmdb_unreachable"}"#)
+                } else if path.starts_with("/tmdb/3/") {
+                    asked.edge.fetch_add(1, SeqCst);
+                    if query.contains("api_key") {
+                        asked.edge_keyed.fetch_add(1, SeqCst);
+                    }
+                    match (path.as_str(), query.as_str()) {
+                        ("/tmdb/3/movie/550", "append_to_response=external_ids") => (
+                            200,
+                            r#"{"id":550,"imdb_id":"tt0137523","title":"Fight Club","external_ids":{"imdb_id":"tt0137523"}}"#,
+                        ),
+                        ("/tmdb/3/tv/1399", "append_to_response=external_ids") => {
+                            (200, r#"{"id":1399,"name":"x","external_ids":{"imdb_id":"tt0944947"}}"#)
+                        }
+                        _ => (404, r#"{"status":"not_found"}"#),
+                    }
+                } else if path.contains("/external_ids") {
                     asked.tmdb.fetch_add(1, SeqCst);
                     match path.as_str() {
                         "/movie/550/external_ids" => (200, r#"{"id":550,"imdb_id":"tt0137523"}"#),
@@ -62,6 +86,11 @@ async fn upstream(asked: Arc<Asked>) -> String {
 /// A hearth whose Scout asks the stub's indexer and whose Reel asks the stub's TMDB, with `server_key` as Reel's
 /// own `TMDB_KEY`.
 fn node(upstream: &str, server_key: Option<&str>) -> Arc<Hearth> {
+    node_with_edge(upstream, server_key, None)
+}
+
+/// `node`, with Reel's `EDGE_URL` set to `edge`.
+fn node_with_edge(upstream: &str, server_key: Option<&str>, edge: Option<String>) -> Arc<Hearth> {
     let settings = || {
         let mut s = den_scout::deps::settings_from_env(|name| match name {
             "TORRENTIO_URL" | "CINEMETA_URL" => upstream.to_owned(),
@@ -73,6 +102,7 @@ fn node(upstream: &str, server_key: Option<&str>) -> Arc<Hearth> {
     let mut reel = den_reel::Config::from_env();
     reel.tmdb_base = upstream.to_owned();
     reel.tmdb_key = server_key.map(str::to_owned);
+    reel.edge_url = edge;
     let den = den::Den::new(None, false, Default::default(), None, "none");
     Hearth::new(
         Some(den_reel::AppState::new(reel)),
@@ -130,6 +160,56 @@ async fn a_tmdb_stream_request_is_the_tt_request_and_shares_its_list() {
         fetch(&hearth, &format!("/den/{cfg}/stream/series/tt0944947:1:2.json")).await;
     assert_eq!(episode_by_tmdb, episode_by_imdb);
     assert_eq!((asked.lists.load(SeqCst), asked.tmdb.load(SeqCst)), (2, 2));
+    assert_eq!(asked.edge.load(SeqCst), 0, "with no EDGE_URL only TMDB is asked");
+}
+
+#[tokio::test]
+async fn with_edge_url_the_lookup_is_den_edge_s_shared_record_and_carries_no_key() {
+    let asked = Arc::new(Asked::default());
+    let base = upstream(asked.clone()).await;
+    // A server key and an install key both exist; neither is sent to den-edge, and TMDB is not asked.
+    let hearth = node_with_edge(&base, Some("server"), Some(base.clone()));
+    let cfg = segment(&format!(r#"{{"scout":{SCOUT_MEMBER},"reel":{{"tmdbKey":"tm"}}}}"#));
+
+    let (_, _, by_imdb) = fetch(&hearth, &format!("/den/{cfg}/stream/movie/tt0137523.json")).await;
+    let (status, _, by_tmdb) = fetch(&hearth, &format!("/den/{cfg}/stream/movie/tmdb:550.json")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_tmdb, by_imdb);
+    let (_, _, episode_by_tmdb) =
+        fetch(&hearth, &format!("/den/{cfg}/stream/series/tmdb:1399:1:2.json")).await;
+    let (_, _, episode_by_imdb) =
+        fetch(&hearth, &format!("/den/{cfg}/stream/series/tt0944947:1:2.json")).await;
+    assert_eq!(episode_by_tmdb, episode_by_imdb);
+    assert_eq!((asked.edge.load(SeqCst), asked.tmdb.load(SeqCst)), (2, 0));
+    assert_eq!(asked.edge_keyed.load(SeqCst), 0, "no TMDB key is ever sent to den-edge");
+    assert_eq!(asked.lists.load(SeqCst), 2, "one list per title, shared by both id forms");
+
+    // An install with no key and a server with none: den-edge asks with its own, so the lookup still runs.
+    let keyless = node_with_edge(&base, None, Some(base.clone()));
+    let bare = segment(&format!(r#"{{"scout":{SCOUT_MEMBER}}}"#));
+    let (_, _, bare_by_tmdb) = fetch(&keyless, &format!("/den/{bare}/stream/movie/tmdb:550.json")).await;
+    let (_, _, bare_by_imdb) = fetch(&keyless, &format!("/den/{bare}/stream/movie/tt0137523.json")).await;
+    assert_eq!(bare_by_tmdb, bare_by_imdb);
+    assert_eq!((asked.edge.load(SeqCst), asked.tmdb.load(SeqCst)), (3, 0));
+}
+
+#[tokio::test]
+async fn a_failing_den_edge_falls_back_to_tmdb() {
+    let asked = Arc::new(Asked::default());
+    let base = upstream(asked.clone()).await;
+    let hearth = node_with_edge(&base, Some("server"), Some(format!("{base}/broken")));
+    let cfg = segment(&format!(r#"{{"scout":{SCOUT_MEMBER}}}"#));
+
+    let (_, _, by_tmdb) = fetch(&hearth, &format!("/den/{cfg}/stream/movie/tmdb:550.json")).await;
+    let (_, _, by_imdb) = fetch(&hearth, &format!("/den/{cfg}/stream/movie/tt0137523.json")).await;
+    assert_eq!(by_tmdb, by_imdb);
+    assert_eq!((asked.broken.load(SeqCst), asked.tmdb.load(SeqCst)), (1, 1));
+
+    // A den-edge that does not know the title (a 404 may also be its proxy turned off) is not believed either.
+    let unknown = node_with_edge(&base, Some("server"), Some(base.clone()));
+    let (_, _, body) = fetch(&unknown, &format!("/den/{cfg}/stream/movie/tmdb:999.json")).await;
+    assert_eq!(&body[..], br#"{"streams":[]}"#);
+    assert_eq!((asked.edge.load(SeqCst), asked.tmdb.load(SeqCst)), (1, 2), "TMDB had the last word");
 }
 
 #[tokio::test]

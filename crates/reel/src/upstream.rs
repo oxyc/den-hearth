@@ -26,6 +26,10 @@ use crate::config::Config;
 /// anything TMDB actually returns.
 const MAX_UPSTREAM_BODY: usize = 256 * 1024;
 
+/// How long den-edge's shared TMDB cache is given before TMDB is asked instead. A hit is a local read there; a miss
+/// is one TMDB question from the box, well under a second.
+const EDGE_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// A source could not be asked: transport error, a wrong key's 401, a 429, a 5xx, a 200 whose body
 /// never arrived, or the host pause one of those started. Distinct from a source that answered with
 /// nothing, which is a real result.
@@ -203,6 +207,48 @@ impl HttpUpstream {
         } else {
             "kinocheck"
         }
+    }
+
+    /// A title's IMDb id from den-edge's shared TMDB cache (`EDGE_URL`): `Some(Some(id))`, `Some(None)` when the
+    /// title's record names none, `None` when den-edge gave no usable answer and TMDB itself is to be asked.
+    ///
+    /// Asked as the title's record with its external ids appended, which den-edge answers from the one record it
+    /// keeps per title for every client, a TV's or Den Web's detail page included, and on a miss fetches whole once
+    /// with its own key. No key is sent: den-edge substitutes its own. Not part of TMDB's pause or `/health`, which
+    /// speak for TMDB, and any refusal (a 404 included: the proxy may be off) falls back rather than being believed.
+    async fn edge_imdb_id(&self, edge: &str, tmdb_type: &str, tmdb_id: u32) -> Option<Option<String>> {
+        let url = format!("{edge}/tmdb/3/{tmdb_type}/{tmdb_id}?append_to_response=external_ids");
+        let res = match self.http.get(&url).timeout(EDGE_TIMEOUT).send().await {
+            Ok(res) => res,
+            Err(e) => {
+                crate::log_limited("edge tmdb transport", || transport_fault_line(&url, e));
+                return None;
+            }
+        };
+        if res.status() != reqwest::StatusCode::OK {
+            let status = res.status();
+            crate::log_limited(&format!("edge tmdb {}", status.as_u16()), || {
+                format!("upstream {} -> {status}, asking TMDB", redact(&url))
+            });
+            return None;
+        }
+        // Capped as every upstream body is; one past it is asked of TMDB, whose external ids are a few bytes.
+        let mut stream = res.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.ok()?;
+            if buf.len() + chunk.len() > MAX_UPSTREAM_BODY {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body: Value = serde_json::from_slice(&buf).ok()?;
+        // A record for some other title (or no record at all) is no answer about this one.
+        if body["id"].as_u64() != Some(u64::from(tmdb_id)) {
+            return None;
+        }
+        let imdb = body["external_ids"]["imdb_id"].as_str().or_else(|| body["imdb_id"].as_str());
+        Some(imdb.filter(|id| crate::addon::is_imdb(id)).map(str::to_owned))
     }
 
     /// `Ok(Some(v))` parsed; `Ok(None)` the upstream said "not there" (404); `Err(NoAnswer)` we did
@@ -488,10 +534,15 @@ impl Upstream for HttpUpstream {
     }
 
     async fn tmdb_imdb_id(&self, tmdb_key: &str, tmdb_id: u32, ty: &str) -> Answered<Option<String>> {
+        let tmdb_type = if ty == "series" { "tv" } else { "movie" };
+        if let Some(edge) = &self.cfg.edge_url {
+            if let Some(found) = self.edge_imdb_id(edge, tmdb_type, tmdb_id).await {
+                return Ok(found);
+            }
+        }
         if tmdb_key.is_empty() {
             return Err(NoAnswer); // no key, so nothing was asked: not evidence the title has no IMDb id
         }
-        let tmdb_type = if ty == "series" { "tv" } else { "movie" };
         let url = format!("{}/{tmdb_type}/{tmdb_id}/external_ids?api_key={tmdb_key}", self.cfg.tmdb_base);
         let Some(found) = self.get_json(&url, &[]).await? else {
             return Ok(None);

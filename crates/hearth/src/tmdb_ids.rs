@@ -7,10 +7,12 @@
 //! forms. A `tt` request never reaches the lookup: `find` tells it apart by the id segment's first bytes, before
 //! anything is awaited or allocated.
 //!
-//! The mapping is TMDB's own `external_ids`, asked on Reel's client with the install's TMDB key, else the server's.
-//! Reel's client-taught id pairs are not used: any caller can teach one, and a wrong pair here would put another
-//! title's streams on the screen. Answers are kept in memory only, bounded by count:
-//!  * a mapping for `MAPPED_FOR` — ids do not change, and the process restarts well inside that;
+//! The mapping is TMDB's own `external_ids`, asked on Reel's client: of den-edge's shared TMDB cache when Reel's
+//! `EDGE_URL` names one, so the answer is the record every device and Den Web already share, and of TMDB itself with
+//! the install's TMDB key, else the server's, when it does not or den-edge gives no answer. Reel's client-taught id
+//! pairs are not used: any caller can teach one, and a wrong pair here would put another title's streams on the
+//! screen. Answers are kept in memory only, bounded by count:
+//!  * a mapping for `MAPPED_FOR` — ids do not change; six months is as long as TMDB's terms let its data be kept;
 //!  * TMDB's "no such title, or no IMDb id for it" for `UNKNOWN_FOR`, since a title can be added at any time;
 //!  * no answer at all (no key, TMDB down or throttling) is not kept. Concurrent asks for one title share one
 //!    lookup (`resolve`), and Reel's pause holds off a key TMDB told to wait.
@@ -28,7 +30,7 @@ use tokio::time::Instant;
 use crate::Body;
 
 /// How long a mapping is kept.
-const MAPPED_FOR: Duration = Duration::from_secs(30 * 24 * 3600);
+const MAPPED_FOR: Duration = Duration::from_secs(180 * 24 * 3600);
 /// How long TMDB's "not there" is believed, and what a client is told to keep the empty answer for.
 const UNKNOWN_FOR: Duration = Duration::from_secs(600);
 const UNKNOWN_CACHE: &str = "public, max-age=600";

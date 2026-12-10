@@ -69,8 +69,14 @@ pub fn tmdb_key_for(state: &AppState, install: Option<(&den_seal::Addon, &str)>)
     own.or_else(|| state.cfg.tmdb_key.clone()).filter(|key| !key.is_empty())
 }
 
-/// A TMDB id → the title's IMDb id, asked of TMDB on Reel's client, with Reel's pause and redaction. `Ok(None)` is
-/// TMDB's answer that the title is not there or has no IMDb id; `Err` is no answer at all.
+/// Whether a TMDB id lookup can be made with no TMDB key: den-edge's shared cache (`EDGE_URL`) asks with its own.
+pub fn looks_up_without_key(state: &AppState) -> bool {
+    state.cfg.edge_url.is_some()
+}
+
+/// A TMDB id → the title's IMDb id, on Reel's client: den-edge's shared TMDB cache first when `EDGE_URL` is set,
+/// else or when that gives no answer TMDB itself, with Reel's pause and redaction. An empty `tmdb_key` asks
+/// den-edge only. `Ok(None)` is the answer that the title is not there or has no IMDb id; `Err` is no answer at all.
 pub async fn tmdb_imdb_id(
     state: &AppState,
     tmdb_key: &str,
