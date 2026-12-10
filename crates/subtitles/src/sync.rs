@@ -850,20 +850,22 @@ mod tests {
     const SUB: &str = "1\n00:00:01,000 --> 00:00:02,000\nhello\n";
     const REF: &str = "1\n00:00:03,000 --> 00:00:04,000\nreference\n";
 
+    /// The process tests below hold `run` to second-scale budgets, so their tool is `/bin/sh -c`
+    /// rather than a `fake_bin` script. macOS assesses every newly written executable on its first
+    /// exec (~0.2 s idle), one at a time, so with the rest of the suite writing scripts in parallel
+    /// that first exec alone can outlast a 1–2 s budget and the test fails before the code under
+    /// test has run.
+    const SH: &str = "/bin/sh";
+
     #[tokio::test]
     async fn a_timed_out_tool_kills_its_descendants_before_returning() {
         let dir = work_dir("process-timeout");
         let descendant = dir.join("descendant-pid");
-        let bin = fake_bin(
-            &dir,
-            "forking-tool",
-            &format!("sleep 30 & child=$!; echo $child > '{}'; wait $child", descendant.to_string_lossy()),
-        )
-        .await;
-        let task_bin = bin.clone();
+        let script =
+            format!("sleep 30 & child=$!; echo $child > '{}'; wait $child", descendant.to_string_lossy());
         let task_dir = dir.clone();
         let task = tokio::spawn(async move {
-            tools(&task_dir, task_bin.clone()).run(&task_bin, &[], Duration::from_secs(1)).await
+            tools(&task_dir, SH.into()).run(SH, &["-c", &script], Duration::from_secs(1)).await
         });
         let pid = wait_for_pid(&descendant).await;
         let result = task.await.expect("timeout runner panicked");
@@ -876,14 +878,9 @@ mod tests {
     async fn a_normally_exiting_tool_cannot_leave_a_descendant_running() {
         let dir = work_dir("process-normal-exit");
         let descendant = dir.join("descendant-pid");
-        let bin = fake_bin(
-            &dir,
-            "fork-and-exit",
-            &format!("sleep 30 & child=$!; echo $child > '{}'; exit 0", descendant.to_string_lossy()),
-        )
-        .await;
-        let status = tools(&dir, bin.clone())
-            .run(&bin, &[], Duration::from_secs(2))
+        let script = format!("sleep 30 & child=$!; echo $child > '{}'; exit 0", descendant.to_string_lossy());
+        let status = tools(&dir, SH.into())
+            .run(SH, &["-c", &script], Duration::from_secs(2))
             .await
             .expect("normally exiting runner failed");
         assert!(status.success());
@@ -896,25 +893,19 @@ mod tests {
     async fn cancelling_a_tool_kills_descendants_and_the_next_run_recovers() {
         let dir = work_dir("process-cancel");
         let descendant = dir.join("descendant-pid");
-        let bin = fake_bin(
-            &dir,
-            "forking-tool",
-            &format!("sleep 30 & child=$!; echo $child > '{}'; wait $child", descendant.to_string_lossy()),
-        )
-        .await;
-        let task_bin = bin.clone();
+        let script =
+            format!("sleep 30 & child=$!; echo $child > '{}'; wait $child", descendant.to_string_lossy());
         let task_dir = dir.clone();
         let task = tokio::spawn(async move {
-            tools(&task_dir, task_bin.clone()).run(&task_bin, &[], Duration::from_secs(30)).await
+            tools(&task_dir, SH.into()).run(SH, &["-c", &script], Duration::from_secs(30)).await
         });
         let pid = wait_for_pid(&descendant).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_process_stopped(pid).await;
 
-        let healthy = fake_bin(&dir, "healthy-tool", "exit 0").await;
-        assert!(tools(&dir, healthy.clone())
-            .run(&healthy, &[], Duration::from_secs(1))
+        assert!(tools(&dir, SH.into())
+            .run(SH, &["-c", "exit 0"], Duration::from_secs(1))
             .await
             .expect("runner did not recover after cancellation")
             .success());

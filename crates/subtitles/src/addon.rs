@@ -2081,13 +2081,15 @@ mod translate_retry_tests {
     use crate::userconfig;
 
     /// A state with its own cache directory. The disk tier is real and persists between runs, so a
-    /// shared directory would carry one test's markers into another's preconditions.
+    /// shared directory would carry one test's markers into another's preconditions. The process id
+    /// keeps two test processes running at once (two worktrees, or a second `cargo test`) apart too.
     fn state(name: &str) -> Arc<AppState> {
         state_with_base(name, "http://127.0.0.1:1".into())
     }
 
     fn state_with_base(name: &str, os_api_base: String) -> Arc<AppState> {
-        let dir = std::env::temp_dir().join(format!("den-subs-translate-retry-{name}"));
+        let dir =
+            std::env::temp_dir().join(format!("den-subs-translate-retry-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         AppState::new(Config {
             port: 0,
@@ -3494,7 +3496,7 @@ mod decision_log_tests {
     /// to: `os_client`/`produce_translation` read the key out of a decoded `UserConfig`/`LlmConfig`
     /// right where these log lines are built.
     fn state_with_identity(log_identity: bool, name: &str) -> Arc<AppState> {
-        let dir = std::env::temp_dir().join(format!("den-subs-decision-log-{name}"));
+        let dir = std::env::temp_dir().join(format!("den-subs-decision-log-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         AppState::new(Config {
             port: 0,
