@@ -40,6 +40,63 @@ fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
     );
 }
 
+// An indexer's notice ("the debrid is unavailable") arrives as a stream with an https link and no info hash. Claimed,
+// it is a direct link, ready by definition, and outranked every uncached release of the episode: with nothing cached
+// the viewer was played the notice. A direct link has no hash to say what it is, so one whose name shares no word with
+// the show sorts after every other release, past the cap: still listed, never the pick. That covers a real source that
+// names the show in another language too. A direct link named for the show still leads as the ready one.
+#[test]
+fn rank_streams_a_direct_link_that_names_another_title_sorts_last() {
+    let (a, b) = ("a".repeat(40), "b".repeat(40));
+    let body = format!(
+        r#"{{"streams":[
+            {{"infoHash":"{a}","title":"Creature.S01E01.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv"}},
+            {{"name":"Indexer","description":"Debrid service temporarily unavailable, try again later",
+              "url":"https://indexer.example/static/exceptions/api_error.mp4"}},
+            {{"name":"Fuente","url":"https://fuente.example/v/77",
+              "behaviorHints":{{"filename":"Criatura 1080p WEB-DL.mkv"}}}},
+            {{"infoHash":"{b}","title":"Creature.S01E01.720p.HDTV.x264-GRP.mkv"}},
+            {{"name":"Own","url":"https://own.example/files/1",
+              "behaviorHints":{{"filename":"Creature.S01E01.1080p.WEB-DL.mkv"}}}}
+        ]}}"#
+    );
+    let config = crate::config::Config {
+        debrid: vec![crate::config::DebridAccount {
+            service: crate::config::DebridService::TorBox,
+            token: "rank-test-token".into(),
+        }],
+        ..Default::default()
+    };
+    let mut seeds =
+        crate::resolver::claim(&config, crate::scrape::parse_stremio_streams(body.as_bytes(), "indexer"));
+    for s in seeds.iter_mut().filter(|s| s.locator.direct().is_none()) {
+        s.cache_known = true; // the debrid answered: not held
+    }
+    let filters = |result_cap| RankFilters {
+        result_cap,
+        show_tokens: title_tokens("Créature"),
+        episode: Some([1, 1]),
+        ..Default::default()
+    };
+    let notice = "Debrid service temporarily unavailable, try again later";
+    assert_eq!(
+        titles(&rank_streams(&seeds, filters(10))),
+        vec![
+            "Creature.S01E01.1080p.WEB-DL.mkv",
+            "Creature.S01E01.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv",
+            "Creature.S01E01.720p.HDTV.x264-GRP.mkv",
+            "Criatura 1080p WEB-DL.mkv",
+            notice,
+        ],
+        "the title-named direct link leads, every hash release follows, and the unnamed direct links come last"
+    );
+    // The cap trims the releases that rank; a demoted direct link stays listed whatever the cap.
+    assert_eq!(
+        titles(&rank_streams(&seeds, filters(1))),
+        vec!["Creature.S01E01.1080p.WEB-DL.mkv", "Criatura 1080p WEB-DL.mkv", notice],
+    );
+}
+
 #[test]
 fn other_show() {
     let expected = title_tokens("Créature");
