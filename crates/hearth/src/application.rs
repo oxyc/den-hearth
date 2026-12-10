@@ -252,7 +252,11 @@ async fn tmdb_mapped(
     let title = named.title;
     let ask = || {
         let reel = hearth.reel.clone()?;
-        let key = den_reel::tmdb_key_for(&reel, Some((&hearth.den.reel, blob)))?;
+        let key = den_reel::tmdb_key_for(&reel, Some((&hearth.den.reel, blob)));
+        if key.is_none() && !den_reel::looks_up_without_key(&reel) {
+            return None;
+        }
+        let key = key.unwrap_or_default();
         Some(Box::pin(async move {
             den_reel::tmdb_imdb_id(&reel, &key, title.id, title.series).await.map_err(drop)
         }) as tmdb_ids::Ask)
