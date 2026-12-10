@@ -225,6 +225,7 @@ fn test_cfg(cache_dir: PathBuf) -> Config {
         play_secret: None,
         play_secrets_prev: Vec::new(),
         play_signing_grace: None,
+        anonymous: true,
         metrics_token: None,
         direct_media_concurrency: 16,
         direct_media_idle: std::time::Duration::from_secs(30),
@@ -835,6 +836,131 @@ async fn an_unsigned_install_is_completely_unchanged() {
 
     let r = reqwest::get(format!("{base}/play/cachedVid08.mp4")).await.unwrap();
     assert_eq!(r.status(), 200, "signing is opt-in and this install did not opt in");
+}
+
+/// `ANONYMOUS` reads on unless set to an off token, so an operator who sets nothing keeps today's behaviour.
+#[test]
+fn anonymous_is_on_by_default_and_off_only_for_a_falsey_token() {
+    let read = |v: Option<&str>| {
+        let v = v.map(str::to_owned);
+        Config::from_lookup(move |k| if k == "ANONYMOUS" { v.clone() } else { None }).anonymous
+    };
+    for on in [None, Some(""), Some("1"), Some("on"), Some("yes")] {
+        assert!(read(on), "{on:?}");
+    }
+    for off in ["0", "false", "OFF", " no "] {
+        assert!(!read(Some(off)), "{off:?}");
+    }
+}
+
+/// Anonymous access off: a request that carries no install config gets no trailer, and no link that names no
+/// install opens any media route — while a configured install's links keep playing. On, the same anonymous
+/// requests are served as before.
+#[tokio::test]
+async fn anonymous_access_off_serves_only_install_bound_links() {
+    use crate::sign::Binding;
+    let serve = |anonymous: bool| {
+        let dir = temp_dir();
+        seed_cache(&dir, "cachedVid07", 100);
+        let mut cfg = test_cfg(dir);
+        cfg.play_secret = Some("s3cret".into());
+        cfg.play_signing_grace =
+            Some(crate::config::PlayGrace { until_ms: 60_000, until: "deadline".into() });
+        cfg.anonymous = anonymous;
+        let state = build_state_cfg_clock(
+            cfg,
+            Box::new(FakeUpstream::new(&["cachedVid07"], None)),
+            TestClock::default().as_fn(),
+        );
+        spawn_server(state)
+    };
+    let unbound = format!("?s={}", bound_tag("cachedVid07", Binding::Unbound));
+    let mine = format!(r#"{{"tmdbKey":"k","iid":"{IID}","ep":0}}"#);
+    let status = |url: String| async move { reqwest::get(url).await.unwrap().status().as_u16() };
+
+    for (anonymous, want) in [(true, 200u16), (false, 403)] {
+        let base = serve(anonymous).await;
+        let meta = reqwest::get(format!("{base}/meta/movie/tt0111161.json")).await.unwrap();
+        let cache = meta.headers()["cache-control"].to_str().unwrap().to_owned();
+        let body: Value = meta.json().await.unwrap();
+        let links = body["meta"]["links"].as_array().unwrap().len();
+        let prepare: Value = reqwest::get(format!(
+            "{base}/prepare/movie/tt0111161.json?surface=audible&player=native&intent=warm"
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        if anonymous {
+            assert_eq!(links, 1, "the config-less /meta names its trailer");
+            assert_eq!(prepare["primary"]["id"], "cachedVid07");
+        } else {
+            assert_eq!(links, 0, "the config-less /meta named a trailer: {body}");
+            assert_eq!(cache, "no-store", "a refusal must not be cached as the title having no trailer");
+            assert!(prepare["primary"].is_null(), "the config-less /prepare named a trailer: {prepare}");
+        }
+        for q in [unbound.clone(), String::new()] {
+            assert_eq!(status(format!("{base}/play/cachedVid07.mp4{q}")).await, want, "/play{q}");
+        }
+        assert_eq!(status(format!("{base}/direct/cachedVid07.json{unbound}")).await == 403, !anonymous);
+        assert_eq!(status(format!("{base}/sources/cachedVid07.json{unbound}")).await == 403, !anonymous);
+
+        let link = minted_link(&base, &mine).await;
+        assert_eq!(status(format!("{base}{link}")).await, 200, "a configured install's link must play");
+    }
+
+    // An unbound media capability, as the config-less /prepare mints one.
+    let mut cfg = test_cfg(temp_dir());
+    cfg.play_secret = Some("s3cret".into());
+    cfg.anonymous = false;
+    let state =
+        build_state_cfg(cfg, Box::new(FakeUpstream::new(&[], None)), always_playable(), noop_prewarm());
+    let signer = crate::sign::Signer::new("s3cret");
+    let media = |e: Option<u64>| crate::sources::Media {
+        v: "dQw4w9WgXcQ".into(),
+        f: "none".into(),
+        h: None,
+        a: false,
+        n: false,
+        p: None,
+        i: e.map(|_| IID.into()),
+        e,
+        x: 4_000_000_000,
+        den: false,
+    };
+    let open = |sealed: String| {
+        let state = state.clone();
+        async move {
+            let (filed, rest) = sealed.strip_prefix("m/").unwrap().split_once('/').unwrap();
+            let (blob, query) = rest.split_once('?').unwrap();
+            crate::sources::handle_media(state, None, &hyper::HeaderMap::new(), filed, blob, query)
+                .await
+                .status()
+        }
+    };
+    assert_eq!(open(crate::sources::seal(Some(&signer), &media(None))).await, 403, "an unbound capability");
+    assert_eq!(
+        open(crate::sources::seal(Some(&signer), &media(Some(0)))).await,
+        404,
+        "an install's capability passes every check"
+    );
+}
+
+/// Off with no `PLAY_SECRET`, no link can carry an install that was not simply written in, so nothing plays.
+#[tokio::test]
+async fn anonymous_access_off_without_a_secret_refuses_every_link() {
+    let dir = temp_dir();
+    seed_cache(&dir, "cachedVid08", 100);
+    let mut cfg = test_cfg(dir);
+    cfg.anonymous = false;
+    let state =
+        build_state_cfg(cfg, Box::new(FakeUpstream::new(&[], None)), always_playable(), noop_prewarm());
+    let base = spawn_server(state.clone()).await;
+    assert_eq!(reqwest::get(format!("{base}/play/cachedVid08.mp4")).await.unwrap().status(), 403);
+    let query = "u=https%3A%2F%2Fr1.googlevideo.com%2Fvideoplayback";
+    let segment = crate::hls::handle_segment(state, query, &hyper::HeaderMap::new(), true).await;
+    assert_eq!(segment.status(), 403, "an unsigned segment URL");
 }
 
 /// /health answers one question in one word. Everything behind that verdict — how full the volume

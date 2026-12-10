@@ -5,6 +5,7 @@
 //!      REVOKED_INSTALLS / CONFIG_EPOCH (refuse one install, or every link stamped before an epoch);
 //!      PLAY_SECRET / PLAY_SECRETS_PREV (optional signing of the /play + /crop URLs);
 //!      PLAY_SIGNING_GRACE_UNTIL (still serve unsigned URLs until then, while turning signing on);
+//!      ANONYMOUS (on by default; off refuses trailers to requests that name no install);
 //!      METRICS_TOKEN (turns on /metrics); LOG_REQUESTS (one stderr line per response);
 //!      LOG_IDENTITY (title ids, the YouTube video id and yt-dlp's chosen format in the transport
 //!      and download/cache-fill decision lines; on by default, 0/false/off/no disables).
@@ -85,6 +86,13 @@ pub struct Config {
     /// what releases before install binding signed. Any other wrong tag is refused throughout.
     /// `None` when unset, when it does not parse (fail closed) and when `PLAY_SECRET` is unset.
     pub play_signing_grace: Option<PlayGrace>,
+    /// `ANONYMOUS` — on by default. Off, the config-less `/meta` and `/prepare` answer with no
+    /// trailer links, and every media route (`/play`, `/crop`'s download, `/direct`, `/progressive`,
+    /// `/sources`, `/hls`, `/m/`) refuses a link that names no install: the unbound links the config-less
+    /// routes mint, untagged URLs and the grace window included. Links minted for a configured install
+    /// keep working. Off needs `PLAY_SECRET`: without it no link can carry an install that cannot simply
+    /// be edited in, so every media request is refused. `0`/`false`/`off`/`no` turns it off.
+    pub anonymous: bool,
     /// `METRICS_TOKEN` — the bearer token `/metrics` requires. `None` turns the endpoint off: it
     /// answers 404, the same as a path that does not exist.
     pub metrics_token: Option<String>,
@@ -450,6 +458,10 @@ impl Config {
                 .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
                 .unwrap_or_default(),
             play_signing_grace,
+            anonymous: !matches!(
+                get("ANONYMOUS").map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+                Some("0" | "false" | "off" | "no")
+            ),
             metrics_token: env_opt("METRICS_TOKEN"),
             direct_media_concurrency,
             direct_media_idle: seconds("DIRECT_MEDIA_IDLE_SECS", 30, 300),

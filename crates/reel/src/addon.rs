@@ -513,7 +513,8 @@ pub(crate) async fn prepare_discovery(
         Some(den) => den.base(&self_base(None, headers, state.cfg.port)),
         None => self_base(state.cfg.public_base_url.as_deref(), headers, state.cfg.port),
     };
-    if !is_supported_id(&id) {
+    // With anonymous access off, a request that carries no install config is answered with no trailers.
+    if !is_supported_id(&id) || (cfg.is_none() && !state.cfg.anonymous) {
         return PreparedDiscovery {
             id,
             base,
