@@ -768,6 +768,16 @@ pub(crate) fn rank_order(
             drop_n(&mut debug, "titleMismatch", 1);
             continue;
         }
+        // A direct link has no info hash to say what it is, and is ready by definition, so its name is the only
+        // evidence it is this title. One that shares no word with the known title (an indexer's "debrid unavailable"
+        // notice served as a stream) is not a release of it, whatever year it names.
+        if s.locator.direct().is_some() {
+            let known = if f.show_tokens.is_empty() { &f.expected_title_tokens } else { &f.show_tokens };
+            if !known.is_empty() && !title_overlap(&s.title, known) {
+                drop_n(&mut debug, "directTitleMismatch", 1);
+                continue;
+            }
+        }
         // Computed once for both the hard filter and the soft preference, and only when one is set.
         let mut res = "";
         if !allowed.is_empty() || !f.prefer_resolution.is_empty() {

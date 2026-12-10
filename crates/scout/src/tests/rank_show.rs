@@ -40,6 +40,51 @@ fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
     );
 }
 
+// An indexer's notice ("the debrid is unavailable") arrives as a stream with an https link and no info hash. Claimed,
+// it is a direct link, ready by definition, and outranked every uncached release of the episode: with nothing cached
+// the viewer was played the notice. A direct link has no hash to say what it is, so a name sharing no word with the
+// show is not a release of it; a direct link named for the show is still served, and leads as the ready one.
+#[test]
+fn rank_streams_a_direct_link_that_names_another_title_is_not_a_release() {
+    let h = "a".repeat(40);
+    let body = format!(
+        r#"{{"streams":[
+            {{"infoHash":"{h}","title":"Creature.S01E01.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv"}},
+            {{"name":"Indexer","description":"Debrid service temporarily unavailable, try again later",
+              "url":"https://indexer.example/static/exceptions/api_error.mp4"}},
+            {{"name":"Own","url":"https://own.example/files/1",
+              "behaviorHints":{{"filename":"Creature.S01E01.1080p.WEB-DL.mkv"}}}}
+        ]}}"#
+    );
+    let config = crate::config::Config {
+        debrid: vec![crate::config::DebridAccount {
+            service: crate::config::DebridService::TorBox,
+            token: "rank-test-token".into(),
+        }],
+        ..Default::default()
+    };
+    let mut seeds =
+        crate::resolver::claim(&config, crate::scrape::parse_stremio_streams(body.as_bytes(), "indexer"));
+    for s in seeds.iter_mut().filter(|s| s.locator.direct().is_none()) {
+        s.cache_known = true; // the debrid answered: not held
+    }
+    let ranked = rank_streams(
+        &seeds,
+        RankFilters {
+            result_cap: 10,
+            show_tokens: title_tokens("Créature"),
+            episode: Some([1, 1]),
+            ..Default::default()
+        },
+    );
+    let got = titles(&ranked);
+    assert_eq!(
+        got,
+        vec!["Creature.S01E01.1080p.WEB-DL.mkv", "Creature.S01E01.2160p.WEB-DL.DV.HDR.H.265-GRP.mkv"],
+        "the notice must not be served, let alone lead"
+    );
+}
+
 #[test]
 fn other_show() {
     let expected = title_tokens("Créature");
