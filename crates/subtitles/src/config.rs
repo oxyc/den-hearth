@@ -98,11 +98,7 @@ impl Config {
             ffmpeg: env_opt("FFMPEG_PATH").unwrap_or_else(|| "ffmpeg".to_string()),
             config_key: env_opt("CONFIG_KEY").unwrap_or_default(),
             config_keys_prev: env_opt("CONFIG_KEYS_PREV").unwrap_or_default(),
-            revocation: crate::userconfig::Revocation::from_env(
-                &env_opt("REVOKED_INSTALLS").unwrap_or_default(),
-                env_opt("CONFIG_EPOCH").as_deref(),
-            )
-            .requiring_install_id(env_opt("REQUIRE_INSTALL_ID").is_some_and(|v| v != "0")),
+            revocation: crate::userconfig::Revocation::from_vars("", env_opt, &den_seal::warn_on_stderr),
             metrics_token: env_opt("METRICS_TOKEN").unwrap_or_default(),
             log_requests: env_opt("LOG_REQUESTS").is_some_and(|v| v != "0"),
             // Default ON, unlike `LOG_REQUESTS` above — unset must keep diagnosing titles, not stop

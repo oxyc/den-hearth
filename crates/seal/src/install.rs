@@ -44,6 +44,23 @@ impl Borrow<str> for InstallId {
 /// a config cannot carry an absurd one.
 pub const MAX_EPOCH: u64 = i32::MAX as u64;
 
+/// A config's install identity as its wire fields gave them (`iid`, `ep`), validated: `Some((iid, ep))` with an
+/// absent `ep` read as 0, or `None` when either is malformed, which makes the whole config malformed. A
+/// malformed id is refused rather than dropped: admitting it would leave an install no `REVOKED_INSTALLS` entry
+/// can ever name.
+pub fn install_identity(iid: Option<String>, ep: Option<u64>) -> Option<(Option<String>, u64)> {
+    if iid.as_deref().is_some_and(|iid| InstallId::parse(iid).is_none()) {
+        return None;
+    }
+    let ep = ep.unwrap_or(0);
+    (ep <= MAX_EPOCH).then_some((iid, ep))
+}
+
+/// The warning sink `Revocation::from_env` uses: a `warning: ` line on stderr.
+pub fn warn_on_stderr(m: &str) {
+    eprintln!("warning: {m}");
+}
+
 /// Which installs are refused (issue #8 R3). Naming an install id kills one leaked link; raising the
 /// epoch kills every link stamped before it. Neither touches the sealing key, and rotating that key would
 /// not do this: `CONFIG_KEYS_PREV` keeps links sealed to the old key opening on purpose.
@@ -60,7 +77,21 @@ pub struct Revocation {
 impl Revocation {
     /// `parse`, with a warning printed on stderr.
     pub fn from_env(revoked: &str, epoch: Option<&str>) -> Revocation {
-        Revocation::parse(revoked, epoch, &|m| eprintln!("warning: {m}"))
+        Revocation::parse(revoked, epoch, &warn_on_stderr)
+    }
+
+    /// From a service's variables: `<prefix>REVOKED_INSTALLS` and `<prefix>CONFIG_EPOCH` through `parse`, and
+    /// `<prefix>REQUIRE_INSTALL_ID`, on for any value but empty or exactly `0`. `get` is the service's own
+    /// lookup, and whatever it does to a value (trimming, say) carries through: `None` and `""` both read as
+    /// unset.
+    pub fn from_vars(prefix: &str, get: impl Fn(&str) -> Option<String>, warn: &dyn Fn(&str)) -> Revocation {
+        let var = |name: &str| get(&format!("{prefix}{name}"));
+        let revocation = Revocation::parse(
+            &var("REVOKED_INSTALLS").unwrap_or_default(),
+            var("CONFIG_EPOCH").as_deref(),
+            warn,
+        );
+        revocation.requiring_install_id(var("REQUIRE_INSTALL_ID").is_some_and(|v| !v.is_empty() && v != "0"))
     }
 
     /// From `REVOKED_INSTALLS` (comma-separated install ids) and `CONFIG_EPOCH` (default 0). A malformed
