@@ -71,12 +71,12 @@ async fn scraper_url() {
 
     let sc = StremioScraper {
         indexer: Indexer("torrentio".into()),
-        base_url: "https://torrentio.strem.fun".into(),
+        base_url: "https://torrentio.example".into(),
         client: Arc::clone(&client),
     };
     let _ = sc.scrape(&movie("tt1234567")).await;
     let (url, ua) = seen.lock().expect("lock").clone();
-    assert_eq!(url, "https://torrentio.strem.fun/stream/movie/tt1234567.json", "movie url");
+    assert_eq!(url, "https://torrentio.example/stream/movie/tt1234567.json", "movie url");
     // A non-default User-Agent is required — Torrentio 403s Go-http-client (regression guard).
     assert!(
         !ua.is_empty() && !ua.contains("Go-http-client"),
@@ -178,31 +178,38 @@ async fn scrape_retries_a_shed_request_but_not_a_refusal() {
     }
 }
 
-// Torrentio is asked on its BARE path, whatever the filters say.
+// An indexer is asked on the operator's address as given, whatever the filters say.
 //
-// The options segment was free to add and expensive to keep: with torrentio's origin down, Cloudflare
-// answers from `stale-if-error` only for a URL it already holds, and a private options path is warm
-// essentially never. Scout collected 502s for an episode whose bare path served 50 releases to a curl on
-// the same machine. Nothing is lost — rankStreams drops cam/scr itself and applies its own ordering.
+// An options segment of scout's own was free to add and expensive to keep: with an indexer's origin down, a CDN
+// answers from `stale-if-error` only for a URL it already holds, and a private options path is warm essentially
+// never. Scout collected 502s for an episode whose bare path served 50 releases to a curl on the same machine.
+// Nothing is lost — rankStreams drops cam/scr itself and applies its own ordering.
 //
 // Go reads `baseURL` off each `*stremioScraper`; the scraper is a trait object here, so each one is asked and the
 // URL it asked is the base it was built with.
 #[tokio::test]
-async fn make_scrapers_torrentio_uses_bare_path() {
-    use crate::config::{Config, Filters};
+async fn make_scrapers_ask_the_configured_address_as_given() {
+    use crate::config::{Config, Filters, IndexerSet};
     use crate::scrape::make_scrapers;
     use std::collections::HashMap;
 
     /// The URL each scraper asked, in scraper order.
-    async fn asked_urls(cfg: &Config, overrides: &HashMap<Indexer, String>) -> Vec<String> {
+    async fn asked_urls(cfg: &Config, urls: &[(&str, &str)]) -> Vec<String> {
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         let doer: Arc<dyn Doer> = Arc::new(MockDoer(move |r: reqwest::Request| {
             log.lock().expect("lock").push(r.url().to_string());
             Ok(resp(200, r#"{"streams":[]}"#))
         }));
-        let got = make_scrapers(cfg, Arc::clone(&doer), doer, overrides);
-        // An indexer with no config URL is never asked, so it leaves no entry.
+        let indexers = IndexerSet {
+            urls: urls
+                .iter()
+                .map(|(id, url)| (Indexer((*id).into()), (*url).to_owned()))
+                .collect::<HashMap<_, _>>(),
+            ..Default::default()
+        };
+        let got = make_scrapers(cfg, Arc::clone(&doer), doer, &indexers);
+        // An indexer with no address is never asked, so it leaves no entry.
         for sc in &got {
             let _ = sc.scrape(&movie("tt1")).await;
         }
@@ -215,10 +222,12 @@ async fn make_scrapers_torrentio_uses_bare_path() {
         filters: Filters { exclude_cam: true, ..Default::default() },
         ..Default::default()
     };
-    let overrides = HashMap::from([(Indexer("mediafusion".into()), "https://mf.self/CONFIG".to_owned())]);
-    let got = asked_urls(&cfg, &overrides).await;
-    assert_eq!(got[0], "https://torrentio.strem.fun/stream/movie/tt1.json", "torrentio base: {}", got[0]);
-    assert_eq!(got[1], "https://mf.self/CONFIG/stream/movie/tt1.json", "mediafusion override: {}", got[1]);
+    let urls = [("torrentio", "https://tor.example"), ("mediafusion", "https://mf.self/CONFIG")];
+    let got = asked_urls(&cfg, &urls).await;
+    assert_eq!(
+        got,
+        ["https://tor.example/stream/movie/tt1.json", "https://mf.self/CONFIG/stream/movie/tt1.json"]
+    );
 
     // The filter setting must not change the URL at all — that coupling was the whole defect.
     let off = asked_urls(
@@ -227,16 +236,13 @@ async fn make_scrapers_torrentio_uses_bare_path() {
             filters: Filters { exclude_cam: false, ..Default::default() },
             ..Default::default()
         },
-        &HashMap::new(),
+        &urls,
     )
     .await;
-    assert_eq!(off[0], "https://torrentio.strem.fun/stream/movie/tt1.json", "excludeCam off: {}", off[0]);
+    assert_eq!(off, ["https://tor.example/stream/movie/tt1.json"], "excludeCam off");
 
-    // An operator override still wins, so a self-hosted torrentio can be pointed at.
-    let custom =
-        asked_urls(&cfg, &HashMap::from([(Indexer("torrentio".into()), "https://tor.self/opts".to_owned())]))
-            .await;
-    assert_eq!(custom[0], "https://tor.self/opts/stream/movie/tt1.json", "override: {}", custom[0]);
+    // Without an address nothing is asked: the code holds no indexer's host to fall back on.
+    assert!(asked_urls(&cfg, &[]).await.is_empty());
 }
 
 // A canned answer for `FakeScraper`.
@@ -398,7 +404,7 @@ mod beyond_the_go_suite {
     use async_trait::async_trait;
 
     use crate::cache::{Cache, MemoryCache};
-    use crate::config::{Config, DebridAccount, DebridService, Indexer};
+    use crate::config::{Config, DebridAccount, DebridService, Indexer, IndexerSet};
     use crate::coverage::{
         OUTCOME_ANSWERED, OUTCOME_MISCONFIGURED, OUTCOME_REFUSED, OUTCOME_TIMEOUT, OUTCOME_UNREACHABLE,
     };
@@ -561,6 +567,7 @@ mod beyond_the_go_suite {
         let calls = Arc::new(AtomicUsize::new(0));
         let scrapers: Vec<Arc<dyn Scraper>> = vec![Arc::new(Dead(calls.clone())), Arc::new(Healthy)];
         let runtime = crate::runtime::ScoutRuntime::new();
+        runtime.metrics().register_indexers(&[Indexer("torrentio".into()), Indexer("comet".into())]);
         for episode in 1..=crate::indexer_health::DOWN_AFTER {
             let q = ScrapeQuery { imdb: format!("tt{episode}"), ..movie("tt1") };
             let res = crate::runtime::scope(runtime.clone(), async {
@@ -930,15 +937,23 @@ mod beyond_the_go_suite {
         }
     }
 
-    // Torrentio is asked on its BARE path, an override wins, and an indexer that needs a config segment and has none
-    // stays in the list as one that cannot answer, so it still counts in the quorum.
+    // Each indexer is asked at the operator's address as given, one with only a mint address and minting refused
+    // stays in the list as one that cannot answer, so it still counts in the quorum, and a name the operator does not
+    // configure is never asked.
     #[tokio::test]
     async fn make_scrapers_builds_the_list_the_quorum_counts() {
         let (plain, plain_seen) = recording_doer();
         let (guarded, guarded_seen) = recording_doer();
-        let cfg = config_with(&["torrentio", "mediafusion", "comet"], &["https://mf.example/cfg"]);
-        let overrides = HashMap::from([(Indexer("mediafusion".into()), "https://mf.self/CONFIG".to_owned())]);
-        let got = make_scrapers(&cfg, plain, guarded, &overrides);
+        let cfg = config_with(&["torrentio", "mediafusion", "comet", "unknown"], &["https://mf.example/cfg"]);
+        let indexers = IndexerSet {
+            urls: HashMap::from([
+                (Indexer("torrentio".into()), "https://torrentio.example".to_owned()),
+                (Indexer("mediafusion".into()), "https://mf.self/CONFIG".to_owned()),
+            ]),
+            mint_urls: HashMap::from([(Indexer("comet".into()), "https://comet.example".to_owned())]),
+            ..Default::default()
+        };
+        let got = make_scrapers(&cfg, plain, guarded, &indexers);
         let ids: Vec<String> = got.iter().map(|s| s.id().0).collect();
         assert_eq!(ids, ["own", "torrentio", "mediafusion", "comet"]);
         for sc in &got[..3] {
@@ -951,7 +966,7 @@ mod beyond_the_go_suite {
         assert_eq!(
             plain_seen.lock().expect("lock").as_slice(),
             [
-                "https://torrentio.strem.fun/stream/movie/tt1.json",
+                "https://torrentio.example/stream/movie/tt1.json",
                 "https://mf.self/CONFIG/stream/movie/tt1.json"
             ]
         );
@@ -969,13 +984,13 @@ mod beyond_the_go_suite {
         let comet = MintingScraper {
             indexer: Indexer("comet".into()),
             config: config_with(&[], &[]),
-            env_var: "COMET_URL",
+            mint_base: "https://comet.example".into(),
             client,
         };
         comet.scrape(&movie("tt1")).await.expect("an answer");
         let url = seen.lock().expect("lock")[0].clone();
         assert!(
-            url.starts_with("https://comet.elfhosted.com/")
+            url.starts_with("https://comet.example/")
                 && url.ends_with("/stream/movie/tt1.json")
                 && url.len() > 80,
             "comet was not asked on a minted path: {url}"
@@ -985,7 +1000,7 @@ mod beyond_the_go_suite {
         let torz = MintingScraper {
             indexer: Indexer("torz".into()),
             config: config_with(&[], &[]),
-            env_var: "TORZ_URL",
+            mint_base: "https://torz.example".into(),
             client: failing_doer("never asked"),
         };
         let err = torz.scrape(&movie("tt1")).await.expect_err("torz has no minter");
@@ -994,7 +1009,7 @@ mod beyond_the_go_suite {
         let mediafusion = MintingScraper {
             indexer: Indexer("mediafusion".into()),
             config: config_with(&[], &[]),
-            env_var: "MEDIAFUSION_URL",
+            mint_base: "https://mediafusion.example".into(),
             client: failing_doer("dial tcp: i/o timeout"),
         };
         let err = mediafusion.scrape(&movie("tt1")).await.expect_err("the host is down");

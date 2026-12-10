@@ -325,6 +325,7 @@ mod tests {
                 "REVOKED_INSTALLS" => REVOKED.into(),
                 // Absolute URLs from a fixed origin, so they do not depend on the port a request came to.
                 "PUBLIC_BASE_URL" => "http://scout.test".into(),
+                "INDEXERS" => "torrentio".into(),
                 "TORRENTIO_URL" | "CINEMETA_URL" => upstream.clone(),
                 _ => String::new(),
             });

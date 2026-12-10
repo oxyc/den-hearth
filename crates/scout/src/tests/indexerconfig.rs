@@ -15,7 +15,7 @@ use crate::indexerconfig::{
     MAX_MINTED_ENTRIES, MINTED, MINTED_TTL,
 };
 use crate::rank::RawStream;
-use crate::scrape::{scrape_all, DoError, Doer, ScrapeQuery, Scraper, INDEXER_URLS};
+use crate::scrape::{scrape_all, DoError, Doer, ScrapeQuery, Scraper};
 
 use super::mock::resp;
 
@@ -25,8 +25,14 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn default_url(indexer: &str) -> &'static str {
-    INDEXER_URLS.iter().find(|(name, _)| *name == indexer).map(|(_, url)| *url).expect("known indexer")
+/// The `<NAME>_MINT_URL` an operator would give the indexer.
+fn mint_base(indexer: &str) -> String {
+    format!("https://{indexer}.example")
+}
+
+/// `indexer_base_with_config` for `indexer`, minting against its `mint_base`.
+async fn base_with_config(indexer: &str, cfg: &Config, client: Option<&dyn Doer>) -> (String, bool) {
+    indexer_base_with_config(&Indexer(indexer.into()), &mint_base(indexer), cfg, client).await
 }
 
 fn reset_minted() {
@@ -99,8 +105,8 @@ impl Doer for StubDoer {
 fn mint_comet_url_carries_the_account() {
     use crate::indexerconfig::mint_comet_url;
     use base64::Engine as _;
-    let got = mint_comet_url(&torbox("tb-token"));
-    let prefix = format!("{}/", default_url("comet"));
+    let got = mint_comet_url(&mint_base("comet"), &torbox("tb-token"));
+    let prefix = format!("{}/", mint_base("comet"));
     assert!(got.starts_with(&prefix), "not a comet URL: {got}");
     let raw = base64::engine::general_purpose::STANDARD
         .decode(&got[prefix.len()..])
@@ -119,20 +125,21 @@ fn mint_comet_url_carries_the_account() {
 #[tokio::test]
 async fn mint_media_fusion_url() {
     let _guard = serial();
+    let base = mint_base("mediafusion");
     let ok = StubDoer::ok(r#"{"encrypted_str":"ENCRYPTED","status":"success"}"#);
-    let got = crate::indexerconfig::mint_media_fusion_url(&torbox("t"), Some(&ok)).await;
-    assert_eq!(got, format!("{}/ENCRYPTED", default_url("mediafusion")), "minted URL");
+    let got = crate::indexerconfig::mint_media_fusion_url(&base, &torbox("t"), Some(&ok)).await;
+    assert_eq!(got, format!("{base}/ENCRYPTED"), "minted URL");
     assert!(ok.last_body().contains(r#""token":"t""#), "the account was not sent: {}", ok.last_body());
 
     let refused = StubDoer::ok(r#"{"message":"invalid user data","status":"error"}"#);
-    let got = crate::indexerconfig::mint_media_fusion_url(&torbox("t"), Some(&refused)).await;
+    let got = crate::indexerconfig::mint_media_fusion_url(&base, &torbox("t"), Some(&refused)).await;
     assert_eq!(got, "", "a refusal must yield no URL, got {got}");
 
     let transport = StubDoer::failing("dial tcp: refused");
-    let got = crate::indexerconfig::mint_media_fusion_url(&torbox("t"), Some(&transport)).await;
+    let got = crate::indexerconfig::mint_media_fusion_url(&base, &torbox("t"), Some(&transport)).await;
     assert_eq!(got, "", "an unreachable host must yield no URL, got {got}");
 
-    let got = crate::indexerconfig::mint_media_fusion_url(&torbox("t"), None).await;
+    let got = crate::indexerconfig::mint_media_fusion_url(&base, &torbox("t"), None).await;
     assert_eq!(got, "", "no client must yield no URL, got {got}");
 }
 
@@ -145,8 +152,8 @@ async fn indexer_base_with_config_caches_per_account() {
     let d = StubDoer::ok(r#"{"encrypted_str":"E1","status":"success"}"#);
     let cfg = cfg_with("acct-a");
 
-    let (first, _) = indexer_base_with_config(&Indexer("mediafusion".into()), &cfg, Some(&d)).await;
-    let (second, _) = indexer_base_with_config(&Indexer("mediafusion".into()), &cfg, Some(&d)).await;
+    let (first, _) = base_with_config("mediafusion", &cfg, Some(&d)).await;
+    let (second, _) = base_with_config("mediafusion", &cfg, Some(&d)).await;
     assert!(
         !first.is_empty() && first == second,
         "expected a stable minted URL, got {first:?} then {second:?}"
@@ -157,7 +164,7 @@ async fn indexer_base_with_config_caches_per_account() {
     // debrid with another's token.
     let other = cfg_with("acct-b");
     d.set_body(r#"{"encrypted_str":"E2","status":"success"}"#);
-    let (got, _) = indexer_base_with_config(&Indexer("mediafusion".into()), &other, Some(&d)).await;
+    let (got, _) = base_with_config("mediafusion", &other, Some(&d)).await;
     assert_ne!(got, first, "a second account reused the first's config: {got}");
 }
 
@@ -167,18 +174,17 @@ async fn indexer_base_with_config_edges() {
     let _guard = serial();
     reset_minted();
     let d = StubDoer::ok(r#"{"encrypted_str":"E","status":"success"}"#);
-    let (got, transient) =
-        indexer_base_with_config(&Indexer("mediafusion".into()), &Config::default(), Some(&d)).await;
+    let (got, transient) = base_with_config("mediafusion", &Config::default(), Some(&d)).await;
     assert!(
         got.is_empty() && !transient,
         "no account should mint nothing, and permanently so: {got:?} transient={transient}"
     );
     assert!(primary_debrid(None).is_none(), "a nil config has no account");
     let cfg = cfg_with("t");
-    let (got, _) = indexer_base_with_config(&Indexer("comet".into()), &cfg, Some(&d)).await;
+    let (got, _) = base_with_config("comet", &cfg, Some(&d)).await;
     assert!(!got.is_empty(), "comet mints locally and should need no round trip");
-    let (got, _) = indexer_base_with_config(&Indexer("torrentio".into()), &cfg, Some(&d)).await;
-    assert!(got.is_empty(), "torrentio needs no config segment, got {got}");
+    let (got, _) = base_with_config("torrentio", &cfg, Some(&d)).await;
+    assert!(got.is_empty(), "a name with no known segment shape is never minted for, got {got}");
 }
 
 // A mint that FAILED because the indexer was unreachable is an outage, not a misconfiguration, and the
@@ -196,8 +202,7 @@ async fn indexer_base_with_config_separates_outage_from_misconfiguration() {
 
     reset_minted();
     let unreachable = StubDoer::failing("dial tcp: i/o timeout");
-    let (got, transient) =
-        indexer_base_with_config(&Indexer("mediafusion".into()), &cfg, Some(&unreachable)).await;
+    let (got, transient) = base_with_config("mediafusion", &cfg, Some(&unreachable)).await;
     assert!(
         got.is_empty() && transient,
         "an unreachable indexer is a transient failure: {got:?} transient={transient}"
@@ -205,8 +210,7 @@ async fn indexer_base_with_config_separates_outage_from_misconfiguration() {
 
     // The classification must survive the failure cache, or the two minutes it is replayed for
     // reintroduce the same confusion.
-    let (_, cached) =
-        indexer_base_with_config(&Indexer("mediafusion".into()), &cfg, Some(&unreachable)).await;
+    let (_, cached) = base_with_config("mediafusion", &cfg, Some(&unreachable)).await;
     assert!(cached, "the cached failure forgot that it was transient");
     assert_eq!(unreachable.reqs(), 1, "the failure was re-POSTed instead of being cached");
 }
@@ -250,9 +254,8 @@ async fn unaskable_scraper_transient_still_counts_in_the_quorum() {
     // cached for five minutes on the device and up to a day on any later error, from an install that
     // made no request at all.
     //
-    // Reachable without editing anything: /configure offers comet and mediafusion as tick boxes, so a
-    // user can untick torrentio, and with minting off (the default) and no URLs set, every scraper in
-    // the list is unaskable.
+    // Reachable without editing anything: a link may name only indexers the operator configured for minting,
+    // and with minting refused for that config every scraper in the list is unaskable.
     let nobody: Vec<std::sync::Arc<dyn Scraper>> = vec![
         std::sync::Arc::new(UnaskableScraper { indexer: Indexer("comet".into()), transient: false }),
         std::sync::Arc::new(UnaskableScraper { indexer: Indexer("mediafusion".into()), transient: false }),
@@ -276,6 +279,33 @@ fn minting_is_opt_in() {
     assert!(on.mint_indexer_configs, "MINT_INDEXER_CONFIGS=true should enable it");
 }
 
+// The code holds no indexer's address: a config segment is minted against the operator's `<NAME>_MINT_URL`, which
+// serves an indexer only with minting on and only for a segment shape scout knows. An explicit `<NAME>_URL` wins.
+#[test]
+fn a_mint_url_serves_only_a_known_shape_with_minting_on() {
+    use crate::deps::settings_from_env;
+    let env = |minting: &'static str| {
+        move |k: &str| {
+            match k {
+                "INDEXERS" => "comet,other,mediafusion",
+                "MINT_INDEXER_CONFIGS" => minting,
+                "COMET_MINT_URL" | "OTHER_MINT_URL" => "https://mint.example/",
+                "MEDIAFUSION_MINT_URL" => "https://mint.example",
+                "MEDIAFUSION_URL" => "https://mf.example/CFG",
+                _ => "",
+            }
+            .to_owned()
+        }
+    };
+    let on = settings_from_env(env("1")).indexers;
+    assert_eq!(on.mint_urls.get(&Indexer("comet".into())).map(String::as_str), Some("https://mint.example"));
+    assert!(!on.serves(&Indexer("other".into())), "a name with no known segment shape is never minted for");
+    assert_eq!(on.unconfigured, ["other"]);
+    assert!(!on.mint_urls.contains_key(&Indexer("mediafusion".into())), "an explicit URL wins");
+    let off = settings_from_env(env("")).indexers;
+    assert!(!off.serves(&Indexer("comet".into())) && off.mint_urls.is_empty(), "minting is off: {off:?}");
+}
+
 // Expired mint entries are reclaimed on write.
 //
 // Expiry was only consulted on READ, so an entry nobody asked for again stayed resident forever — and
@@ -296,7 +326,7 @@ async fn minted_expired_entries_are_reclaimed() {
         m.insert("comet:live".into(), MintedConfig { url: "u".into(), at: now, used: now });
     });
 
-    let (url, _) = indexer_base_with_config(&Indexer("comet".into()), &cfg_with("fresh"), None).await;
+    let (url, _) = base_with_config("comet", &cfg_with("fresh"), None).await;
     assert!(!url.is_empty(), "comet mints locally and should succeed");
     with_minted(|m| {
         assert!(m.len() <= 2, "{} entries retained; expired mints are never reclaimed", m.len());
@@ -455,12 +485,7 @@ async fn indexer_base_with_config_map_stays_bounded_under_a_flood() {
     for (name, indexer, doer, want_url) in cases {
         reset_minted();
         for i in 0..MAX_MINTED_ENTRIES * 4 {
-            let (got, _) = indexer_base_with_config(
-                &Indexer(indexer.into()),
-                &cfg_with(&format!("invented-{i}")),
-                Some(&doer),
-            )
-            .await;
+            let (got, _) = base_with_config(indexer, &cfg_with(&format!("invented-{i}")), Some(&doer)).await;
             assert_eq!(!got.is_empty(), want_url, "{name}: mint {i} returned {got:?}");
         }
         let total = with_minted(|m| m.len());

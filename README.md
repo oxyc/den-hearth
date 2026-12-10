@@ -203,7 +203,8 @@ An installed addon's `/den/<config>/configure` (its manifest URL with `manifest.
 is where a stock Stremio client's Configure button goes) serves the same page as `/den/configure`, to whoever the
 manifest admits; a config the manifest refuses gets the same `400 bad_config`. The page is not prefilled from the
 opened config: it seals in the browser, and filling it would mean sending the account tokens back into the page in
-clear.
+clear. A form that opens empty has Scout's `DEFAULT_SOURCES` in its addon box, as a suggestion. The page offers no
+indexers: a scout member it reopens from the browser's own storage is written back with the `indexers` it carried.
 
 | Env | |
 |---|---|
@@ -367,6 +368,22 @@ Scout's decision lines (`event=rank|scrape|play|probe|cancel|download`) carry th
 by default. `LOG_IDENTITY=1` (an explicit opt-in: only `1`, `true`, `on` or `yes`; set it as `SCOUT_LOG_IDENTITY` to
 leave the other services' own default alone) is a short-lived diagnostic that adds the IMDb id, season/episode and
 release names to those lines. The info hash, file index, source URLs and account tokens are never logged.
+
+Scout ships with no indexer and no stream addon of its own; the operator names them (each with its `SCOUT_` prefix):
+
+| Env | |
+|---|---|
+| `INDEXERS` | Indexer names this server asks (comma- or space-separated; lower-case letters, digits, `_`). A config names indexers by these names. |
+| `<NAME>_URL` | Where indexer `<name>` is asked: its Stremio base, config segment included (a pasted `…/manifest.json` is trimmed). |
+| `<NAME>_MINT_URL` | With `MINT_INDEXER_CONFIGS=1` and no `<NAME>_URL`: the origin a per-install config segment is minted against from the install's debrid account. Only the two segment shapes Scout knows, named `comet` and `mediafusion`, can be minted. **This sends the debrid token to that host.** |
+| `DEFAULT_INDEXERS` | What a debrid config with no `indexers` field asks (links made before indexers were named in the config). Default none. |
+| `DEFAULT_SOURCES` | Stremio addon links (comma, space or newline separated, up to 3) given to an install that names no addon and no indexer, and offered in the configure page's addon box for a new install. Default none. |
+
+A name listed in `INDEXERS` or `DEFAULT_INDEXERS` with no address is never asked, and the startup line says so once
+(`unconfigured=`). An installed link naming an indexer this server does not configure keeps working without it:
+that indexer is listed in the list's coverage as quarantined and never asked. The startup line shows
+`indexers=`, `default_indexers=`, `unconfigured=` and `default_sources=<count>`, never an address; `/metrics` has one
+`indexer` label per configured name, plus `own` for every install's own addons together.
 
 A bare name with no prefixed twin reaches every service (right for `FFMPEG_PATH`, wrong for `CACHE_DIR`). The
 services' defaults differ (`den-scout-cache`, `den-reel-cache` and `den-subtitles-cache` under the temp dir,

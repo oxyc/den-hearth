@@ -444,6 +444,9 @@ async fn every_route_answers_as_it_did_before_the_rewrite() {
 #[tokio::test]
 async fn the_metrics_text_is_what_it_was() {
     let runtime = crate::runtime::ScoutRuntime::new();
+    // The indexer labels are the operator's names (INDEXERS), in their order; these are the ones it was pinned with.
+    let names = ["torrentio", "comet", "mediafusion", "torz"].map(|n| crate::config::Indexer(n.to_owned()));
+    runtime.metrics().register_indexers(&names);
     let got = crate::runtime::scope(runtime, async { crate::metrics::metrics().render(-1) }).await;
     let got = got.replace(crate::manifest::manifest_version(), "<version>");
     if std::env::var_os("SCOUT_GOLDEN_WRITE").is_some() {

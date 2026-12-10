@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use tokio::time::Instant as TokioInstant;
 
 use crate::cache::Cache;
-use crate::config::{Config, Indexer, CONFIG_PATH_INDEXERS};
+use crate::config::{Config, Indexer, IndexerSet};
 use crate::coverage::{
     excused_from_quorum, SourceReport, OUTCOME_ANSWERED, OUTCOME_LATE, OUTCOME_MISCONFIGURED,
     OUTCOME_REFUSED, OUTCOME_TIMEOUT, OUTCOME_UNREACHABLE,
@@ -728,7 +728,8 @@ pub(crate) struct MintingScraper {
     pub(crate) indexer: Indexer,
     /// Only the debrid accounts are read, to mint from.
     pub(crate) config: Config,
-    pub(crate) env_var: &'static str,
+    /// The operator's `<NAME>_MINT_URL`: the indexer's origin, which the minted segment is appended to.
+    pub(crate) mint_base: String,
     pub(crate) client: Arc<dyn Doer>,
 }
 
@@ -739,17 +740,18 @@ impl Scraper for MintingScraper {
     }
 
     async fn prepare(&self) {
-        let _ = indexer_base_with_config(&self.indexer, &self.config, Some(&*self.client)).await;
+        let _ =
+            indexer_base_with_config(&self.indexer, &self.mint_base, &self.config, Some(&*self.client)).await;
     }
 
     async fn scrape(&self, q: &ScrapeQuery) -> Result<Vec<RawStream>, DoError> {
         let (base, transient) =
-            indexer_base_with_config(&self.indexer, &self.config, Some(&*self.client)).await;
+            indexer_base_with_config(&self.indexer, &self.mint_base, &self.config, Some(&*self.client)).await;
         if base.is_empty() {
             // A transient mint failure is an outage, not a misconfiguration — don't tell the operator
             // to configure something that already is. The mint logs its own reason.
             if !transient {
-                log_indexer_skip_once(&self.indexer, self.env_var);
+                log_indexer_skip_once(&self.indexer);
             }
             return Err(Box::new(UnaskableError { indexer: self.indexer.0.clone(), transient }));
         }
@@ -768,27 +770,19 @@ impl Scraper for MintingScraper {
 
 // --- fan-out + dedupe ---
 
-/// Go `defaultIndexerURLs`: where each named indexer is asked unless the operator overrides it (`<NAME>_URL`). Only
-/// an indexer a config names is ever looked up here, so no host in it is asked by a config that chose none.
-pub(crate) const INDEXER_URLS: [(&str, &str); 4] = [
-    ("torrentio", "https://torrentio.strem.fun"),
-    ("comet", "https://comet.elfhosted.com"),
-    ("mediafusion", "https://mediafusion.elfhosted.com"),
-    ("torz", "https://torz.strem.fun"),
-];
-
 /// Go `newSourceClient` as the `Doer` household sources are fetched with: the guarded client behind
 /// `PauseOnRefusal`, so a source that asks to be left alone is. Built once and shared, since the pause is state.
 pub(crate) fn new_source_doer() -> Arc<dyn Doer> {
     Arc::new(pause_on_refusal(new_source_client()))
 }
 
-/// Go `makeScrapers`.
+/// Go `makeScrapers`. `config` has been read against `indexers` (`IndexerSet::resolve`), so every indexer it names
+/// is one the operator configured; one that is not is skipped here as well.
 pub(crate) fn make_scrapers(
     config: &Config,
     client: Arc<dyn Doer>,
     source_client: Arc<dyn Doer>,
-    urls: &HashMap<Indexer, String>,
+    indexers: &IndexerSet,
 ) -> Vec<Box<dyn Scraper>> {
     let mut out: Vec<Box<dyn Scraper>> = Vec::with_capacity(config.indexers.len() + config.sources.len());
     // Household sources are asked like any indexer, and count in the quorum like one: the household chose
@@ -798,46 +792,45 @@ pub(crate) fn make_scrapers(
         out.push(Box::new(SourceScraper::new(base, Arc::clone(&source_client))));
     }
     for id in &config.indexers {
-        // An indexer that needs a per-install config segment and hasn't been given one is not asked. It
-        // cannot answer usefully, and its failure is silent in the worst way: mediafusion returns 200
-        // with an empty list, which counts as a response and votes on whether a release exists. Leaving
-        // it out means a genuine "nobody has this" still requires everyone who WAS asked to say so.
-        let overridden = urls.get(id).is_some_and(|u| !u.is_empty());
-        if let (Some(&(_, env_var)), false) =
-            (CONFIG_PATH_INDEXERS.iter().find(|(name, _)| *name == id.0), overridden)
-        {
-            // Mint one from the debrid account we already hold, when the operator has allowed it and the household
-            // named this indexer itself: the token never goes to a host the config only defaulted to. An explicit
-            // URL always wins, so a token-free config that was pasted in stays in use.
-            if mint_allowed(mint_indexer_configs_enabled(), config) {
-                out.push(Box::new(MintingScraper {
-                    indexer: id.clone(),
-                    config: Config { debrid: config.debrid.clone(), ..Default::default() },
-                    env_var,
-                    client: Arc::clone(&client),
-                }));
-            } else {
-                log_indexer_skip_once(id, env_var);
-                // Kept in the list as a scraper that cannot answer, rather than dropped from it. Dropping
-                // removed it from the quorum too, so "an empty result is authoritative only when EVERY
-                // indexer answered" silently became "…every indexer we still bother asking" — and with
-                // the other two unconfigured, one torrentio 200-empty was again a confident "this release
-                // does not exist". That is the same bug the skip was introduced to fix, one level up.
-                out.push(Box::new(UnaskableScraper { indexer: id.clone(), transient: false }));
-            }
+        // Asked on the operator's address as given. Deliberately no options segment of scout's own: with an
+        // indexer's origin down, a CDN answers from `stale-if-error` only for a URL it already holds, and the bare
+        // path is warm because the whole world requests it. `rankStreams` drops cam/scr and re-sorts by its own
+        // quality score, so an options path buys nothing.
+        if let Some(base) = indexers.urls.get(id) {
+            out.push(Box::new(StremioScraper {
+                indexer: id.clone(),
+                base_url: base.clone(),
+                client: Arc::clone(&client),
+            }));
             continue;
         }
-        out.push(Box::new(StremioScraper {
-            indexer: id.clone(),
-            base_url: base_url_for(id, urls),
-            client: Arc::clone(&client),
-        }));
+        let Some(mint_base) = indexers.mint_urls.get(id) else { continue };
+        // Asked bare, an indexer that serves streams only behind a per-install config segment does not fail
+        // usefully: it may answer 200 with an empty list, which counts as a response and votes on whether a
+        // release exists. So it is minted one from the debrid account we already hold, when the operator has allowed
+        // it and the household named this indexer itself: the token never goes to a host the config only defaulted
+        // to.
+        if mint_allowed(mint_indexer_configs_enabled(), config) {
+            out.push(Box::new(MintingScraper {
+                indexer: id.clone(),
+                config: Config { debrid: config.debrid.clone(), ..Default::default() },
+                mint_base: mint_base.clone(),
+                client: Arc::clone(&client),
+            }));
+        } else {
+            log_indexer_skip_once(id);
+            // Kept in the list as a scraper that cannot answer, rather than dropped from it. Dropping removed it
+            // from the quorum too, so "an empty result is authoritative only when EVERY indexer answered" silently
+            // became "…every indexer we still bother asking", and one 200-empty from another indexer was again a
+            // confident "this release does not exist".
+            out.push(Box::new(UnaskableScraper { indexer: id.clone(), transient: false }));
+        }
     }
     out
 }
 
 /// Whether the account's token may be minted into an indexer config: only with the operator's `MINT_INDEXER_CONFIGS`
-/// (`minting`), and only for indexers the config named itself rather than the legacy defaults it was given.
+/// (`minting`), and only for indexers the config named itself rather than the operator's defaults it was given.
 pub(crate) fn mint_allowed(minting: bool, config: &Config) -> bool {
     minting && !config.indexers_defaulted
 }
@@ -846,29 +839,16 @@ pub(crate) fn mint_allowed(minting: bool, config: &Config) -> bool {
 static INDEXER_SKIP_LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Go `logIndexerSkipOnce`.
-fn log_indexer_skip_once(id: &Indexer, env_var: &str) {
+fn log_indexer_skip_once(id: &Indexer) {
     if !lock(&INDEXER_SKIP_LOGGED).insert(id.0.clone()) {
         return;
     }
     emit(&format!(
-        "{} needs a per-install config URL and has none — not querying it. Set {env_var} to the address from that \
-         Den addon's /den/configure page.",
-        id.0
+        "{} needs a per-install config URL and has none — not querying it. Set {}_URL to the indexer's address \
+         with its config segment.",
+        id.0,
+        id.0.to_ascii_uppercase()
     ));
-}
-
-/// Go `baseURLFor`.
-fn base_url_for(id: &Indexer, urls: &HashMap<Indexer, String>) -> String {
-    if let Some(u) = urls.get(id).filter(|u| !u.is_empty()) {
-        return u.clone();
-    }
-    // Deliberately no torrentio options segment. Asking for `sort=qualitysize|qualityfilter=cam,scr`
-    // bought nothing — `rankStreams` drops cam/scr itself and re-sorts by its own quality score — and it
-    // cost everything: with torrentio's origin down, Cloudflare answers from `stale-if-error` only for a
-    // URL it already holds. The bare path is warm because the whole world requests it; a private options
-    // path is warm essentially never, so scout got a 502 for an episode that served 50 releases to a
-    // plain curl from the same machine, and reported it as "no source found".
-    INDEXER_URLS.iter().find(|(name, _)| *name == id.0).map_or_else(String::new, |&(_, url)| url.to_owned())
 }
 
 /// Go `scrapeAll` runs every scraper concurrently under a per-indexer timeout; drops those that error/time

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use crate::config::Indexer;
+use crate::config::{Indexer, IndexerSet};
 use crate::deps;
 use crate::handler::{DEFAULT_LIST_TTL, DEFAULT_TIMEOUT};
 
@@ -35,7 +35,7 @@ fn settings_from_env() {
             && s.list_ttl == DEFAULT_LIST_TTL
             && s.cache_bytes == 48 << 20
             && s.disk_cache_bytes == 256 << 20
-            && s.indexer_urls.is_empty(),
+            && s.indexers == IndexerSet::default(),
         "defaults: {s:?}"
     );
 
@@ -44,6 +44,7 @@ fn settings_from_env() {
         ("SCRAPE_TIMEOUT_SECS", "5"),
         ("LIST_TTL_SECS", "60"),
         ("PUBLIC_BASE_URL", "https://scout.example"),
+        ("INDEXERS", "mediafusion"),
         ("MEDIAFUSION_URL", "https://mf.self/CONFIG/manifest.json"),
         ("MEMORY_CACHE_BYTES", "1048576"),
         ("DISK_CACHE_BYTES", "2097152"),
@@ -60,7 +61,7 @@ fn settings_from_env() {
             && s.scrape_timeout == Duration::from_secs(5)
             && s.list_ttl == Duration::from_secs(60)
             && s.public_url == "https://scout.example"
-            && s.indexer_urls.get(&indexer("mediafusion")).map(String::as_str)
+            && s.indexers.urls.get(&indexer("mediafusion")).map(String::as_str)
                 == Some("https://mf.self/CONFIG")
             && s.cache_bytes == 1 << 20
             && s.disk_cache_bytes == 2 << 20,
@@ -108,7 +109,7 @@ fn settings_from_env() {
             && s.cache_bytes == 48 << 20
             && s.cinemeta_url == CINEMETA_BASE
             && !s.mint_indexer_configs
-            && s.indexer_urls.is_empty(),
+            && s.indexers == IndexerSet::default(),
         "a retired SCOUT_ name was still read: {s:?}"
     );
 
@@ -130,7 +131,6 @@ async fn build_deps() {
 
     use crate::cache::MemoryCache;
     use crate::config::{Config, DebridAccount, DebridService, Filters};
-    use crate::scrape::{ScrapeQuery, UnaskableError};
 
     let settings = deps::settings_from_env(|_| String::new());
     let built = deps::build_deps(&settings, reqwest::Client::new(), Arc::new(MemoryCache::new(1 << 20)));
@@ -140,53 +140,93 @@ async fn build_deps() {
         debrid: vec![DebridAccount { service: DebridService::TorBox, token: "t".to_owned() }],
         ..Config::default()
     };
-    // comet needs a per-install config URL and this environment supplies none, so it is never requested —
-    // asked bare it can only 403. But it stays in the list as a source that CANNOT answer, rather than
-    // disappearing from it: dropping it would take it out of the quorum too, and "an empty result is
-    // authoritative only when every indexer answered" would quietly become "…every indexer we still
-    // bother asking", which is how one 200-empty becomes a confident "this release does not exist".
+    // The code knows no indexer's address, so with none in the environment a config naming two asks neither:
+    // both are read as quarantined (listed in coverage, never asked) rather than sent to a host scout chose.
     let sc = (built.make_scrapers)(&cfg);
+    assert!(sc.is_empty(), "makeScrapers with no indexers configured: {} scrapers", sc.len());
+    let opened = built.indexers.resolve(cfg.clone());
+    assert!(
+        opened.indexers.is_empty() && opened.quarantined == [indexer("torrentio"), indexer("comet")],
+        "resolved: {opened:?}"
+    );
+    // Given addresses, both are asked there.
+    let with_urls = deps::settings_from_env(|k| {
+        match k {
+            "INDEXERS" => "torrentio,comet",
+            "TORRENTIO_URL" => "https://a.example",
+            "COMET_URL" => "https://b.example/CONFIG",
+            _ => "",
+        }
+        .to_owned()
+    });
+    let with_urls = deps::build_deps(&with_urls, reqwest::Client::new(), Arc::new(MemoryCache::new(1 << 20)));
+    let sc = (with_urls.make_scrapers)(&with_urls.indexers.resolve(cfg.clone()));
     assert!(
         sc.len() == 2 && sc[0].id() == indexer("torrentio") && sc[1].id() == indexer("comet"),
-        "makeScrapers: {} scrapers",
-        sc.len()
-    );
-    let err = sc[1]
-        .scrape(&ScrapeQuery::default())
-        .await
-        .expect_err("an unaskable indexer must fail, so it counts as a source that did not answer");
-    // Go asserts `sc[1].(unaskableScraper)`; here the scraper's failure says what it is.
-    let Some(un) = err.downcast_ref::<UnaskableError>() else {
-        panic!("comet should be unaskable without a config URL, got {err}");
-    };
-    // NOT transient. The distinction decides whether the operator is told to configure something or
-    // told an upstream is down, and it is read one level up to decide whether an empty list is an
-    // outage. Inverting it on this, the shipped default, reported every genuinely empty title as an
-    // indexer outage: X-Den-Degraded on every response, no-store so negative caching never runs, and
-    // three in a row flipping /health to degraded on a service that is perfectly healthy.
-    //
-    // Only the CONSUMPTION of this flag was covered, never its production, so the inversion was green.
-    assert!(
-        !un.transient,
-        "an indexer with no config URL and no minting is a misconfiguration, not an outage — marking it transient \
-         suppresses the operator's log line and reports healthy empty lists as a degraded scrape"
-    );
-    // Given the URL, it is asked.
-    let with_comet_settings = deps::settings_from_env(|k| {
-        if k == "COMET_URL" {
-            "https://comet.example/CONFIG".to_owned()
-        } else {
-            String::new()
-        }
-    });
-    let with_comet =
-        deps::build_deps(&with_comet_settings, reqwest::Client::new(), Arc::new(MemoryCache::new(1 << 20)));
-    let sc = (with_comet.make_scrapers)(&cfg);
-    assert!(
-        sc.len() == 2 && sc[1].id() == indexer("comet"),
-        "makeScrapers with comet URL: {} scrapers",
+        "makeScrapers with both addresses: {} scrapers",
         sc.len()
     );
     let st = (built.make_stores)(&cfg);
     assert!(st.len() == 1 && st[0].service() == DebridService::TorBox, "makeStores: {} stores", st.len());
+}
+
+// DEFAULT_SOURCES is read as a config's own `sources` are: each link normalised, repeats and links that can never
+// work dropped, at most MAX_SOURCES kept.
+#[test]
+fn default_sources_are_normalised_like_a_configs_own() {
+    let s = deps::settings_from_env(|k| {
+        if k == "DEFAULT_SOURCES" {
+            "https://a.example/x/manifest.json, stremio://b.example/y\nhttps://a.example/x \
+             http://plain.example https://127.0.0.1/z https://c.example https://d.example"
+                .to_owned()
+        } else {
+            String::new()
+        }
+    });
+    assert_eq!(
+        s.indexers.default_sources,
+        ["https://a.example/x", "https://b.example/y", "https://c.example"],
+        "{s:?}"
+    );
+}
+
+// An install that names no addon and asks no indexer is given the operator's default sources; one that names its own
+// addons, or asks indexers, keeps what it has.
+#[tokio::test]
+async fn an_install_naming_nothing_is_scraped_through_the_default_sources() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::handler::new_handler;
+    use crate::tests::handler::{blob, get, test_deps, test_indexers};
+
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    let h = new_handler(test_deps(move |d| {
+        d.indexers = Arc::new(IndexerSet {
+            default_sources: vec!["https://default.example".into()],
+            ..test_indexers()
+        });
+        d.make_scrapers = Arc::new(move |c| {
+            record
+                .lock()
+                .unwrap()
+                .push(c.sources.iter().cloned().chain(c.indexers.iter().map(|i| i.0.clone())).collect());
+            Vec::new()
+        });
+    }));
+    let account = r#""debrid":[{"service":"torbox","token":"t"}]"#;
+    for (n, config) in [
+        format!(r#"{{{account},"indexers":[]}}"#),
+        format!(r#"{{{account},"indexers":[],"sources":["https://own.example"]}}"#),
+        format!(r#"{{{account},"indexers":["torrentio"]}}"#),
+    ]
+    .iter()
+    .enumerate()
+    {
+        get(&h, &format!("/{}/stream/movie/tt{n}.json", blob(config)), &[]).await;
+    }
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [vec!["https://default.example"], vec!["https://own.example"], vec!["torrentio"]]
+    );
 }

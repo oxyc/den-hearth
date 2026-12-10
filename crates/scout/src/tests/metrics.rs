@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 use crate::cache::{Cache, MemoryCache};
-use crate::config::{DebridService, ALL_INDEXERS};
+use crate::config::DebridService;
 use crate::diskcache::{write_file, TieredCache};
 use crate::handler::{join_cached, new_handler, split_cached, NO_STORE};
 use crate::manifest::manifest_version;
@@ -14,7 +14,9 @@ use crate::metrics::{
     cache_persistent_gauge, new_metric_set, METRIC_TORBOX_AVOIDED, METRIC_TORBOX_ENDPOINTS,
     METRIC_TORBOX_OUTCOMES,
 };
-use crate::tests::handler::{body_str, get, hdr, method, test_deps, valid_blob, RecordingCache};
+use crate::tests::handler::{
+    body_str, get, hdr, method, test_deps, test_indexers, valid_blob, RecordingCache,
+};
 
 const METRICS_TOKEN: &str = "metrics-shared-secret";
 
@@ -153,12 +155,32 @@ async fn metrics_reports_what_was_previously_log_only() {
     ] {
         assert!(body.contains(want), "missing series {want:?}");
     }
-    // Every indexer is present from the start — a series that only appears after the first failure is one
-    // nobody can alert on.
-    for id in ALL_INDEXERS {
-        let series = format!(r#"scout_indexer_requests_total{{indexer="{id}"}}"#);
-        assert!(body.contains(&series), "indexer {id} has no series before it is used");
+    // Every configured indexer is present from the start — a series that only appears after the first failure is
+    // one nobody can alert on — and a name the operator listed without an address is never a label.
+    for id in test_indexers().names {
+        let series = format!(r#"scout_indexer_requests_total{{indexer="{}"}}"#, id.0);
+        assert!(body.contains(&series), "indexer {} has no series before it is used", id.0);
     }
+    assert!(!body.contains(r#"indexer="torz""#), "an unconfigured indexer became a label");
+}
+
+// The labels are the operator's names, fixed by the first handler built; with none registered only `own` is counted.
+#[test]
+fn indexer_labels_are_the_configured_names() {
+    use crate::config::Indexer;
+    let set = new_metric_set();
+    set.register_indexers(&[Indexer("alpha".into()), Indexer("beta".into())]);
+    set.register_indexers(&[Indexer("gamma".into())]);
+    set.indexer_result("alpha", true, 3);
+    set.indexer_result("gamma", true, 3);
+    let out = set.render(-1);
+    assert!(out.contains("scout_indexer_requests_total{indexer=\"alpha\"} 1\n"), "{out}");
+    assert!(out.contains("scout_indexer_requests_total{indexer=\"beta\"} 0\n"), "{out}");
+    assert!(out.contains("scout_indexer_requests_total{indexer=\"own\"} 0\n"), "{out}");
+    assert!(!out.contains("gamma"), "a second registration changed the labels: {out}");
+    let bare = new_metric_set().render(-1);
+    let labels: Vec<&str> = bare.lines().filter(|l| l.starts_with("scout_indexer_requests_total{")).collect();
+    assert_eq!(labels, ["scout_indexer_requests_total{indexer=\"own\"} 0"]);
 }
 
 // The stale path has its own counter, and it is the one the stale-while-revalidate work exists to make

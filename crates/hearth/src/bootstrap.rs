@@ -299,7 +299,9 @@ pub(crate) fn main() {
         |name| std::env::var(name).unwrap_or_default(),
         scout_own.as_ref().map_or("", |settings| settings.config_key.as_str()),
         scout_own.as_ref().map_or("", |settings| settings.config_keys_prev.as_str()),
-    );
+    )
+    // Scout's DEFAULT_SOURCES, offered in the configure page's addon box.
+    .with_default_sources(scout_own.as_ref().map_or(&[][..], |settings| &settings.indexers.default_sources));
     // Beside Scout's disk cache, and only while sealing is on, when a config can only be a sealed one: a plaintext
     // config segment on disk would be a debrid token.
     let wanted_file = scout_own

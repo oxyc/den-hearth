@@ -68,13 +68,22 @@ fn decode_config() {
         "clamp: {c:?}"
     );
 
-    // valid optional filters + dedupe indexers (#10) + drop bogus
-    let c = crate::config::decode_config(None, &blob(r#"{"debrid":[{"service":"torbox","token":"t"}],"indexers":["torrentio","bogus","torz","torrentio"],"filters":{"resolutions":["2160p","nope","1080p"],"hdrOnly":true,"maxSizeGB":40}}"#))
+    // valid optional filters + dedupe indexers (#10) + drop malformed names
+    let c = crate::config::decode_config(None, &blob(r#"{"debrid":[{"service":"torbox","token":"t"}],"indexers":["torrentio","Bad-Name","torz","torrentio"],"filters":{"resolutions":["2160p","nope","1080p"],"hdrOnly":true,"maxSizeGB":40}}"#))
         .unwrap_or_default();
-    // torz is named here but centrally disabled (its host has no DNS), so it is dropped despite being
-    // asked for: a sealed config cannot be edited from the server, and carrying a dead host makes the
-    // survivors look like a quorum when one of them sheds a request.
-    assert!(c.indexers == [Indexer("torrentio".to_owned())], "indexers: {:?}", c.indexers);
+    // Which names mean anything is the operator's, so decoding keeps every well-formed one.
+    let id = |s: &str| Indexer(s.to_owned());
+    assert!(c.indexers == [id("torrentio"), id("torz")], "indexers: {:?}", c.indexers);
+    // Read against a server configuring only torrentio, torz is never asked: a sealed config cannot be edited
+    // from the server, and carrying an indexer the server has no address for would make the survivors look like
+    // a quorum when one of them sheds a request. It stays listed, as quarantined, so the choice is not lost.
+    let set = crate::config::IndexerSet {
+        names: vec![id("torrentio")],
+        urls: [(id("torrentio"), "https://a.example".to_owned())].into(),
+        ..Default::default()
+    };
+    let c = set.resolve(c);
+    assert!(c.indexers == [id("torrentio")] && c.quarantined == [id("torz")], "resolved: {c:?}");
 
     assert!(
         c.filters.resolutions.len() == 2 && c.filters.hdr_only && c.filters.max_size_gb == Some(40),
@@ -166,14 +175,24 @@ fn decode_config() {
     // showing one scrap of a release, or nothing, while good ones sit a download away.
     let c = crate::config::decode_config(None, &blob(r#"{"debrid":[{"service":"torbox","token":"t"}]}"#))
         .unwrap_or_default();
-    // The default indexer set is the working one, not every one this server knows how to talk to.
+    // Which indexers it asks is the operator's (DEFAULT_INDEXERS), read when the config is opened.
     assert!(
         c.filters.exclude_cam
             && !c.cached_only
             && c.result_cap == 20
-            && c.indexers == [Indexer("torrentio".to_owned()), Indexer("mediafusion".to_owned())],
+            && c.indexers.is_empty()
+            && c.indexers_defaulted,
         "defaults: {c:?}"
     );
+    let id = |s: &str| Indexer(s.to_owned());
+    let set = crate::config::IndexerSet {
+        names: vec![id("torrentio")],
+        urls: [(id("torrentio"), "https://a.example".to_owned())].into(),
+        defaults: vec![id("torrentio")],
+        ..Default::default()
+    };
+    assert_eq!(set.resolve(c.clone()).indexers, [id("torrentio")], "the operator's defaults");
+    assert!(crate::config::IndexerSet::default().resolve(c).indexers.is_empty(), "no defaults, none asked");
     // explicit off
     let c = crate::config::decode_config(None, &blob(r#"{"debrid":[{"service":"torbox","token":"t"}],"cachedOnly":false,"filters":{"excludeCam":false}}"#))
         .unwrap_or_default();

@@ -15,14 +15,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use den_http::prom;
 
 use crate::addbudget::global_add_budget;
 use crate::attributes::StreamAttributes;
 use crate::cache::Cache;
-use crate::config::ALL_INDEXERS;
+use crate::config::Indexer;
 use crate::coverage::{SourceReport, SOURCE_OUTCOMES};
 use crate::manifest::manifest_version;
 use crate::sources::OWN_SOURCES;
@@ -69,10 +69,37 @@ pub const METRIC_TORBOX_AVOIDED: [&str; 5] = [
 /// ended — the file fits the budget, is over it, the probe gave no size, or it could not resolve or read.
 pub const METRIC_SIZE_RECOVERY: [&str; 5] = ["queued", "fits", "oversized", "unknown", "failed"];
 
-/// Go `metricIndexers`: the indexer series are every built-in indexer, and one for every household's own sources
-/// together — their hosts are chosen per install, so they are never a label.
-fn metric_indexers() -> impl Iterator<Item = &'static str> {
-    ALL_INDEXERS.into_iter().chain([OWN_SOURCES])
+/// Go `metricIndexers`: the indexer series are every indexer the operator configured, and one for every household's
+/// own sources together — their hosts are chosen per install, so they are never a label. Fixed once, when the
+/// handlers are built (`MetricSet::register_indexers`); a name no config can be asked about never becomes a label.
+struct IndexerSeries {
+    /// The labels, in the operator's order, `own` last.
+    order: Vec<String>,
+    requests: HashMap<String, AtomicI64>,
+    failures: HashMap<String, AtomicI64>,
+    /// Calls avoided because an origin is known down. Separate from failures: no upstream request was made.
+    circuit_avoided: HashMap<String, AtomicI64>,
+    /// Releases each indexer answered with, before dedupe: whether one that answers is also one that adds anything.
+    releases: HashMap<String, AtomicI64>,
+    /// How each configured source figured in a list build's coverage, by outcome. Unlike the request counters
+    /// this includes the sources that were never asked (misconfigured) and answers reused from the indexer answer
+    /// cache, because coverage does.
+    coverage: HashMap<String, Series>,
+}
+
+impl IndexerSeries {
+    fn new(names: &[Indexer]) -> IndexerSeries {
+        let order: Vec<String> = names.iter().map(|i| i.0.clone()).chain([OWN_SOURCES.to_owned()]).collect();
+        let fixed = || order.iter().map(|id| (id.clone(), AtomicI64::new(0))).collect();
+        IndexerSeries {
+            requests: fixed(),
+            failures: fixed(),
+            circuit_avoided: fixed(),
+            releases: fixed(),
+            coverage: order.iter().map(|id| (id.clone(), fixed_series(&SOURCE_OUTCOMES))).collect(),
+            order,
+        }
+    }
 }
 
 /// Go `metricSet`. Every series in `render` is fixed at construction.
@@ -118,19 +145,11 @@ pub struct MetricSet {
     torbox_avoided: Series,
     size_recovery: Series,
 
-    // Fixed keys, populated once at construction and never written again, so concurrent reads need no
-    // lock. Every indexer this build knows about gets an entry whether or not any install names it —
-    // a counter that appears only after the first request is a counter you cannot alert on.
-    indexer_requests: Series,
-    indexer_failures: Series,
-    /// Calls avoided because an origin is known down. Separate from failures: no upstream request was made.
-    indexer_circuit_avoided: Series,
-    /// Releases each indexer answered with, before dedupe: whether one that answers is also one that adds anything.
-    indexer_releases: Series,
-    /// How each configured source figured in a list build's coverage, by outcome. Unlike the request counters
-    /// this includes the sources that were never asked (misconfigured, quarantined) and answers reused from the
-    /// indexer answer cache, because coverage does.
-    source_coverage: HashMap<&'static str, Series>,
+    // Fixed keys, populated once when the handlers are built and never written again, so concurrent reads need
+    // no lock. Every indexer the operator configured gets an entry whether or not any install names it — a
+    // counter that appears only after the first request is a counter you cannot alert on. Until then (a set no
+    // handler registered with) only `own` is counted.
+    indexers: OnceLock<IndexerSeries>,
 
     // Streams as they are SERVED, by the attributes a client ranks on. Estimates of what a modern debrid
     // cache holds are only estimates — nothing in this repo sampled it. This is that sample, and it is deliberately taken at the point of
@@ -185,11 +204,7 @@ pub fn new_metric_set() -> MetricSet {
             .collect(),
         torbox_avoided: fixed_series(&METRIC_TORBOX_AVOIDED),
         size_recovery: fixed_series(&METRIC_SIZE_RECOVERY),
-        indexer_requests: fixed_series(&metric_indexers().collect::<Vec<_>>()),
-        indexer_failures: fixed_series(&metric_indexers().collect::<Vec<_>>()),
-        indexer_circuit_avoided: fixed_series(&metric_indexers().collect::<Vec<_>>()),
-        indexer_releases: fixed_series(&metric_indexers().collect::<Vec<_>>()),
-        source_coverage: metric_indexers().map(|id| (id, fixed_series(&SOURCE_OUTCOMES))).collect(),
+        indexers: OnceLock::new(),
         release_codec: fixed_series(&METRIC_CODECS),
         release_resolution: fixed_series(&METRIC_RESOLUTIONS),
         release_audio: fixed_series(&METRIC_AUDIO_CODECS),
@@ -238,32 +253,44 @@ impl MetricSet {
         self.size_recovery.get(outcome).map_or(0, |c| c.load(Ordering::Relaxed))
     }
 
+    /// Fixes the indexer labels to the operator's configured names. The first call wins: every handler of one
+    /// process is built from the same environment, and a label set that changed under a reader would race it.
+    pub fn register_indexers(&self, names: &[Indexer]) {
+        let _ = self.indexers.set(IndexerSeries::new(names));
+    }
+
+    fn indexer_series(&self) -> &IndexerSeries {
+        self.indexers.get_or_init(|| IndexerSeries::new(&[]))
+    }
+
     /// Go `indexerResult` records one scrape attempt and the releases it returned. An indexer that is not in the
     /// fixed set is ignored rather than added, so a caller cannot grow this map at runtime and race the readers.
     pub fn indexer_result(&self, id: &str, ok: bool, releases: i64) {
-        if let Some(c) = self.indexer_requests.get(id) {
+        let s = self.indexer_series();
+        if let Some(c) = s.requests.get(id) {
             c.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(c) = self.indexer_releases.get(id) {
+        if let Some(c) = s.releases.get(id) {
             c.fetch_add(releases, Ordering::Relaxed);
         }
         if !ok {
-            if let Some(c) = self.indexer_failures.get(id) {
+            if let Some(c) = s.failures.get(id) {
                 c.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
     pub fn indexer_circuit_avoided(&self, id: &str) {
-        if let Some(c) = self.indexer_circuit_avoided.get(id) {
+        if let Some(c) = self.indexer_series().circuit_avoided.get(id) {
             c.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Go `coverage` records one build's source reports. Ids and outcomes outside the fixed sets are ignored.
     pub fn coverage(&self, sources: &[SourceReport]) {
+        let coverage = &self.indexer_series().coverage;
         for s in sources {
-            if let Some(c) = self.source_coverage.get(s.id.as_str()).and_then(|o| o.get(s.outcome.as_str())) {
+            if let Some(c) = coverage.get(s.id.as_str()).and_then(|o| o.get(s.outcome.as_str())) {
                 c.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -297,10 +324,10 @@ impl MetricSet {
     /// install box a per-service counter says which services that install uses. The add-budget gauge is the
     /// same aggregate /health already publishes.
     ///
-    /// Indexer names ARE published. They are not a credential: the set is compiled into this binary, listed
-    /// in the README, and shared by every install running the defaults, and "torrentio failed 40 times" says
-    /// nothing about anybody's account. Being able to see which indexer is failing is the main reason this
-    /// endpoint exists.
+    /// Indexer names ARE published. They are not a credential: the set is the operator's, the same for every
+    /// install on the server, and "this indexer failed 40 times" says nothing about anybody's account. Their
+    /// addresses are not published. Being able to see which indexer is failing is the main reason this endpoint
+    /// exists.
     ///
     /// `cache_persistent`: 1 when the durable tier is writing, 0 when it disabled itself, -1 when the backend
     /// does not report. Worth a series of its own because that failure is otherwise SILENT — one log line at
@@ -450,41 +477,39 @@ impl MetricSet {
         let help = "Requests waiting on shared status reads.";
         prom::series(&mut b, "scout_debrid_status_waiters", "gauge", help, "", waiters);
 
-        let per_indexer = |counters: &Series| -> Vec<(String, i64)> {
-            metric_indexers().map(|id| (format!(r#"indexer="{id}""#), ld(&counters[id]))).collect()
+        let ix = self.indexer_series();
+        let per_indexer = |counters: &HashMap<String, AtomicI64>| -> Vec<(String, i64)> {
+            ix.order.iter().map(|id| (format!(r#"indexer="{id}""#), ld(&counters[id]))).collect()
         };
         counter(
             &mut b,
             "scout_indexer_requests_total",
             "Scrape attempts per indexer.",
-            &per_indexer(&self.indexer_requests),
+            &per_indexer(&ix.requests),
         );
         counter(
             &mut b,
             "scout_indexer_failures_total",
             "Scrape attempts that did not answer, per indexer.",
-            &per_indexer(&self.indexer_failures),
+            &per_indexer(&ix.failures),
         );
         counter(
             &mut b,
             "scout_indexer_circuit_avoided_total",
             "Scrapes avoided while an indexer origin is known down.",
-            &per_indexer(&self.indexer_circuit_avoided),
+            &per_indexer(&ix.circuit_avoided),
         );
         counter(
             &mut b,
             "scout_indexer_releases_total",
             "Releases each indexer answered with, before dedupe.",
-            &per_indexer(&self.indexer_releases),
+            &per_indexer(&ix.releases),
         );
 
-        let mut cov = Vec::with_capacity((ALL_INDEXERS.len() + 1) * SOURCE_OUTCOMES.len());
-        for id in metric_indexers() {
+        let mut cov = Vec::with_capacity(ix.order.len() * SOURCE_OUTCOMES.len());
+        for id in &ix.order {
             for outcome in SOURCE_OUTCOMES {
-                cov.push((
-                    format!(r#"indexer="{id}",outcome="{outcome}""#),
-                    ld(&self.source_coverage[id][outcome]),
-                ));
+                cov.push((format!(r#"indexer="{id}",outcome="{outcome}""#), ld(&ix.coverage[id][outcome])));
             }
         }
         counter(

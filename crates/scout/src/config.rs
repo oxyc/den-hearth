@@ -1,7 +1,7 @@
 //! Port of `internal/scout/config.go`: the per-install config carried in the URL path segment, and its
 //! validation. The types here are shared by almost every other module.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::loglimit::log_limited;
 use crate::play::non_neg_int;
@@ -51,43 +51,74 @@ impl DebridService {
 pub const DEBRID_SERVICES: [DebridService; 3] =
     [DebridService::TorBox, DebridService::RealDebrid, DebridService::Premiumize];
 
-/// Go `Indexer` (a string type): "torrentio", "comet", "mediafusion" or "torz".
+/// Go `Indexer` (a string type): the name an operator gives a Stremio stream addon in the environment
+/// (`INDEXERS`, `<NAME>_URL`, see `IndexerSet`). A config names indexers by these names; the code knows none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Indexer(pub String);
 
-/// Go `allIndexers`: every indexer a config may name.
-pub const ALL_INDEXERS: [&str; 4] = ["torrentio", "comet", "mediafusion", "torz"];
+/// Ceiling on the indexer names one config carries. A name the server does not configure is listed in the
+/// config's coverage, so the list is bounded like everything else a config can make a response hold.
+pub const MAX_NAMED_INDEXERS: usize = 8;
+/// Longest indexer name.
+pub const MAX_INDEXER_NAME: usize = 32;
 
-/// What a debrid config with no `indexers` field gets. Nothing current sends one: the configure page writes the
-/// list the household ticked, an empty one included, so a fresh config asks no indexer it did not choose. Links
-/// built before that, with the page's recommended defaults, carry only the account, and they keep asking these two
-/// so they go on working. Decided here rather than per install, so a dead host is dropped for every such link by
-/// one deploy.
-pub const LEGACY_DEFAULT_INDEXERS: [&str; 2] = ["torrentio", "mediafusion"];
+/// The indexers this server asks, from the operator's environment (`deps::settings_from_env`). An install config
+/// names indexers; this decides what each name means here. A name with no address is never asked, so an old link
+/// naming an indexer this server does not configure asks nothing for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexerSet {
+    /// Every configured name, in the order the environment gives them: the metric labels and the startup line.
+    pub names: Vec<Indexer>,
+    /// `<NAME>_URL`: the indexer's Stremio base, its config segment included.
+    pub urls: HashMap<Indexer, String>,
+    /// `<NAME>_MINT_URL`: the origin a config segment is minted against when `MINT_INDEXER_CONFIGS` is on and no
+    /// `<NAME>_URL` is set (indexerconfig.rs). Only a name whose segment shape scout knows can be minted.
+    pub mint_urls: HashMap<Indexer, String>,
+    /// `DEFAULT_INDEXERS`, the configured ones: what a debrid config with no `indexers` field asks. Nothing current
+    /// sends one (the configure page writes the list a link carries, an empty one included), so these serve the
+    /// links built before indexers were named, decided by the operator rather than per install.
+    pub defaults: Vec<Indexer>,
+    /// `DEFAULT_SOURCES`: the Stremio addons an install that names no sources and asks no indexer is given.
+    pub default_sources: Vec<String>,
+    /// Names the environment lists with no address. Never asked; said once, in the startup line.
+    pub unconfigured: Vec<String>,
+}
 
-/// Indexers whose stream endpoint lives behind a per-install config segment (`/{config}/stream/...`),
-/// obtainable only from the Den addon's /den/configure page.
-///
-/// Asked without one they do not fail usefully: comet answers 403, and mediafusion answers **200 with an
-/// empty stream list** — a dead indexer wearing a healthy status. That empty success counted as a real
-/// response, so it voted on whether a release exists, and an episode with fifty releases was reported as
-/// having none. An indexer that cannot be asked properly must not be asked at all.
-pub const CONFIG_PATH_INDEXERS: [(&str, &str); 3] =
-    [("comet", "COMET_URL"), ("mediafusion", "MEDIAFUSION_URL"), ("torz", "TORZ_URL")];
+impl IndexerSet {
+    /// Whether `id` can be asked here: it has an address, or one to mint a config segment against.
+    pub fn serves(&self, id: &Indexer) -> bool {
+        self.urls.contains_key(id) || self.mint_urls.contains_key(id)
+    }
 
-/// Named but known-broken indexers, removed from any config. An install's sealed config cannot be edited
-/// from the server, so without this an old blob keeps paying for a host that has been gone for months —
-/// and worse, the survivors look like a quorum: when torrentio shed a burst, mediafusion's empty answer
-/// became the whole result, and an episode torrentio serves 50 releases for read as "no source found".
-///
-/// Only a host that is GONE belongs here. Comet was listed as "403s every request", which was a
-/// misreading of a live host: it 403s the BARE path and answers on a config path, exactly like
-/// mediafusion. That is what `CONFIG_PATH_INDEXERS` handles — asked without a config it becomes an
-/// unaskable scraper, which costs no request and counts correctly in the quorum. Disabling it instead
-/// stripped it in validateConfig, before makeScrapers ever saw it, so `mintCometURL` — which needs no
-/// round trip at all, being local base64 — was dead code, and the install was left with one real source
-/// while every resilience rule here assumed several.
-pub const DISABLED_INDEXERS: [(&str, &str); 1] = [("torz", "host no longer resolves (no DNS)")];
+    /// Reads a validated config against this server's indexers: a named indexer the server does not configure moves
+    /// to `quarantined` (never asked, listed in coverage), a debrid config left asking none it named itself gets
+    /// `defaults`, and a config that then has no sources and no indexers gets `default_sources`.
+    pub fn resolve(&self, mut config: Config) -> Config {
+        let (kept, missing): (Vec<Indexer>, Vec<Indexer>) =
+            std::mem::take(&mut config.indexers).into_iter().partition(|i| self.serves(i));
+        // A list naming only indexers this server does not configure is read as absent, as a list naming only
+        // removed ones always was: the link goes on working with what this server does ask.
+        if !config.debrid.is_empty() && kept.is_empty() && (config.indexers_defaulted || !missing.is_empty())
+        {
+            config.indexers = self.defaults.clone();
+            config.indexers_defaulted = true;
+        } else {
+            config.indexers = kept;
+        }
+        config.quarantined = missing;
+        if config.sources.is_empty() && config.indexers.is_empty() {
+            config.sources = self.default_sources.clone();
+        }
+        config
+    }
+}
+
+/// Whether `s` can name an indexer: lower-case ASCII letters, digits and `_`, so `<NAME>_URL` is an env name.
+pub fn is_indexer_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_INDEXER_NAME
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
 
 /// Go `validResolutions`.
 pub const VALID_RESOLUTIONS: [&str; 4] = ["2160p", "1080p", "720p", "480p"];
@@ -170,14 +201,15 @@ pub struct Config {
     /// Epoch is the CONFIG_EPOCH the config was minted under (0 when absent). Bumping CONFIG_EPOCH past it
     /// refuses the config, which is how every install is revoked at once without rotating CONFIG_KEY.
     pub epoch: i64,
-    /// Quarantined are the indexers the config names that `DISABLED_INDEXERS` removed. They are never asked,
-    /// and are listed in a stream list's coverage so the config's own choice does not silently vanish. Not
-    /// serialised in Go (`json:"-"`): verdictPrefix hashes the config, and a verdict does not depend on what
-    /// was not asked.
+    /// Quarantined are the indexers the config names that this server does not configure (`IndexerSet::resolve`).
+    /// They are never asked, and are listed in a stream list's coverage so the config's own choice does not
+    /// silently vanish. Not serialised in Go (`json:"-"`): verdictPrefix hashes the config, and a verdict does not
+    /// depend on what was not asked.
     pub quarantined: Vec<Indexer>,
-    /// `indexers` is `LEGACY_DEFAULT_INDEXERS`, filled in for a config that chose none, rather than the config's own
-    /// choice. Such an indexer is asked as it always was, but never has the account's token minted into a config
-    /// for it (`MINT_INDEXER_CONFIGS`): the token goes only to an indexer the household named.
+    /// The config chose no indexer: validation sets it for a debrid config with no `indexers` field, and
+    /// `IndexerSet::resolve` fills `indexers` with the operator's defaults for it. Such an indexer is asked as it
+    /// always was, but never has the account's token minted into a config for it (`MINT_INDEXER_CONFIGS`): the token
+    /// goes only to an indexer the household named.
     pub indexers_defaulted: bool,
 }
 
@@ -257,8 +289,8 @@ pub fn decode_config_slice(kr: Option<&SealKeyring>, blob: &str, slice: Option<&
     // misses measured 207 MiB inside a 230 MiB GOMEMLIMIT.
     //
     // 16 KiB, and the margin is thinner than it looks: the largest config the FIELD caps admit —
-    // one account for each provider, each with a 512-character token, all four indexers, MAX_SOURCES household
-    // sources at MAX_SOURCE_URL, every filter and a 256-character regex. The exact sizes are computed by the test
+    // one account for each provider, each with a 512-character token, MAX_NAMED_INDEXERS full-length indexer
+    // names, MAX_SOURCES household sources at MAX_SOURCE_URL, every filter and a 256-character regex. The exact sizes are computed by the test
     // rather than trusted here. It was 8 KiB until household sources, whose links carry their own config segments. It
     // cannot come down without lowering those caps too, which is why the response-side multiplier is bounded
     // by MAX_RESULT_CAP instead. A Scout member from /den/configure is ~1 KB, and ~2 KB with one source.
@@ -326,11 +358,6 @@ fn parse_raw(data: &[u8]) -> Option<RawConfig> {
     let mut value: serde_json::Value = serde_json::from_slice(data).ok()?;
     fold_json_keys(&mut value, &CONFIG);
     serde_json::from_value(value).ok()
-}
-
-/// Go `isIndexer`.
-pub fn is_indexer(s: &str) -> bool {
-    ALL_INDEXERS.contains(&s)
 }
 
 /// Go `dedupeIndexers`.
@@ -439,34 +466,25 @@ fn validate(raw: RawConfig) -> Option<Config> {
     }
 
     // An absent field is a link built before indexers were opt-in; a present one, even empty, is the household's
-    // choice. A list naming only indexers this build removed is read as absent, as it always was.
+    // choice. Which names this server asks is the operator's, so they are kept as named (well-formed, deduped and
+    // bounded) and read against the environment by `IndexerSet::resolve`. A list naming nothing well-formed is read
+    // as absent, as a list naming nothing known always was.
     let named = raw.indexers.as_ref().map(Vec::len);
     let idx: Vec<Indexer> = raw
         .indexers
         .unwrap_or_default()
         .into_iter()
         .map(Option::unwrap_or_default)
-        .filter(|i| is_indexer(i))
+        .filter(|i| is_indexer_name(i))
         .map(Indexer)
         .collect();
-    let idx = dedupe_indexers(idx); // audit #10
-    let (mut kept, mut quarantined) = (Vec::new(), Vec::new());
-    for i in idx {
-        if DISABLED_INDEXERS.iter().any(|(name, _)| *name == i.0) {
-            quarantined.push(i);
-        } else {
-            kept.push(i);
-        }
-    }
+    let mut idx = dedupe_indexers(idx); // audit #10
+    idx.truncate(MAX_NAMED_INDEXERS);
     // Indexers answer only with torrents, so a config with no debrid account asks none of them.
-    let indexers_defaulted = !debrid.is_empty() && kept.is_empty() && named != Some(0);
-    let idx = if debrid.is_empty() {
-        Vec::new()
-    } else if indexers_defaulted {
-        LEGACY_DEFAULT_INDEXERS.iter().map(|s| Indexer((*s).to_owned())).collect()
-    } else {
-        kept
-    };
+    let indexers_defaulted = !debrid.is_empty() && idx.is_empty() && named != Some(0);
+    if debrid.is_empty() {
+        idx.clear();
+    }
 
     let mut f = Filters { exclude_cam: true, ..Default::default() }; // default on
     if let Some(rf) = raw.filters {
@@ -560,7 +578,7 @@ fn validate(raw: RawConfig) -> Option<Config> {
         scope,
         iid,
         epoch,
-        quarantined,
+        quarantined: Vec::new(),
         indexers_defaulted,
     })
 }

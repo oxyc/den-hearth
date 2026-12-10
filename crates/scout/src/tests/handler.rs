@@ -124,6 +124,7 @@ pub(crate) fn test_deps(over: impl FnOnce(&mut Deps)) -> Deps {
                 status_blocks: false,
             })]
         }),
+        indexers: Arc::new(test_indexers()),
         managed_hls: None,
         seal_keyring: None,
         config_key_invalid: false,
@@ -137,7 +138,25 @@ pub(crate) fn test_deps(over: impl FnOnce(&mut Deps)) -> Deps {
         mount: "",
     };
     over(&mut d);
+    d.runtime.metrics().register_indexers(&d.indexers.names);
     d
+}
+
+/// The operator environment the handler tests run under: three configured indexers, the first and last of them the
+/// defaults for a config that names none, and `torz` listed without an address.
+pub(crate) fn test_indexers() -> crate::config::IndexerSet {
+    crate::deps::settings_from_env(|k| {
+        match k {
+            "INDEXERS" => "torrentio,comet,mediafusion,torz",
+            "DEFAULT_INDEXERS" => "torrentio,mediafusion",
+            "TORRENTIO_URL" => "https://torrentio.example",
+            "COMET_URL" => "https://comet.example/CONFIG",
+            "MEDIAFUSION_URL" => "https://mediafusion.example/CONFIG",
+            _ => "",
+        }
+        .to_owned()
+    })
+    .indexers
 }
 
 #[derive(Default)]
@@ -2392,7 +2411,8 @@ async fn stream_debug_leaks_no_upstream_urls_or_tokens() {
     unthrottle_debug(&h);
     let body =
         body_str(&get(&h, &format!("/{}/stream/movie/tt1234567.json?debug=1", valid_blob()), &[]).await);
-    for forbidden in ["tb-secret", "mediafusion.elfhosted", "torrentio.strem.fun", "https://comet"] {
+    // The addresses `test_indexers` gives the indexers this handler asks.
+    for forbidden in ["tb-secret", "mediafusion.example", "torrentio.example", "https://comet", "CONFIG"] {
         assert!(!body.contains(forbidden), "?debug=1 disclosed {forbidden:?}");
     }
 }

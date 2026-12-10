@@ -115,9 +115,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::go_wire_vectors::{
-    decoded_config_json, keys, now, open_ticket, ring_old, ring_rotated, target_json,
+    decoded_config_json, keys, now, open_recorded, open_ticket, ring_old, ring_rotated, target_json,
 };
-use crate::config::{decode_config, Config, DebridAccount, DebridService};
+use crate::config::{Config, DebridAccount, DebridService};
 use crate::play::{decode_play_token, encode_play_token, PlayTarget};
 use crate::seal::{seal, SEALED_VERSION};
 use crate::ticket::TicketKeys;
@@ -183,13 +183,13 @@ fn mint() -> Vec<Line> {
 
     for (name, json) in CONFIGS {
         let seg = sealed_segment(current, json);
-        let expect = decoded_config_json(decode_config(Some(&ring), &seg));
+        let expect = decoded_config_json(open_recorded(Some(&ring), &seg));
         assert_ne!(expect, Value::Null, "{name} must open in Rust");
         out.push(Line { kind: "sealed_current", name: name.to_owned(), value: seg, expect });
     }
     for (name, json) in &CONFIGS[..3] {
         let seg = sealed_segment(prior, json);
-        let expect = decoded_config_json(decode_config(Some(&ring), &seg));
+        let expect = decoded_config_json(open_recorded(Some(&ring), &seg));
         assert_ne!(expect, Value::Null, "{name} must open in Rust");
         out.push(Line { kind: "sealed_prior", name: (*name).to_owned(), value: seg, expect });
     }
@@ -319,7 +319,7 @@ fn committed_rust_vectors_open_in_rust_to_their_recorded_fields() {
         let (kind, name, value) = (f[0], f[1], f[2]);
         let expect: Value = serde_json::from_str(f[3]).unwrap();
         let got = match kind {
-            "sealed_current" | "sealed_prior" => decoded_config_json(decode_config(Some(&ring), value)),
+            "sealed_current" | "sealed_prior" => decoded_config_json(open_recorded(Some(&ring), value)),
             "play_token" => decode_play_token(value).map_or(Value::Null, |t| target_json(&t)),
             "ticket" => open_ticket(&rotated, value),
             other => panic!("unknown kind {other}"),
