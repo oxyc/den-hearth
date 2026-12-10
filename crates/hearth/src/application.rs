@@ -237,7 +237,7 @@ async fn tmdb_mapped(
     hearth: &Hearth,
     method: &hyper::Method,
     path: String,
-) -> Result<String, Response<Body>> {
+) -> Result<String, Box<Response<Body>>> {
     if !matches!(*method, hyper::Method::GET | hyper::Method::HEAD) {
         return Ok(path);
     }
@@ -259,7 +259,7 @@ async fn tmdb_mapped(
     };
     match hearth.tmdb_ids.resolve(title, ask).await {
         tmdb_ids::Mapped::Imdb(imdb) => Ok(named.with_imdb(&imdb)),
-        other => Err(named.empty(&other)),
+        other => Err(Box::new(named.empty(&other))),
     }
 }
 
@@ -280,7 +280,7 @@ where
         den::Route::Scout(path) => {
             let path = match tmdb_mapped(hearth, req.method(), path).await {
                 Ok(path) => path,
-                Err(answered) => return answered,
+                Err(answered) => return *answered,
             };
             match with_path(req, &path) {
                 Some(req) => {
@@ -297,7 +297,7 @@ where
         den::Route::Subs(path) => {
             let path = match tmdb_mapped(hearth, req.method(), path).await {
                 Ok(path) => path,
-                Err(answered) => return answered,
+                Err(answered) => return *answered,
             };
             match with_terms(req, &path, &hearth.den.subs) {
                 Some(req) => {
