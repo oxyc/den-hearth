@@ -147,6 +147,11 @@ Remux runs the same encode once at start-up; if it fails, transcoding is off and
 `transcode_unavailable` with ffmpeg's reason in the startup log. `ffmpeg -h encoder=h264_vaapi` listing the encoder
 proves nothing: the free `intel-media-va-driver` lists it and then fails with "Driver does not support any RC mode".
 
+**Licences.** ffmpeg (GPL build), alass (GPL-3.0), `ffmpeg-remux` (LGPL-3.0) and GPAC (LGPL-2.1) are not MIT.
+`THIRD-PARTY-NOTICES/` holds their licence texts, the exact upstream versions and sources, and a written source
+offer; the image carries it at `/usr/share/doc/den-hearth/THIRD-PARTY-NOTICES/`. Bumping `FFMPEG_VERSION`,
+`ALASS_VERSION`, `GPAC_VERSION` or `GPAC_COMMIT` in the `Dockerfile` means updating the table there too.
+
 CI (`.github/workflows/`): `ci.yml` formats, lints and tests the workspace, runs the e2e stage, and on `main` builds,
 probes (`scripts/probe-image.sh`) and scans an immutable candidate. `docker-publish.yml` promotes that digest on a
 `v*` tag (cosign keyless signature, `:latest` last) and rebuilds the newest tag weekly without cache for Debian

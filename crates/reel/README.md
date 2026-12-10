@@ -21,10 +21,8 @@ listens on; the client resolves it against the URL it asked. Older releases answ
 
 ## Why it exists
 
-Every trailer source (TMDB, KinoCheck) points to a YouTube video, and YouTube's BotGuard blocks
-server-side downloads (Cobalt, headless session generators) by withholding a `poToken`.
-**yt-dlp** sidesteps this — it rotates through the `android`/`ios`/`tv` innertube clients that
-don't need BotGuard, and the yt-dlp team keeps it current (that maintenance burden is theirs).
+Every trailer source (TMDB, KinoCheck) points to a YouTube video. Reel uses **yt-dlp** to fetch it,
+and the yt-dlp project keeps that extractor current (that maintenance burden is theirs).
 We then **proxy** the result — because AVPlayer needs one file with sound in it, and YouTube now
 answers with a video stream and a separate audio one. *Not* because the URL is pinned here: it
 carries `ip=<this box>` inside its signed `sparams`, which reads like an IP binding, but Google
