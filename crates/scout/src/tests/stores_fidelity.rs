@@ -197,6 +197,38 @@ async fn a_cache_check_dropped_part_way_remembers_the_batches_that_came_back() {
     assert!(cache.get(&held).is_some(), "a batch that came back was not remembered");
 }
 
+// The batcher folds a demand of several hundred hashes into checkcached calls of 100. They used to be asked one
+// after another, so three hundred releases cost three round trips before the source list could show.
+#[tokio::test(start_paused = true)]
+async fn the_checkcached_batches_of_one_demand_are_asked_together() {
+    let hashes: Vec<String> = (0..300).map(|i| format!("{i:040x}")).collect();
+    let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(1 << 20));
+    let s = store("tb-concurrent-batches", &cache, Arc::new(EveryBatchAfter50ms));
+    let started = tokio::time::Instant::now();
+    let answer = s.check_cached_batch(&hashes).await;
+    let took = started.elapsed();
+    assert_eq!(answer.map(|a| a.len()), Some(300), "every hash is answered");
+    assert!(took < Duration::from_millis(100), "three batches took {took:?}, one round trip is 50 ms");
+}
+
+/// A checkcached that answers every batch after 50 ms, with every hash in it held.
+struct EveryBatchAfter50ms;
+
+#[async_trait]
+impl Doer for EveryBatchAfter50ms {
+    async fn do_request(&self, req: reqwest::Request) -> Result<reqwest::Response, DoError> {
+        let list: String = req
+            .url()
+            .query_pairs()
+            .find(|(k, _)| k == "hash")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let data: Vec<String> = list.split(',').map(|h| format!(r#""{h}":{{}}"#)).collect();
+        Ok(resp(200, &format!(r#"{{"success":true,"data":{{{}}}}}"#, data.join(","))))
+    }
+}
+
 /// A checkcached that answers the batch starting at `first` after 50 ms, with every hash in it held, and never
 /// answers any other.
 struct DelayedBatch {
