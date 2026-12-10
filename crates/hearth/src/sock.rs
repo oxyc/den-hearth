@@ -43,8 +43,12 @@ const ACCOUNTING_FACTOR: usize = 2;
 
 /// Cap `stream`'s kernel queues and read back what the platform actually granted. An error means the
 /// ceiling is not in force; the caller refuses the connection rather than serve it unbounded.
+///
+/// Also turns Nagle off: a response's head and the small segments and playlists that follow it on a kept-alive
+/// connection would otherwise wait on the client's delayed ACK (tens of milliseconds) before leaving.
 pub fn bound_connection_buffers(stream: &impl AsFd) -> io::Result<()> {
     let socket = socket2::SockRef::from(stream);
+    socket.set_tcp_nodelay(true)?;
     let send_ceiling = send_buffer();
     socket.set_send_buffer_size(send_ceiling)?;
     socket.set_recv_buffer_size(RECV_BUFFER)?;
@@ -125,6 +129,14 @@ mod tests {
         let socket = socket2::SockRef::from(&server);
         assert!(socket.send_buffer_size().unwrap() <= send_buffer() * ACCOUNTING_FACTOR);
         assert!(socket.recv_buffer_size().unwrap() <= RECV_BUFFER * ACCOUNTING_FACTOR);
+    }
+
+    #[tokio::test]
+    async fn an_accepted_socket_does_not_wait_for_nagle() {
+        let (server, _client) = pair().await;
+        assert!(!server.nodelay().unwrap(), "a fresh socket batches small writes");
+        bound_connection_buffers(&server).unwrap();
+        assert!(server.nodelay().unwrap());
     }
 
     /// The point of the ceiling, not just the number: a writer to a client that never reads is stopped
