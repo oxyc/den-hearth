@@ -8,7 +8,7 @@
 //!      GET /direct/<id>.json                  -> the googlevideo URLs themselves (see `direct.rs`)
 //!      GET /health                            -> 200 ok
 //!
-//! Extraction: yt-dlp rotates innertube clients that don't need a BotGuard poToken; ffmpeg muxes a
+//! Extraction: yt-dlp picks the innertube client and format; ffmpeg muxes a
 //! faststart H.264/AAC MP4, which we cache and PROXY.
 //!
 //! The proxy is for AVPlayer's sake, not the URL's. A googlevideo URL carries `ip=<this box>` inside
@@ -257,8 +257,8 @@ fn health_verdict(
             "YouTube is throttling this server (429 / bot check) — extractions are paused until it lifts",
         ))
     } else if extract_fails >= HEALTH_FAIL_THRESHOLD {
-        // Trailers resolve upstream but yt-dlp can't extract any of them here — YouTube BotGuard or a
-        // stale yt-dlp / broken nsig-JS runtime. Bumping YTDLP_VERSION is the fix that usually works,
+        // Trailers resolve upstream but yt-dlp can't extract any of them here — usually a stale
+        // yt-dlp or a broken JavaScript runtime for it. Bumping YTDLP_VERSION is the fix that usually works,
         // and is named FIRST on purpose: pinning a client with YTDLP_PLAYER_CLIENTS is the advice that
         // produced a dead client name silently degrading extraction for who knows how long.
         Some((

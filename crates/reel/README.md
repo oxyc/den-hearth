@@ -45,7 +45,7 @@ fallback and its outage is deliberately invisible here), `youtube_throttled` (Yo
 or a bot check, so every new extraction is paused — 5 min, doubling to 3 h, until it lifts or one
 works; `retry_after_s` says when; bumping yt-dlp does not help), or
 `extractor_unavailable` (trailers resolve upstream but yt-dlp can't extract **any** of them here —
-YouTube BotGuard / a stale yt-dlp / broken nsig-JS; bump `YTDLP_VERSION` — pinning
+usually a stale yt-dlp or its JavaScript runtime; bump `YTDLP_VERSION` — pinning
 `YTDLP_PLAYER_CLIENTS` is a stopgap, not the fix),
 or `downloads_failing` (yt-dlp extracts fine but no file is produced — check the cache volume and
 MP4Box). The two are separate because the remedy is: an outage where every download fails locally
