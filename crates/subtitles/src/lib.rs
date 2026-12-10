@@ -924,6 +924,45 @@ mod tests {
         assert_eq!(body.matches("# HELP subtitles_sync_jobs_total ").count(), 1, "{body}");
     }
 
+    /// The per-tier families, byte for byte: their names, HELP and TYPE lines, label order and sample order.
+    #[test]
+    fn the_sync_families_are_written_exactly() {
+        let body = metrics::render(&test_state_with("", "s3cret"));
+        let start = body.find("# HELP subtitles_sync_jobs_running").expect("sync families");
+        let end = body.find("# HELP subtitles_translations_running").expect("translations family");
+        let mut want = String::from(
+            "# HELP subtitles_sync_jobs_running Sync binaries running now, by tier.\n\
+             # TYPE subtitles_sync_jobs_running gauge\n\
+             subtitles_sync_jobs_running{tier=\"tier1\"} 0\n\
+             subtitles_sync_jobs_running{tier=\"tier2\"} 0\n\
+             # HELP subtitles_sync_queue_duration_seconds_total Time spent waiting for sync admission.\n\
+             # TYPE subtitles_sync_queue_duration_seconds_total counter\n\
+             subtitles_sync_queue_duration_seconds_total{tier=\"tier1\"} 0\n\
+             subtitles_sync_queue_duration_seconds_total{tier=\"tier2\"} 0\n\
+             # HELP subtitles_sync_queue_requests_total Sync jobs admitted after queueing.\n\
+             # TYPE subtitles_sync_queue_requests_total counter\n\
+             subtitles_sync_queue_requests_total{tier=\"tier1\"} 0\n\
+             subtitles_sync_queue_requests_total{tier=\"tier2\"} 0\n\
+             # HELP subtitles_sync_jobs_total Finished sync jobs by tier and outcome.\n\
+             # TYPE subtitles_sync_jobs_total counter\n",
+        );
+        for tier in ["tier1", "tier2"] {
+            for outcome in ["completed", "timed_out", "failed", "cancelled"] {
+                want.push_str(&format!(
+                    "subtitles_sync_jobs_total{{tier=\"{tier}\",outcome=\"{outcome}\"}} 0\n"
+                ));
+            }
+        }
+        assert_eq!(&body[start..end], want);
+        let build = format!(
+            "# HELP subtitles_build_info Always 1; the label is the running build.\n\
+             # TYPE subtitles_build_info gauge\n\
+             subtitles_build_info{{version=\"{}\"}} 1\n",
+            release_version()
+        );
+        assert!(body.starts_with(&build), "{body}");
+    }
+
     #[tokio::test]
     async fn metrics_head_is_empty_and_unsupported_methods_are_concealed_then_405() {
         let state = test_state_with("", "s3cret");

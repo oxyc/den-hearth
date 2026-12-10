@@ -11,23 +11,19 @@
 //! taken, a translation running — which /health does not. Unauthorized answers the same 404 as an
 //! unknown path, so a box with no token configured does not advertise that there is anything here.
 
-use std::fmt::Write;
 use std::sync::atomic::Ordering;
 
-use crate::state::{AppState, SyncTier};
-use den_http::prom::series;
+use crate::state::{AppState, SyncStats, SyncTier};
+use den_http::prom::{build_info, family, series};
 
 pub(crate) fn render(state: &AppState) -> String {
     let cache = state.cache.stats();
     let mut out = String::with_capacity(1024);
-    let version = format!("version=\"{}\"", crate::release_version());
-    series(
+    build_info(
         &mut out,
         "subtitles_build_info",
-        "gauge",
         "Always 1; the label is the running build.",
-        &version,
-        1,
+        crate::release_version(),
     );
     series(
         &mut out,
@@ -87,36 +83,31 @@ fn sync_series(out: &mut String, state: &AppState) {
         ("tier1", state.sync_admission.stats(SyncTier::Tier1)),
         ("tier2", state.sync_admission.stats(SyncTier::Tier2)),
     ];
-    let _ = writeln!(
+    let by_tier = |value: &dyn Fn(&SyncStats) -> String| -> Vec<(String, String)> {
+        tiers.iter().map(|(tier, stats)| (format!("tier=\"{tier}\""), value(stats))).collect()
+    };
+    family(
         out,
-        "# HELP subtitles_sync_jobs_running Sync binaries running now, by tier.\n\
-         # TYPE subtitles_sync_jobs_running gauge"
+        "subtitles_sync_jobs_running",
+        "gauge",
+        "Sync binaries running now, by tier.",
+        &by_tier(&|s| s.running.to_string()),
     );
-    for (tier, stats) in tiers {
-        let _ = writeln!(out, "subtitles_sync_jobs_running{{tier=\"{tier}\"}} {}", stats.running);
-    }
-    let _ = writeln!(
+    family(
         out,
-        "# HELP subtitles_sync_queue_duration_seconds_total Time spent waiting for sync admission.\n\
-         # TYPE subtitles_sync_queue_duration_seconds_total counter"
+        "subtitles_sync_queue_duration_seconds_total",
+        "counter",
+        "Time spent waiting for sync admission.",
+        &by_tier(&|s| (s.queue_ns as f64 / 1_000_000_000.0).to_string()),
     );
-    for (tier, stats) in tiers {
-        let seconds = stats.queue_ns as f64 / 1_000_000_000.0;
-        let _ = writeln!(out, "subtitles_sync_queue_duration_seconds_total{{tier=\"{tier}\"}} {seconds}");
-    }
-    let _ = writeln!(
+    family(
         out,
-        "# HELP subtitles_sync_queue_requests_total Sync jobs admitted after queueing.\n\
-         # TYPE subtitles_sync_queue_requests_total counter"
+        "subtitles_sync_queue_requests_total",
+        "counter",
+        "Sync jobs admitted after queueing.",
+        &by_tier(&|s| s.queued.to_string()),
     );
-    for (tier, stats) in tiers {
-        let _ = writeln!(out, "subtitles_sync_queue_requests_total{{tier=\"{tier}\"}} {}", stats.queued);
-    }
-    let _ = writeln!(
-        out,
-        "# HELP subtitles_sync_jobs_total Finished sync jobs by tier and outcome.\n\
-         # TYPE subtitles_sync_jobs_total counter"
-    );
+    let mut jobs = Vec::new();
     for (tier, stats) in tiers {
         for (outcome, value) in [
             ("completed", stats.completed),
@@ -124,8 +115,8 @@ fn sync_series(out: &mut String, state: &AppState) {
             ("failed", stats.failed),
             ("cancelled", stats.cancelled),
         ] {
-            let _ =
-                writeln!(out, "subtitles_sync_jobs_total{{tier=\"{tier}\",outcome=\"{outcome}\"}} {value}");
+            jobs.push((format!("tier=\"{tier}\",outcome=\"{outcome}\""), value));
         }
     }
+    family(out, "subtitles_sync_jobs_total", "counter", "Finished sync jobs by tier and outcome.", &jobs);
 }

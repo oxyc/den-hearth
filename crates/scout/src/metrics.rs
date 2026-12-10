@@ -339,8 +339,7 @@ impl MetricSet {
 
         // Which release is answering, in the same shape every den addon publishes (<addon>_build_info), so one
         // query across the stack shows what each box is running without asking each manifest.
-        let version = format!(r#"version="{}""#, manifest_version());
-        prom::series(&mut b, "scout_build_info", "gauge", "The running den-scout version.", &version, 1);
+        prom::build_info(&mut b, "scout_build_info", "The running den-scout version.", manifest_version());
 
         counter(
             &mut b,
@@ -624,8 +623,5 @@ pub fn cache_persistent_gauge(c: &dyn Cache) -> i64 {
 
 /// One counter's HELP/TYPE block and its samples. An empty label string means an unlabelled series.
 fn counter(b: &mut String, name: &str, help: &str, samples: &[(String, i64)]) {
-    prom::family::<i64>(b, name, "counter", help, &[]);
-    for (labels, value) in samples {
-        prom::sample(b, name, labels, value);
-    }
+    prom::family(b, name, "counter", help, samples);
 }

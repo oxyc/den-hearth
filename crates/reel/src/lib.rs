@@ -287,6 +287,7 @@ fn metrics_body(state: &AppState) -> String {
         m.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
     }
     let mut b = String::with_capacity(4096);
+    den_http::prom::build_info(&mut b, "reel_build_info", "The running build.", release_version());
     // One HELP/TYPE block and its samples; an empty label set is an unlabelled series. Every series
     // here is a gauge — a level read now. Even the failure counts go down: a success resets them.
     let mut gauge = |name: &str, help: &str, samples: &[(&str, u64)]| {
@@ -296,11 +297,6 @@ fn metrics_body(state: &AppState) -> String {
     let scratch_bytes = state.cache_scratch_bytes.load(Relaxed);
     let cap = state.cfg.cache_max_bytes;
 
-    gauge(
-        "reel_build_info",
-        "The running build.",
-        &[(format!("version=\"{}\"", release_version()).as_str(), 1)],
-    );
     // The cache figures come from the last eviction pass, not from this request. 0 means no pass has
     // run yet, which on a fresh process lasts until the first download or the first hourly tick.
     gauge(
