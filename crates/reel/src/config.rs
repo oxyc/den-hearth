@@ -55,6 +55,11 @@ pub struct Config {
     /// per-install config. New installs seal a BYOK TMDB (+ optional KinoCheck) key into the URL.
     pub tmdb_key: Option<String>,
     pub kinocheck_key: Option<String>,
+    /// `EDGE_URL` — a den-edge base URL (`http://den-edge:8080`). When set, a TMDB id → IMDb id lookup asks
+    /// den-edge's shared `/tmdb` cache first, which answers it from the title record every device and Den Web
+    /// already share, with den-edge's own key; no TMDB key is ever sent there. Any failure falls back to TMDB
+    /// itself. Unset, only TMDB is asked.
+    pub edge_url: Option<String>,
     /// Sealed config-in-URL (docs/SEALED-CONFIG.md). `config_key` = current X25519 private key
     /// (base64); `config_keys_prev` = comma-separated prior keys (rotation). Empty → sealed URLs disabled.
     pub config_key: String,
@@ -430,6 +435,9 @@ impl Config {
             index_cache,
             tmdb_key: env_opt("TMDB_KEY"),
             kinocheck_key: env_opt("KINOCHECK_KEY"),
+            edge_url: env_opt("EDGE_URL")
+                .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+                .map(|url| url.trim_end_matches('/').to_owned()),
             config_key: env_opt("CONFIG_KEY").unwrap_or_default(),
             config_keys_prev: env_opt("CONFIG_KEYS_PREV").unwrap_or_default(),
             revocation: crate::userconfig::Revocation::from_env(

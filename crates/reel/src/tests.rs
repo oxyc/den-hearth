@@ -134,6 +134,14 @@ impl Upstream for FakeUpstream {
         }
         Ok(self.0.title.lock().unwrap().clone())
     }
+    async fn tmdb_imdb_id(
+        &self,
+        _tmdb_key: &str,
+        _tmdb_id: u32,
+        _ty: &str,
+    ) -> crate::upstream::Answered<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// A clock the test drives, so a TTL can be asserted by advancing time rather than sleeping.
@@ -210,6 +218,7 @@ fn test_cfg(cache_dir: PathBuf) -> Config {
         cache_ttl: std::time::Duration::from_secs(365 * 24 * 60 * 60), // effectively off for the size-cap tests
         tmdb_key: Some("test-key".into()),
         kinocheck_key: None,
+        edge_url: None,
         config_key: String::new(),
         config_keys_prev: String::new(),
         revocation: Default::default(),
