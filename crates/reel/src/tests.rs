@@ -6556,10 +6556,15 @@ async fn a_daemonized_pipe_holder_cannot_pin_grouped_output_after_kill() {
     let noisy = dir.join("escaped-pipe-holder");
     let escaped_pid = dir.join("escaped.pid");
     let limit = 4096usize;
+    // The holder reports its pid only after it has left the group, and the child waits for that, so
+    // the overflow kill can never take the holder with it.
     std::fs::write(
         &noisy,
         format!(
-            "#!/bin/sh\npython3 -c 'import os,time; os.setsid(); time.sleep(30)' &\necho $! > \"$1\"\nsleep 0.2\nhead -c {} /dev/zero | tr '\\000' x >&2\nsleep 30\n",
+            "#!/bin/sh\n\
+             python3 -c 'import os,sys,time; os.setsid(); f=open(sys.argv[1],\"w\"); f.write(str(os.getpid())); f.close(); time.sleep(30)' \"$1\" &\n\
+             while [ ! -s \"$1\" ]; do sleep 0.05; done\n\
+             head -c {} /dev/zero | tr '\\000' x >&2\nsleep 30\n",
             limit + 1
         ),
     )
@@ -6584,7 +6589,8 @@ async fn a_daemonized_pipe_holder_cannot_pin_grouped_output_after_kill() {
         }
         other => panic!("wrong output result: {other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(3), "escaped pipe holder pinned the drain");
+    // Far short of the holder's 30 s, with room for interpreter start-up on a loaded runner.
+    assert!(started.elapsed() < Duration::from_secs(8), "escaped pipe holder pinned the drain");
 }
 
 /// yt-dlp's stderr pipe is inherited by everything it forks, so draining to EOF waits on the
@@ -6749,10 +6755,14 @@ async fn an_oversized_stderr_keeps_its_tail_when_eof_never_arrives() {
     let fake = dir.join("ytdlp-huge-stderr-escaped-holder");
     let escaped_pid = dir.join("escaped.pid");
     let before_marker = crate::ytdlp::CHILD_OUTPUT_MAX_BYTES - 32;
+    // The holder reports its pid only after it has left the group, and the fake waits for that, so
+    // the overflow kill can never take the holder with it.
     std::fs::write(
         &fake,
         format!(
-            "#!/bin/sh\npython3 -c 'import os,time; os.setsid(); time.sleep(30)' &\necho $! > '{}'\nsleep 0.2\n\
+            "#!/bin/sh\npid='{}'\n\
+             python3 -c 'import os,sys,time; os.setsid(); f=open(sys.argv[1],\"w\"); f.write(str(os.getpid())); f.close(); time.sleep(30)' \"$pid\" &\n\
+             while [ ! -s \"$pid\" ]; do sleep 0.05; done\n\
              (head -c {before_marker} /dev/zero | tr '\\000' x; printf 'TAIL-MARKER'; head -c 64 /dev/zero | tr '\\000' y) >&2\nsleep 30\n",
             escaped_pid.display()
         ),
@@ -6770,7 +6780,8 @@ async fn an_oversized_stderr_keeps_its_tail_when_eof_never_arrives() {
     let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 
     let err = result.expect_err("oversized stderr was accepted");
-    assert!(started.elapsed() < Duration::from_secs(5), "escaped pipe holder pinned the drain");
+    // Far short of the holder's 30 s, with room for interpreter start-up on a loaded runner.
+    assert!(started.elapsed() < Duration::from_secs(8), "escaped pipe holder pinned the drain");
     assert!(err.detail.contains("stderr exceeded"), "{err:?}");
     assert!(err.detail.contains("TAIL-MARKER"), "the bounded diagnostic tail was lost: {err:?}");
 }
