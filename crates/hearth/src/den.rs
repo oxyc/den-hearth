@@ -537,6 +537,12 @@ fn offers(slice: &str) -> &'static str {
     }
 }
 
+/// What the combined addon offers (den-spec capabilities-v1 §5): the names clients used to infer from the
+/// `com.den.hearth` id. Declared the same on every manifest, whatever the members, so a client reading the list
+/// decides exactly as one reading the id; `resources` still says which members an install configured.
+const CAPABILITIES: [&str; 7] =
+    ["playbackSessions", "readResources", "jobs", "activity", "trailers", "wakeController", "segmentScan"];
+
 /// The manifest: every resource before configuring (`install` None), else only the configured members'. Each
 /// resource is taken from its service's own manifest — its name, types and id prefixes, and its credits — so
 /// the two cannot drift apart.
@@ -552,18 +558,25 @@ pub fn manifest(install: Option<&Install>) -> Value {
         if install.is_some_and(|install| !install.members.contains(&slice)) {
             continue;
         }
+        let each = |key: &str| service[key].as_array().cloned().unwrap_or_default();
+        // Every member takes `tmdb:` here: Reel natively, Scout and Subtitles because hearth maps the id to the
+        // IMDb one before routing (`tmdb_ids.rs`). Their own manifests, served standalone, do not map and so do
+        // not declare it.
+        let mut ids = each("idPrefixes");
+        if !ids.contains(&json!("tmdb:")) {
+            ids.push(json!("tmdb:"));
+        }
         resources.push(json!({
             "name": service["resources"][0],
             "types": service["types"],
-            "idPrefixes": service["idPrefixes"],
+            "idPrefixes": ids.clone(),
         }));
-        let each = |key: &str| service[key].as_array().cloned().unwrap_or_default();
         for value in each("types") {
             if !types.contains(&value) {
                 types.push(value);
             }
         }
-        for value in each("idPrefixes") {
+        for value in ids {
             if !prefixes.contains(&value) {
                 prefixes.push(value);
             }
@@ -571,6 +584,10 @@ pub fn manifest(install: Option<&Install>) -> Value {
         credits.extend(each("denAttribution"));
     }
     let description = match install {
+        Some(install) if install.members.is_empty() => {
+            "Den: nothing is turned on for this install — configure it to choose streams, subtitles or trailers."
+                .to_owned()
+        }
         Some(install) => {
             let offered: Vec<&str> = install.members.iter().map(|slice| offers(slice)).collect();
             format!("Den: {} from your own node.", offered.join(", "))
@@ -591,6 +608,7 @@ pub fn manifest(install: Option<&Install>) -> Value {
         "idPrefixes": prefixes,
         "catalogs": [],
         "behaviorHints": { "configurable": true, "configurationRequired": install.is_none() },
+        "denCapabilities": CAPABILITIES,
     });
     if !credits.is_empty() {
         manifest["denAttribution"] = Value::Array(credits);
@@ -714,6 +732,25 @@ mod tests {
         assert_eq!(route(&format!("/_receipt/{}", "A".repeat(42))), Route::NotFound);
         assert_eq!(route("/CFG/wanted"), Route::Wanted("CFG".into()));
         assert_eq!(route("/CFG/wanted/more"), Route::NotFound);
+    }
+
+    #[test]
+    fn the_description_names_the_configured_members_or_says_there_are_none() {
+        let description = |members: Vec<&'static str>| {
+            manifest(Some(&Install { iid: None, members, addons: Vec::new() }))["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            description(vec!["scout", "subs", "reel"]),
+            "Den: streams, subtitles, trailers from your own node."
+        );
+        assert_eq!(description(vec!["subs"]), "Den: subtitles from your own node.");
+        assert_eq!(
+            description(Vec::new()),
+            "Den: nothing is turned on for this install — configure it to choose streams, subtitles or trailers."
+        );
     }
 
     #[test]

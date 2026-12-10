@@ -3,6 +3,7 @@ use hyper::Method;
 
 pub(crate) mod den_addon;
 mod outage_recovery;
+mod tmdb_ids;
 mod wanted_downloads;
 
 fn hearth_with(limits: Limits, token: Option<&str>) -> Arc<Hearth> {

@@ -966,8 +966,8 @@ async fn routes_stream() {
 }
 
 /// The handler dispatched on PATH alone, so /play answered any verb — and /play resolves, which ADDS an
-/// uncached release against a fifty-an-hour allowance. A link unfurler's HEAD or a crawler's POST reached
-/// the one route this package works hardest to keep accidental callers out of.
+/// uncached release against a fifty-an-hour allowance. A crawler's POST reached the one route this package
+/// works hardest to keep accidental callers out of. HEAD is answered, but never resolves.
 #[tokio::test]
 async fn routes_reject_non_read_methods() {
     let resolves = Arc::new(AtomicI32::new(0));
@@ -993,9 +993,13 @@ async fn routes_reject_non_read_methods() {
     assert_eq!(got.status(), 302, "GET /play");
     assert_eq!(resolves.load(Ordering::SeqCst), 1, "GET /play resolved");
 
-    // HEAD is refused, not answered: what a caller wants here is a `location`, and a HEAD that starts nothing
-    // cannot produce one — so answering it would spend upstream reads for a useless reply.
-    for m in [http::Method::HEAD, http::Method::POST, http::Method::PUT] {
+    // HEAD is answered like the GET before it, from the link that GET minted, without resolving again.
+    let head = method(&h, http::Method::HEAD, &play_path, &[]).await;
+    assert_eq!(head.status(), 302, "HEAD /play");
+    assert_eq!(hdr(&head, "location"), hdr(&got, "location"), "HEAD /play location");
+    assert_eq!(resolves.load(Ordering::SeqCst), 1, "HEAD /play resolved again");
+
+    for m in [http::Method::POST, http::Method::PUT] {
         let got = method(&h, m.clone(), &play_path, &[]).await;
         assert_eq!(got.status(), 405, "{m} /play");
         assert!(!hdr(&got, "allow").is_empty(), "{m} /play: 405 without an Allow header");

@@ -3,11 +3,27 @@
 use super::*;
 
 pub(super) fn begin_play(req: &Request<Bytes>, start: Instant) -> Option<Resp> {
-    if req.method() == Method::GET {
+    if req.method() == Method::GET || req.method() == Method::HEAD {
         return None;
     }
-    Some(with_timing(method_not_allowed("GET"), "", start))
+    Some(with_timing(method_not_allowed("GET, HEAD"), "", start))
 }
+
+/// What a HEAD gets when the release has no link yet and a GET would go on to resolve it, which can add it to a
+/// debrid account. A HEAD never does that, so it cannot learn GET's answer; 202 says a link is not ready
+/// without claiming the release is dead (404) or a body that is not there (200), and a GET then resolves.
+fn write_head_unresolved() -> Resp {
+    let mut response = Response::new(full(""));
+    *response.status_mut() = StatusCode::ACCEPTED;
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static(NO_STORE));
+    response.extensions_mut().insert(HeadUnresolved);
+    response
+}
+
+/// Marks `write_head_unresolved`'s 202, which, unlike GET's, says nothing about whether the account holds the
+/// release.
+#[derive(Clone, Copy)]
+struct HeadUnresolved;
 
 impl Inner {
     // --- probing ----------------------------------------------------------------------------------------
@@ -293,17 +309,14 @@ impl Inner {
         config_blob: &str,
         parts: &[&str],
     ) -> Resp {
-        // GET only — HEAD is refused rather than answered.
+        // GET and HEAD. Stremio sends a HEAD before it plays, so refusing it broke playback there.
         //
-        // A HEAD here would have to either resolve (the whole point of not allowing it: an uncached release
-        // is ADDED by that resolve) or be answered from the read-only path `?probe=1` uses. The second was
-        // the tempting option and it is worse than useless: what a caller wants from this route is the
-        // `location` of a freshly-minted link, and a HEAD that starts nothing cannot produce one — so it
-        // would spend up to three upstream reads per prefetch to return a header no client can play from.
-        //
-        // Nothing legitimate issues it: Stremio asks for the list, and Den's AVPlayer follows the 302 with a
-        // GET. What does issue HEAD is link prefetchers and unfurlers, which is precisely the traffic that
-        // must not reach a debrid account.
+        // A HEAD walks only the read-only part of GET's path: the link memo, the held release resolved with
+        // NoAdd, and the status read. A link it mints is remembered, so the GET that follows serves it from the
+        // memo without asking the debrid again. Where GET would go on to resolve, which can ADD the release
+        // against the account's hourly allowance, a HEAD stops and answers 202 instead (see
+        // `write_head_unresolved`): link prefetchers and unfurlers send HEAD too, and they must never reach an
+        // add. A HEAD is never reported as a viewer's play.
         let start = Instant::now();
         if let Some(refused) = begin_play(req, start) {
             return refused;
@@ -405,7 +418,9 @@ impl Inner {
         )
         .await;
         push_phase(phases, &crate::calltrace::timings(&trace));
-        if matches!(resp.status(), StatusCode::OK | StatusCode::FOUND | StatusCode::ACCEPTED) {
+        if resp.extensions().get::<HeadUnresolved>().is_some() {
+            // Nothing was learned about the release.
+        } else if matches!(resp.status(), StatusCode::OK | StatusCode::FOUND | StatusCode::ACCEPTED) {
             crate::continuity::remember_held(&*self.deps.cache, config, &rt);
         } else if resp.status() == StatusCode::NOT_FOUND {
             crate::continuity::forget(&*self.deps.cache, config, &rt);
@@ -418,10 +433,11 @@ impl Inner {
     }
 
     /// A viewer's player now reads this episode straight from the debrid or the source, past this service; the
-    /// redirect is the only sign of it there is. A probe, a prefetch and a service's own read play nothing. A legacy
-    /// `/<config>/play` token names no title, so only a ticket's play is reported.
+    /// redirect is the only sign of it there is. A probe, a prefetch, a HEAD and a service's own read play nothing. A
+    /// legacy `/<config>/play` token names no title, so only a ticket's play is reported.
     fn report_viewer_play(&self, req: &Request<Bytes>, target: &PlayTarget, resp: &Resp) {
-        let viewer = !query_is(req, "probe", "1")
+        let viewer = req.method() != Method::HEAD
+            && !query_is(req, "probe", "1")
             && !query_is(req, "prefetch", "1")
             && !req.headers().contains_key(den_http::X_DEN_SERVICE_READ);
         if viewer && !target.imdb.is_empty() && resp.status().is_redirection() {
@@ -710,6 +726,23 @@ impl Inner {
         }
         drop(unknown);
 
+        // Everything above only reads. What follows resolves, which can add the release, so a HEAD stops here.
+        if req.method() == Method::HEAD {
+            log_limited(
+                "play-head-unresolved",
+                &play_decision(
+                    "play",
+                    "skipped",
+                    "HEAD found no link and does not resolve",
+                    "",
+                    start.elapsed(),
+                    &rid,
+                    &rt,
+                ),
+            );
+            return write_head_unresolved();
+        }
+
         // Which services already hold it, so the resolve starts with one that can serve now rather than one
         // that would have to download it. Only worth asking with more than one account configured — with one
         // there is nothing to choose between, and it would be a wasted upstream call on every play.
@@ -943,12 +976,76 @@ impl Inner {
                 verdict = v;
             }
         }
+        if verdict == LinkVerdict::Refused {
+            self.links.forget(memo_key);
+            let relink_start = Instant::now();
+            let (fresh, v) = self.relink(pool, rt).await;
+            push_phase(phases, &den_http::timing("relink", relink_start.elapsed()));
+            verdict = if v == LinkVerdict::Playable || v == LinkVerdict::Unverified {
+                link = fresh;
+                v
+            } else {
+                LinkVerdict::Broken
+            };
+        }
         if verdict == LinkVerdict::Broken {
             self.links.forget(memo_key);
             return error(StatusCode::NOT_FOUND, "dead_link");
         }
         self.links.put(memo_key, &link, verdict == LinkVerdict::Playable, SystemTime::now());
         write_play_redirect(&link)
+    }
+
+    /// relink asks the stores that hold the release for a fresh link after the host of the first one refused the
+    /// connection, and checks what that mints.
+    ///
+    /// A refused connection is the CDN node the store picked, not the release: the player's own open is refused the
+    /// same way, so serving that link only moves the failure to the client (seen on an Apple TV, where it cost the
+    /// open its retries before the next source). The store may pick another node for a new link, so it is asked
+    /// once. A link that is refused again, fails its check, or cannot be minted is a dead link, as a link that
+    /// fails its check always was: this source will not play now, try the next one.
+    ///
+    /// Read-only (NoAdd), only against the stores that hold the torrent, and on its own slice of the clock, like
+    /// relistMovie: nothing about a refused node is a reason to add the torrent again, and the resolve clock may be
+    /// spent by now.
+    pub(super) async fn relink(&self, pool: &StorePool, rt: &ResolveTarget) -> (String, LinkVerdict) {
+        let start = Instant::now();
+        let read_only = ResolveTarget { no_add: true, ..rt.clone() };
+        let resolved = match timeout(
+            self.status_budget(),
+            pool.resolve_cached_only(&read_only, &pool.holding_services(rt)),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Cancelled),
+        };
+        let link = match resolved {
+            Ok(link) => link,
+            Err(e) => {
+                log_limited(
+                    "play-relink-failed",
+                    &play_decision(
+                        "play",
+                        "skipped",
+                        &format!("the link's host refused the connection and a fresh link failed: {e}"),
+                        "",
+                        start.elapsed(),
+                        "",
+                        rt,
+                    ),
+                );
+                return (String::new(), LinkVerdict::Broken);
+            }
+        };
+        let verdict = self.verify_link(pool, rt, &link).await;
+        let (outcome, reason) = if verdict == LinkVerdict::Playable || verdict == LinkVerdict::Unverified {
+            ("served", "the link's host refused the connection; a fresh link was served")
+        } else {
+            ("skipped", "the link's host refused the connection, and the fresh link's did too")
+        };
+        log_limited("play-relink", &play_decision("play", outcome, reason, "", start.elapsed(), "", rt));
+        (link, verdict)
     }
 
     /// relistMovie re-resolves a movie whose link served another file in the release, this time with the

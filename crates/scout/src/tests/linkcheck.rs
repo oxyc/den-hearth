@@ -81,14 +81,32 @@ async fn check_link_verdicts() {
 // The check failing to get an answer says nothing about the link, so it never condemns one.
 #[tokio::test(start_paused = true)]
 async fn check_link_its_own_failure_does_not_condemn_the_link() {
-    let refused = MockDoer(|_req: reqwest::Request| Err(DoError::from("connection refused")));
-    let (got, _) = check_link(&refused, "http://cdn.test/f.mkv", 0, 0).await;
-    assert_eq!(got, LinkVerdict::Unverified, "a refused connection gave verdict {got:?}, want unverified");
+    let reset = MockDoer(|_req: reqwest::Request| Err(DoError::from("connection reset by peer")));
+    let (got, _) = check_link(&reset, "http://cdn.test/f.mkv", 0, 0).await;
+    assert_eq!(got, LinkVerdict::Unverified, "a reset connection gave verdict {got:?}, want unverified");
 
     // The Go test bounds this with a 50 ms context. check_link owns its own timeout (linkCheckTimeout), and
     // the paused clock lets the test run past it without waiting.
     let (got, _) = check_link(&NeverAnswers, "http://cdn.test/f.mkv", 0, 0).await;
     assert_eq!(got, LinkVerdict::Unverified, "a timed-out check gave verdict {got:?}, want unverified");
+}
+
+// Not in the Go suite. A refused connection is an answer: nothing serves the link where it points, and the player's
+// open is refused the same way. It is told apart from the failures above, whichever form the error arrives in.
+#[tokio::test]
+async fn check_link_a_refused_connection_is_refused() {
+    let as_text = MockDoer(|_req: reqwest::Request| {
+        Err(DoError::from("error sending request: client error (Connect): tcp connect error: Connection refused (os error 111)"))
+    });
+    let as_io = MockDoer(|_req: reqwest::Request| {
+        Err(DoError::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)))
+    });
+    let doers: [(&str, &dyn Doer); 2] = [("message", &as_text), ("io error", &as_io)];
+    for (name, doer) in doers {
+        let (got, reason) = check_link(doer, "http://cdn.test/f.mkv", 0, 0).await;
+        assert_eq!(got, LinkVerdict::Refused, "{name}: verdict {got:?} ({reason}), want refused");
+        assert_eq!(reason, "connection refused", "{name}: the reason names no URL");
+    }
 }
 
 // Not in the Go suite. Go's `http.NewRequest` refuses only what `url.Parse` refuses (a control byte, a bad escape, a
@@ -170,9 +188,10 @@ async fn play_a_link_that_fails_its_check_is_a_dead_link() {
 // A check that cannot answer lets the link through, and leaves it to be checked again on the next hit.
 #[tokio::test]
 async fn play_a_check_that_cannot_answer_passes_the_link_through() {
-    // Go points the link at a port nothing listens on; the check's transport failing is what matters.
+    // Go points the link at a port nothing listens on; the check's transport failing is what matters. A refused
+    // connection is an answer of its own here (`play_a_refused_link_*`), so the failure is a reset one.
     let link = "http://127.0.0.1:1/f.mkv".to_owned();
-    let doer = probe_doer(|_| Err(DoError::from("connection refused")));
+    let doer = probe_doer(|_| Err(DoError::from("connection reset by peer")));
     let store = tally_store(&link);
     let shared: Arc<dyn Store> = store.clone();
     let h = new_handler(test_deps(move |d| {
@@ -568,4 +587,99 @@ async fn play_a_wrong_file_whose_re_resolve_fails_serves_the_first_link() {
     );
     let got = calls.lock().unwrap().clone();
     assert!(same_calls(&got, &["requestdl", "mylist"]), "upstream calls = {got:?}, want [requestdl, mylist]");
+}
+
+/// A held TorBox torrent whose every `requestdl` mints a link on another CDN node (`<cdn>/node-<n>/0.mkv`), behind a
+/// CDN on which the nodes in `down` refuse the connection and the rest serve the file. Returns the handler, its
+/// upstream calls and the ticket path.
+fn node_play(
+    down: &'static [&'static str],
+) -> (crate::handler::Handler, Arc<std::sync::Mutex<Vec<String>>>, String) {
+    let hash = "a".repeat(40);
+    let minted = Arc::new(AtomicI32::new(0));
+    let cdn = probe_doer(move |req| {
+        let node = req.url().path().split('/').nth(1).unwrap_or_default().to_owned();
+        if down.contains(&node.as_str()) {
+            return Err(DoError::from("tcp connect error: Connection refused (os error 111)"));
+        }
+        Ok(response(206, &[("content-type", "video/x-matroska"), ("content-range", "bytes 0-0/1000")], "\0"))
+    });
+    let (h, calls) = held_torbox_play(
+        &hash,
+        move |req| match req.url().path().rsplit('/').next() {
+            Some("requestdl") => {
+                let n = minted.fetch_add(1, Ordering::SeqCst) + 1;
+                resp(200, &format!(r#"{{"success":true,"data":"{CDN}/node-{n}/0.mkv"}}"#))
+            }
+            _ => resp(404, "{}"),
+        },
+        {
+            let seal = Arc::new(ticket_keyring());
+            move |d| {
+                d.probe_doer = Some(cdn);
+                d.seal_keyring = Some(seal);
+            }
+        },
+    );
+    let play = ticket_for(
+        &ticket_keyring(),
+        &PlayTarget { locator: crate::locator::SourceLocator::torrent(hash, Some(0)), ..Default::default() },
+    );
+    (h, calls, play)
+}
+
+// Seen on an Apple TV: the check's connection to the CDN was refused, the link went out "unchecked", and the player's
+// open was refused the same way. A refused node is the store's pick, not the release, so /play mints one more link
+// and serves that, checked and remembered.
+#[tokio::test]
+async fn play_a_refused_link_is_replaced_by_a_fresh_one() {
+    let (h, calls, play) = node_play(&["node-1"]);
+
+    let rr = get(&h, &play, &[]).await;
+    assert!(
+        rr.status() == 302 && hdr(&rr, "location") == format!("{CDN}/node-2/0.mkv"),
+        "play: {} {:?}, want 302 to the fresh link",
+        rr.status(),
+        hdr(&rr, "location")
+    );
+    let got = calls.lock().unwrap().clone();
+    assert!(
+        same_calls(&got, &["requestdl", "requestdl"]),
+        "upstream calls = {got:?}, want [requestdl, requestdl]"
+    );
+
+    calls.lock().unwrap().clear();
+    let rr = get(&h, &play, &[]).await;
+    assert_eq!(hdr(&rr, "location"), format!("{CDN}/node-2/0.mkv"), "the fresh link is the one remembered");
+    let got = calls.lock().unwrap().clone();
+    assert!(got.is_empty(), "a memo hit asked upstream: {got:?}");
+}
+
+// A fresh link refused too means the store cannot serve the file now: a dead link, as one that fails its check is,
+// and nothing is remembered. One more link only — never a loop of mints.
+#[tokio::test]
+async fn play_a_link_refused_twice_is_a_dead_link() {
+    let (h, calls, play) = node_play(&["node-1", "node-2", "node-3", "node-4"]);
+
+    let rr = get(&h, &play, &[]).await;
+    assert!(
+        rr.status() == 404 && body_str(&rr).contains("dead_link"),
+        "play: {} {}, want 404 dead_link",
+        rr.status(),
+        body_str(&rr)
+    );
+    let got = calls.lock().unwrap().clone();
+    assert!(
+        same_calls(&got, &["requestdl", "requestdl"]),
+        "upstream calls = {got:?}, want [requestdl, requestdl]"
+    );
+
+    calls.lock().unwrap().clear();
+    let rr = get(&h, &play, &[]).await;
+    assert_eq!(rr.status(), 404, "the next play: {}", rr.status());
+    let got = calls.lock().unwrap().clone();
+    assert!(
+        same_calls(&got, &["requestdl", "requestdl"]),
+        "the next play calls = {got:?} — a refused link must not be served from the memo"
+    );
 }

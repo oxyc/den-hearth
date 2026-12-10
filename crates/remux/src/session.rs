@@ -48,6 +48,11 @@ use den_net::DolbyVisionPlay;
 
 /// How far ahead of the newest request a job may produce before it is paused, in segments.
 const AHEAD_SEGMENTS: usize = 4;
+/// How far past the newest video segment asked for a request for a window of the release's own subtitles still counts
+/// as playback asking for it, in segments. A native player buffers subtitles further ahead than video: Apple TV asks
+/// for windows up to eight segments past its newest video request, and while one goes unanswered it asks for no more
+/// video. Further than this is a seek, whose subtitles come with its video.
+const SUBTITLE_LEAD_SEGMENTS: usize = 12;
 /// A request further than this past what the job has produced restarts the job there rather than
 /// waiting for it to arrive. Copying runs far faster than real time, so a few segments is a wait of
 /// seconds; more is a seek.
@@ -203,6 +208,9 @@ pub struct Inner {
     last_heartbeat: Option<Instant>,
     /// The newest segment asked for: production follows it.
     want: usize,
+    /// The furthest window of the release's own subtitles a player has waited for within `SUBTITLE_LEAD_SEGMENTS`
+    /// of `want`: production follows it too (`pause_edge`).
+    sub_want: usize,
     ended: bool,
     bytes: u64,
     failures: u32,
@@ -362,6 +370,19 @@ pub(crate) fn snap(keyframes: &[f64], t: f64) -> f64 {
 /// The segment playing at `t`.
 fn seg_at(segments: &[Segment], t: f64) -> usize {
     segments.partition_point(|s| s.start <= t + SNAP).saturating_sub(1)
+}
+
+/// Where a run pauses: `AHEAD_SEGMENTS` past the newest video segment asked for, one more with the release's own
+/// subtitles (a window of them is made only once the run has read a little past it, `subs::TRAIL`), and, while a player
+/// waits for a window of them further ahead than that but within `SUBTITLE_LEAD_SEGMENTS`, the end of the segment after
+/// that window.
+fn pause_edge(segments: &[Segment], want: usize, sub_want: usize, own_subtitles: bool) -> f64 {
+    let last = segments.len() - 1;
+    let video = segments[(want + AHEAD_SEGMENTS + usize::from(own_subtitles)).min(last)].end;
+    match own_subtitles && sub_want > want && sub_want <= want + SUBTITLE_LEAD_SEGMENTS {
+        true => video.max(segments[(sub_want + 1).min(last)].end),
+        false => video,
+    }
 }
 
 /// The segment a session's first job heads for: the one a resume at `start_at` plays, less `START_SLACK`. The
@@ -968,10 +989,7 @@ impl Session {
     /// in `start_producer` regardless, which resumes the very same job rather than restarting it (`ensure_job`).
     fn gate(&self, i: &mut Inner, st: &AppState) {
         let last = self.segments.len() - 1;
-        // A segment further, with the release's own subtitles: a player asks for a subtitle segment as far ahead as
-        // it buffers video, and one is only made once the job has read a little past it.
-        let ahead_segments = AHEAD_SEGMENTS + usize::from(!self.text_tracks.is_empty());
-        let limit = self.segments[(i.want + ahead_segments).min(last)].end;
+        let limit = pause_edge(&self.segments, i.want, i.sub_want, !self.text_tracks.is_empty());
         let wanted_done = self.segments[i.want.min(last)].end;
         let over_cap = st.scratch_bytes.load(Relaxed) > st.cfg.scratch_max_bytes;
         if let Some(j) = i.job.as_mut().filter(|j| j.exit.is_none()) {
@@ -1238,9 +1256,14 @@ impl Session {
 
     /// Rendition `n`'s own track over video segment `w`, once the job has read the film past it: the cues showing in
     /// it, as WebVTT. It waits a while for a job that is about to, and answers 503 like a video segment when none
-    /// does. A subtitle never starts a job: the video's requests drive that, and a player that wants both asks for
-    /// both.
-    pub async fn serve_subtitle_window(&self, st: &AppState, n: usize, w: usize) -> Response<Body> {
+    /// does.
+    ///
+    /// A window up to `SUBTITLE_LEAD_SEGMENTS` past the newest video request is playback asking for it: the run that
+    /// makes it is kept going, resumed, or started where the runs have read to, as the video's next request would.
+    /// Apple TV asks for no more video while a window it asked for goes unanswered, so a run left paused for that video
+    /// never came, and the player gave up on the window and replayed what it had already played. A window behind the
+    /// video, or further ahead (a seek), starts nothing: its video's requests drive that.
+    pub async fn serve_subtitle_window(&self, st: &Arc<AppState>, n: usize, w: usize) -> Response<Body> {
         let (Some(track), Some(seg)) = (self.renditions.get(n).and_then(|r| r.own), self.segments.get(w))
         else {
             return httputil::not_found();
@@ -1249,15 +1272,20 @@ impl Session {
         let from = seg.start.max(self.info.keyframes.first().copied().unwrap_or(0.0));
         let deadline = Instant::now() + SEGMENT_WAIT;
         loop {
-            {
+            let start = {
                 let mut i = self.lock();
                 if i.ended {
                     return gone();
                 }
                 i.last_seen = Instant::now();
                 self.refresh(&mut i, st);
+                let start = self.subtitle_run_for(&i, track, w).and_then(|m| {
+                    i.sub_want = i.sub_want.max(w);
+                    self.producer_needed(&i, m).ok().filter(|needed| *needed).map(|_| m)
+                });
                 self.gate(&mut i, st);
-            }
+                start
+            };
             self.wake.notify_one();
             {
                 let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
@@ -1270,8 +1298,26 @@ impl Session {
             if Instant::now() >= deadline {
                 return busy();
             }
+            if let Some(m) = start {
+                let _ = self.start_producer(st, m, deadline).await;
+            }
             tokio::time::sleep(POLL).await;
         }
+    }
+
+    /// The segment a run has to make for window `w` of own track `track` while playback waits on it: the first window
+    /// after the newest video request, up to `w`, that the runs have not read. `None` once they have, and for a window
+    /// behind the video or more than `SUBTITLE_LEAD_SEGMENTS` past it.
+    fn subtitle_run_for(&self, i: &Inner, track: usize, w: usize) -> Option<usize> {
+        if w <= i.want || w > i.want + SUBTITLE_LEAD_SEGMENTS {
+            return None;
+        }
+        let first_keyframe = self.info.keyframes.first().copied().unwrap_or(0.0);
+        let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        (i.want + 1..=w).find(|&m| {
+            let seg = self.segments[m];
+            !own.covers(track, seg.start.max(first_keyframe), seg.end)
+        })
     }
 
     /// Rendition `n`'s WebVTT: the first subtitle in its language that den-subtitles offers and serves, made once
@@ -1678,6 +1724,7 @@ impl Session {
                 last_seen: Instant::now(),
                 last_heartbeat: None,
                 want: 0,
+                sub_want: 0,
                 ended: false,
                 bytes: adopted.bytes,
                 failures: 0,
@@ -2952,6 +2999,7 @@ mod tests {
             last_seen,
             last_heartbeat,
             want: 0,
+            sub_want: 0,
             ended: false,
             bytes: 0,
             failures: 0,
@@ -3271,5 +3319,27 @@ mod tests {
         assert_eq!(seg_at(&segs, 7.99), 1, "within SNAP of a boundary is at the boundary");
         assert_eq!(seg_at(&segs, 8.0), 1);
         assert_eq!(seg_at(&segs, 29.0), 4);
+    }
+
+    /// Apple TV playing a copy with the release's own subtitles: video asked for to segment 225, and the subtitle
+    /// window of segment 231 waited for. A run paused at segment 230's end never makes window 231 (it is made once the
+    /// run has read `subs::TRAIL` past it), the player asks for no more video while it waits, and the run waited for
+    /// that video — until the player gave up and rewound. The waited-for window keeps the run going past it.
+    #[test]
+    fn a_subtitle_window_waited_for_ahead_of_the_video_keeps_the_run_going() {
+        let keyframes: Vec<f64> = (0..600).map(|k| f64::from(k) * 6.0).collect();
+        let segs = playlist::segments(&keyframes, 3600.0, 6.0);
+        let made = |edge: f64, w: usize| edge - crate::subs::TRAIL >= segs[w].end - SNAP;
+
+        let video_only = pause_edge(&segs, 225, 0, true);
+        assert!(made(video_only, 229) && !made(video_only, 231), "the edge the video alone sets");
+        assert!(made(pause_edge(&segs, 225, 231, true), 231), "the window waited for is made");
+        let furthest = 225 + SUBTITLE_LEAD_SEGMENTS;
+        assert!(made(pause_edge(&segs, 225, furthest, true), furthest), "the furthest window");
+        // A window behind the video, or further ahead than a player buffers subtitles (a seek), moves nothing.
+        for stale in [0, 200, 225, 226 + SUBTITLE_LEAD_SEGMENTS] {
+            assert_eq!(pause_edge(&segs, 225, stale, true), video_only, "sub_want {stale}");
+        }
+        assert_eq!(pause_edge(&segs, 598, 599, true), segs[599].end, "the last segment's end bounds it");
     }
 }

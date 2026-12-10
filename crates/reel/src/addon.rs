@@ -53,7 +53,7 @@ pub fn manifest(install_id: Option<&str>) -> Value {
 /// caller could put a 60-digit id in a cache key and inflate the parked cache past the size the
 /// loader will read, which silently disables persistence from then on. `/meta` has no gate in
 /// front of it, so "nobody would do that" is not a bound.
-fn is_imdb(id: &str) -> bool {
+pub(crate) fn is_imdb(id: &str) -> bool {
     id.strip_prefix("tt")
         .is_some_and(|d| (1..=11).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
 }

@@ -363,12 +363,12 @@
 
 == play, HEAD
 > HEAD /eyJkZWJyaWQiOlt7InNlcnZpY2UiOiJ0b3Jib3giLCJ0b2tlbiI6InRiLXNlY3JldCJ9XSwiaW5kZXhlcnMiOlsidG9ycmVudGlvIl0sImZpbHRlcnMiOnsiZXhjbHVkZUNhbSI6dHJ1ZX0sImNhY2hlZE9ubHkiOnRydWUsInJlc3VsdENhcCI6MjB9/play/eyJoIjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImYiOjB9
-< 405
+< 302
 < access-control-allow-origin: *
 < access-control-expose-headers: Server-Timing, X-Den-Degraded, X-Den-Fresh, Retry-After, ETag, RateLimit, RateLimit-Policy
-< allow: GET
 < cache-control: no-store
-< content-type: application/json
+< content-length: 0
+< location: https://cdn.torbox/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mkv
 < server-timing: total;dur=*
 < timing-allow-origin: *
 
@@ -697,12 +697,12 @@
 
 == ticket, HEAD
 > HEAD /p/<ticket>
-< 405
+< 302
 < access-control-allow-origin: *
 < access-control-expose-headers: Server-Timing, X-Den-Degraded, X-Den-Fresh, Retry-After, ETag, RateLimit, RateLimit-Policy
-< allow: GET
 < cache-control: no-store
-< content-type: application/json
+< content-length: 0
+< location: https://cdn.torbox/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.mkv
 < server-timing: total;dur=*
 < timing-allow-origin: *
 

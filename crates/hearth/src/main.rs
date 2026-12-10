@@ -34,6 +34,7 @@ mod services;
 mod sock;
 #[cfg(any(test, feature = "stub-upstreams"))]
 mod stub;
+mod tmdb_ids;
 mod wake;
 mod wanted;
 

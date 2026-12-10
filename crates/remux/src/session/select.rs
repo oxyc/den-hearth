@@ -767,6 +767,7 @@ pub async fn create(
             last_seen: Instant::now(),
             last_heartbeat: None,
             want: first_segment,
+            sub_want: 0,
             ended: false,
             bytes: 0,
             failures: 0,
