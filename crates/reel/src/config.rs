@@ -35,7 +35,7 @@ pub struct Config {
     /// size cap. atime is bumped on every serve, so a rewatched trailer keeps a fresh timestamp and
     /// survives; only genuinely-stale ones age out. `CACHE_TTL_SECS=0` disables it (size cap only).
     pub cache_ttl: Duration,
-    /// Persist yt-dlp's nsig/player-JS cache across restarts (a subdir of the media cache).
+    /// Persist yt-dlp's player-JS cache across restarts (a subdir of the media cache).
     pub ytdlp_cache: PathBuf,
     /// Where the resolve cache is parked across a restart. In a SUBDIRECTORY of the media cache, and
     /// that is not cosmetic: `sweep_partials` treats every top-level file that is not `<vid>.mp4` as
@@ -115,7 +115,7 @@ pub struct Config {
     /// default — passes no flag at all, so yt-dlp picks.
     ///
     /// It used to pin `tv_embedded,android`, chosen because that client returned clean H.264 over
-    /// non-signature URLs and so sidestepped both BotGuard and a broken nsig runtime. **`tv_embedded`
+    /// plain (non-signature-ciphered) URLs, which need no player-JavaScript step. **`tv_embedded`
     /// no longer exists.** yt-dlp's client table renamed and reshuffled it, an unrecognised name is
     /// answered with `Skipping unsupported client "..."` — a *warning*, which `--no-warnings`
     /// swallowed — and the pin therefore silently degraded to `android` alone, which as of this

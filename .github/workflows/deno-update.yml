@@ -1,8 +1,8 @@
 name: deno-update
 
-# Deno is yt-dlp's JavaScript runtime: it executes YouTube's signature/nsig challenge, and without a
-# working one extraction is deprecated, formats go missing, and playback fails intermittently. That
-# makes it the pin most likely to rot silently, so it gets the same treatment as yt-dlp itself.
+# Deno is yt-dlp's JavaScript runtime: yt-dlp uses it to run the player JavaScript it extracts formats
+# from, and without a working one extraction degrades. That makes it the pin most likely to rot
+# silently, so it gets the same treatment as yt-dlp itself.
 #
 # Same supply-chain cooldown as ytdlp-update.yml (a poisoned release yanked within 48h is never
 # pulled) and the same checksum refresh. Deno publishes no checksum manifest, so the sum is computed
@@ -86,6 +86,6 @@ jobs:
           body: |
             Automated bump of the pinned deno to `${{ steps.rel.outputs.version }}` — release is ≥2 days old (supply-chain cooldown).
 
-            deno is yt-dlp's JS runtime for YouTube's signature/nsig challenge. The SHA256 pin is computed from the downloaded archive (deno publishes no checksum manifest), and the PR image build verifies it.
+            deno is yt-dlp's JavaScript runtime. The SHA256 pin is computed from the downloaded archive (deno publishes no checksum manifest), and the PR image build verifies it.
 
             **Not auto-merged, on purpose.** CI proves the image builds and the checksum matches; it does **not** prove YouTube extraction still works, and this is the runtime that does the extracting. Merge when you're ready to watch `/health` after the deploy.

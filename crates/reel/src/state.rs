@@ -171,7 +171,7 @@ pub struct AppState {
     /// One global response-lifetime gate for direct progressive and proxied-HLS media.
     pub media_gate: Arc<crate::media_gate::MediaGate>,
     /// Consecutive resolves that had real trailer candidates but yt-dlp could extract **none** of them
-    /// — the signature of a systemic extraction outage (YouTube BotGuard / a broken nsig-JS runtime),
+    /// — the signature of a systemic extraction outage (a stale yt-dlp or a broken JavaScript runtime for it),
     /// which is otherwise invisible to /health (upstream TMDB/KinoCheck still answer fine). Reset to 0
     /// on any resolve that DOES yield a playable trailer, so only a real run of failures accumulates.
     /// Surfaced as `degraded: extractor_unavailable` past the threshold (ADDON-02).

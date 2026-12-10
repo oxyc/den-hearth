@@ -737,7 +737,7 @@ async fn download_cached(state: Arc<AppState>, vid: String, gen: u64) -> Result<
             // idempotent create_dir_all calls after a failed download, which is nothing.
             invalidate_cache_availability(&state.cfg);
             // /health signal (moved here from the old resolve-time probe): a SYSTEMIC extraction failure
-            // (YouTube BotGuard / a broken nsig-JS runtime) bumps the counter; a per-video geo-block/removal
+            // (a stale yt-dlp or a broken JavaScript runtime for it) bumps the counter; a per-video geo-block/removal
             // does not. A successful download below clears it. `extractor_unavailable` trips past the threshold.
             if e.reason == "extraction_failed" {
                 state.extract_fails.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
