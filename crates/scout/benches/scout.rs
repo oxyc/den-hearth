@@ -1,8 +1,6 @@
 //! den-scout hot paths, with allocation counts. Run through `bench/micro.sh` (which generates the fixtures):
 //!
 //!     cargo bench -p den-scout --features bench
-//!
-//! The Go counterparts are in `bench/go/hearth_bench_test.go`, on the same fixtures.
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};

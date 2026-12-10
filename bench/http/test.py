@@ -229,14 +229,6 @@ class Parsers(unittest.TestCase):
         self.assertEqual(rows[0]["throughput_median_bytes_s"], 174.7e6)
         self.assertEqual(rows[1]["median_ns"], 18.52)
 
-    def test_go_output_is_reduced_to_median_and_fastest(self):
-        text = ("BenchmarkRank/movie/100-10  \t 300\t 3000 ns/op\t 150 B/op\t 10 allocs/op\n"
-                "BenchmarkRank/movie/100-10  \t 300\t 5000 ns/op\t 150 B/op\t 10 allocs/op\n"
-                "BenchmarkRank/movie/100-10  \t 300\t 4000 ns/op\t 150 B/op\t 10 allocs/op\n")
-        out = subprocess.run([sys.executable, str(HERE.parent / "go" / "go_to_jsonl.py")], input=text, capture_output=True, text=True)
-        row = json.loads(out.stdout)
-        self.assertEqual((row["bench"], row["median_ns"], row["fastest_ns"], row["alloc_count_median"]), ("Rank/movie/100", 4000.0, 3000.0, 10.0))
-
 
 if __name__ == "__main__":
     unittest.main(warnings="ignore")
