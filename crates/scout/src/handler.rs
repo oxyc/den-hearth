@@ -10,7 +10,7 @@ mod discovery;
 mod playback;
 pub(crate) mod presentation;
 use discovery::{managed_audio_choice, managed_candidates};
-#[cfg(test)]
+#[cfg(all(test, feature = "debrid"))]
 pub(crate) use presentation::queued_body;
 use presentation::{
     content_ref, open_content_ref, parse_source_presentation, source_option_id,
@@ -83,9 +83,11 @@ use crate::store::{
 use crate::stores::join_all;
 use crate::stores::pool::{has_cache_truth, status_outcome_among, StorePool};
 use crate::stores::refusal::{as_unavailable, refusal_scope, scout_side_reason};
+#[cfg(feature = "debrid")]
 use crate::stores::torbox::health::{DebridDown, DebridState};
 use crate::ticket::{TicketError, TicketKeys, TICKET_ROUTE};
 use crate::util::{etag_hex, fold_json_keys, key_hash, Shape, LEAF};
+#[cfg(feature = "debrid")]
 use crate::validate::{validate_debrid_token, ValidateResult, MAX_VALIDATE_BODY, VALIDATE_BUDGET};
 
 /// Go `noStore`.
@@ -181,6 +183,7 @@ pub(crate) const INDEXERS_DOWN_DETAIL: &str =
     "No indexer has answered the last few stream-list builds, so lists are coming back empty.";
 
 /// What /health says while TorBox is down.
+#[cfg(feature = "debrid")]
 const DEBRID_DOWN_DETAIL: &str =
     "TorBox has not answered its last few calls, so plays are refused at once until it answers again.";
 
@@ -1034,6 +1037,7 @@ pub(crate) struct Inner {
     outage_hold: Duration,
     status_budget_ms: AtomicU64,
     debug_limiter: Mutex<Arc<HostLimiter>>,
+    #[cfg(feature = "debrid")]
     validate_limiter: Mutex<Arc<HostLimiter>>,
 }
 
@@ -1107,6 +1111,7 @@ impl Handler {
     /// answers playback outside those routes (Hearth's `/playback`). Reads the same health the routes' gate does,
     /// without taking a due recovery probe: that stays with the play the caller goes on to make. `None` when the
     /// install does not open, uses no TorBox, or TorBox is answering well.
+    #[cfg(feature = "debrid")]
     pub fn debrid_signal(&self, config_blob: &str) -> Option<DebridSignal> {
         let config = self.inner.open_config(config_blob)?;
         if !config.debrid.iter().any(|a| a.service == DebridService::TorBox) {
@@ -1122,6 +1127,12 @@ impl Handler {
             (_, DebridState::Slow) => Some(DebridSignal::Degraded("debrid_slow")),
             (_, DebridState::Ok) => None,
         }
+    }
+
+    /// A build without the debrid services has no TorBox to report on, and no install that uses one.
+    #[cfg(not(feature = "debrid"))]
+    pub fn debrid_signal(&self, _config_blob: &str) -> Option<DebridSignal> {
+        None
     }
 
     /// Serves one request. The request body is already read (hearth bounds it); the response body is whole.
@@ -1194,6 +1205,7 @@ impl Handler {
     }
 
     /// Replaces the /validate pacing, for a test.
+    #[cfg(feature = "debrid")]
     pub(crate) fn set_validate_limiter(&self, limiter: HostLimiter) {
         *lock(&self.inner.validate_limiter) = Arc::new(limiter);
     }
@@ -1405,6 +1417,7 @@ impl Inner {
             debug_limiter: Mutex::new(Arc::new(new_host_limiter(Duration::from_secs(10), 3))),
             // Paced per upstream host, and REFUSED rather than queued when the allowance is gone. Sized for a
             // person, not a script: five presses of the button, then one every two seconds. See validate.rs.
+            #[cfg(feature = "debrid")]
             validate_limiter: Mutex::new(Arc::new(new_host_limiter(Duration::from_secs(2), 5))),
             deps,
         }
@@ -1418,6 +1431,7 @@ impl Inner {
     /// instead of waiting out the status budget on a service that has stopped answering. Only TorBox's health is
     /// tracked, so an install with another debrid beside it is never refused here. `None` also for the one recovery
     /// probe per window, which goes ahead and whose answer ends the outage.
+    #[cfg(feature = "debrid")]
     pub(crate) fn debrid_down(&self, pool: &StorePool) -> Option<DebridDown> {
         if pool.stores.is_empty() || !pool.stores.iter().all(|s| s.service() == DebridService::TorBox) {
             return None;
@@ -1466,6 +1480,7 @@ impl Inner {
         // TorBox known down: preparing the item and creating the stream would wait out their budgets for nothing,
         // which is the play route's own gate (`debrid_down`). Only TorBox makes managed streams, so another debrid
         // beside it does not lift it. After the list, whose cache check takes a due recovery probe first.
+        #[cfg(feature = "debrid")]
         if let Err(down) = self.deps.runtime.torbox.health.admit() {
             return Err(ManagedHlsError::DebridDown { retry_after: down.retry_after });
         }
@@ -1601,8 +1616,12 @@ impl Inner {
         }
         // /validate is the one route that is not a read: it takes a pasted token and asks the service whether
         // it works, so it is a POST and is matched before the gate below rather than carved out of it.
+        // A build without the debrid services has no token to check: the route does not exist there.
         if path == "/validate" {
+            #[cfg(feature = "debrid")]
             return self.handle_validate(req).await;
+            #[cfg(not(feature = "debrid"))]
+            return error(StatusCode::NOT_FOUND, "not_found");
         }
         // The availability batch is a POST as well — a page of ids does not belong in a URL — and it too is
         // matched ahead of the gate. It answers from cache or starts a read-only check; it never resolves.
@@ -1646,6 +1665,7 @@ impl Inner {
             // observations are authoritative. The separately cached public status page is only corroboration,
             // or an explicitly sourced fallback before the first API call; it never makes Scout itself
             // degraded (which would turn an external status-site answer into a rollout/liveness gate).
+            #[cfg(feature = "debrid")]
             if let Some(debrid) = self.deps.runtime.torbox.health_report() {
                 if debrid["state"] == "down" && debrid["source"] == "local" && status["status"] == "ok" {
                     status["status"] = json!("degraded");
@@ -1697,6 +1717,7 @@ impl Inner {
 
     // --- /validate --------------------------------------------------------------------------------------
 
+    #[cfg(feature = "debrid")]
     async fn handle_validate(&self, req: &Request<Bytes>) -> Resp {
         if req.method() != Method::POST {
             return method_not_allowed("POST");
@@ -1909,6 +1930,7 @@ fn write_unavailable(wait: Duration, body: &serde_json::Value) -> Resp {
 
 /// The answer while TorBox is known down: at once, naming the cause, with Retry-After set to the next recovery
 /// probe so a polling client asks again exactly when asking could help.
+#[cfg(feature = "debrid")]
 fn write_debrid_down(down: DebridDown) -> Resp {
     let mut resp = write_unavailable(
         down.retry_after,
@@ -1921,6 +1943,7 @@ fn write_debrid_down(down: DebridDown) -> Resp {
 /// Marks a "could not ask the debrid" 503 with how TorBox has been answering, when it has not been answering
 /// well, so a client can tell a slow or down TorBox from a one-off miss. Other 503s (Scout's own add budget, the
 /// play reserve) are about Scout, and are left as they are.
+#[cfg(feature = "debrid")]
 fn mark_debrid_health(resp: &mut Resp, config: &Config, state: DebridState) {
     if resp.status() != StatusCode::SERVICE_UNAVAILABLE
         || resp.headers().contains_key(X_DEN_DEGRADED)

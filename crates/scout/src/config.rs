@@ -34,11 +34,15 @@ impl DebridService {
     /// The name a client shows for the provider, owned by its store module. Sent beside the id so a client never
     /// keeps its own table of provider names.
     pub fn display_name(&self) -> &'static str {
-        match self {
+        #[cfg(feature = "debrid")]
+        return match self {
             DebridService::TorBox => crate::stores::torbox::DISPLAY_NAME,
             DebridService::RealDebrid => crate::stores::realdebrid::DISPLAY_NAME,
             DebridService::Premiumize => crate::stores::premiumize::DISPLAY_NAME,
-        }
+        };
+        // Without the store modules there is no provider to name, and validation refuses every account anyway.
+        #[cfg(not(feature = "debrid"))]
+        self.as_str()
     }
 
     /// Go `isDebridService` for a single value: `None` for anything not one of the three.
@@ -428,6 +432,16 @@ fn validate(raw: RawConfig) -> Option<Config> {
         if debrid.len() == MAX_DEBRID_ACCOUNTS {
             break;
         }
+    }
+    // A build without the debrid services cannot play a torrent: a config naming an account is refused outright
+    // rather than served a list that silently leaves out everything the account was for.
+    #[cfg(not(feature = "debrid"))]
+    if !debrid.is_empty() {
+        log_limited(
+            "debrid-refused",
+            "config refused: it names a debrid account, and this build has no debrid support",
+        );
+        return None;
     }
     let sources: Vec<String> =
         raw.sources.unwrap_or_default().into_iter().map(Option::unwrap_or_default).collect();

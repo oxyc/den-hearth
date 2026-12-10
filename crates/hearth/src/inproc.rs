@@ -418,6 +418,7 @@ mod tests {
         json
     }
 
+    #[cfg(feature = "debrid")]
     /// Every admission case answers the same in process as over Scout's own port — the scoped config lists only
     /// with the service key, the revoked install is refused — and the port claimed as Scout's sees no connection.
     #[tokio::test]
@@ -471,6 +472,7 @@ mod tests {
         assert_eq!(accepted.load(Relaxed), 0, "a request served in process reached Scout's port");
     }
 
+    #[cfg(feature = "debrid")]
     /// Remux lists a combined install through the playback base, then follows each release's play URL. Those URLs
     /// must name that same base, so the ticket is served in process on scout's origin: on the addon's public base
     /// (a LAN name in production) Remux's guard refused every release.
@@ -555,6 +557,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
     }
 
+    #[cfg(feature = "debrid")]
     /// A browser on a self-hosted node plays the install it saved from that node's configure page with no operator
     /// setting: Remux takes `<HEARTH_PUBLIC_BASE_URL>/den/<config>` and lists it in process. The same node without
     /// the trust is the control, refused by Remux's origin guard, as every such node was before.
@@ -571,6 +574,7 @@ mod tests {
         assert_eq!((status, &body["error"]), (StatusCode::BAD_REQUEST, &serde_json::json!("bad_scout")));
     }
 
+    #[cfg(feature = "debrid")]
     /// At the public `/den` base, the stream list Remux asks for, and the play ticket it names on that same base, are
     /// both answered in process; Reel, also under `/den`, is not reachable there with the Remux key.
     #[tokio::test]

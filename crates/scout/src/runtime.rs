@@ -13,7 +13,9 @@ use crate::addbudget::{AddBudget, ADD_BUDGET_LIMIT, ADD_BUDGET_WINDOW};
 use crate::indexer_health::IndexerHealth;
 use crate::metrics::{new_metric_set, MetricSet};
 use crate::publication::{Authority, Publication, PublicationFence};
+#[cfg(feature = "debrid")]
 use crate::scrape::Doer;
+#[cfg(feature = "debrid")]
 use crate::stores::torbox::TorboxRuntime;
 
 /// Maximum number of distinct stream-list builds admitted across one hosted Scout runtime.
@@ -61,6 +63,7 @@ pub struct ScoutRuntime {
     pub(crate) indexer_health: IndexerHealth,
     publications: Arc<PublicationFence>,
     late_diagnostics: Arc<Semaphore>,
+    #[cfg(feature = "debrid")]
     pub(crate) torbox: TorboxRuntime,
     play_observer: std::sync::OnceLock<PlayObserver>,
     /// Consecutive fully-degraded list builds (every indexer failed), reset by any build in which one answered.
@@ -128,6 +131,7 @@ impl ScoutRuntime {
             list_build_limit,
             scraper_request_limit,
             MAX_CONCURRENT_LATE_DIAGNOSTICS,
+            #[cfg(feature = "debrid")]
             TorboxRuntime::new(),
         )
     }
@@ -136,7 +140,7 @@ impl ScoutRuntime {
         list_build_limit: usize,
         scraper_request_limit: usize,
         late_diagnostic_limit: usize,
-        torbox: TorboxRuntime,
+        #[cfg(feature = "debrid")] torbox: TorboxRuntime,
     ) -> Arc<Self> {
         Arc::new(Self {
             id: NEXT_RUNTIME_ID
@@ -150,6 +154,7 @@ impl ScoutRuntime {
             indexer_health: IndexerHealth::default(),
             publications: Arc::new(PublicationFence::default()),
             late_diagnostics: Arc::new(Semaphore::new(late_diagnostic_limit)),
+            #[cfg(feature = "debrid")]
             torbox,
             play_observer: std::sync::OnceLock::new(),
             scrape_fails: AtomicI32::new(0),
@@ -168,6 +173,7 @@ impl ScoutRuntime {
     #[cfg(feature = "test-support")]
     pub fn shorten_recovery_for_test(&self, rebuild_cooloff: Duration, torbox_probe_every: Duration) {
         self.rebuild_cooloff_ms.store(rebuild_cooloff.as_millis() as u64, Ordering::Relaxed);
+        #[cfg(feature = "debrid")]
         self.torbox.health.set_probe_every(torbox_probe_every);
         self.indexer_health.set_probe_every(torbox_probe_every);
     }
@@ -179,13 +185,14 @@ impl ScoutRuntime {
 
     /// Start the one low-rate TorBox public-status refresh for this process. It is deliberately separate from
     /// every play, probe, and list build: status.torbox.app being slow or unavailable must never slow playback.
+    #[cfg(feature = "debrid")]
     pub fn start_torbox_public_status(&self, client: Arc<dyn Doer>) {
         self.torbox.public_status.start(client);
     }
 
     /// Leaves TorBox's health as Scout's own calls would: `down` fails enough calls in a row to call it down, else
     /// one answer arrives slowly. For a dependant's tests, which cannot make TorBox's real API fail.
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", feature = "debrid"))]
     pub fn torbox_health_for_test(&self, down: bool) {
         use crate::stores::torbox::health::{CallOutcome, DOWN_AFTER, SLOW_ANSWER};
         let health = &self.torbox.health;
@@ -199,7 +206,7 @@ impl ScoutRuntime {
     }
 
     /// Put the cached TorBox public page into one of its controlled states for a dependent's health tests.
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", feature = "debrid"))]
     pub fn torbox_public_status_for_test(&self, state: &str) {
         self.torbox.public_status.record_for_test(state);
     }
@@ -321,11 +328,12 @@ impl ScoutRuntime {
             MAX_CONCURRENT_LIST_BUILDS,
             MAX_CONCURRENT_SCRAPER_REQUESTS,
             late_diagnostic_limit,
+            #[cfg(feature = "debrid")]
             TorboxRuntime::new(),
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "debrid"))]
     pub(crate) fn new_with_account_listing_limit(account_listing_limit: usize) -> Arc<Self> {
         Self::with_components(
             MAX_CONCURRENT_LIST_BUILDS,

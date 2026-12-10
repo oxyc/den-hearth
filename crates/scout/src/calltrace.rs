@@ -36,6 +36,7 @@ pub(crate) async fn scope<T>(trace: Option<Trace>, future: impl Future<Output = 
 }
 
 /// Adds one call to the current task's trace. Untraced work records nothing.
+#[cfg(feature = "debrid")]
 pub(crate) fn record(name: &'static str, took: Duration) {
     let _ = TRACE.try_with(|t| t.lock().unwrap_or_else(PoisonError::into_inner).push((name, took)));
 }

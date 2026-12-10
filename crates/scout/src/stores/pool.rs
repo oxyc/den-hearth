@@ -10,12 +10,17 @@ use tokio::time::Instant;
 
 use crate::addbudget::global_add_budget;
 use crate::cache::Cache;
-use crate::config::{Config, DebridService, DEBRID_SERVICES};
+#[cfg(feature = "debrid")]
+use crate::config::DEBRID_SERVICES;
+use crate::config::{Config, DebridService};
 use crate::loglimit::log_limited;
 use crate::scrape::Doer;
+#[cfg(feature = "debrid")]
 use crate::stores::premiumize::{PremiumizeStore, PREMIUMIZE_API};
+#[cfg(feature = "debrid")]
 use crate::stores::realdebrid::{RealDebridStore, REAL_DEBRID_API};
 use crate::stores::refusal::{describe, wraps_unavailable};
+#[cfg(feature = "debrid")]
 use crate::stores::torbox::{TorBoxStore, TORBOX_API};
 use crate::stores::{
     dead_link, join_all, CacheTruth, ProviderStatus, ResolveTarget, Store, StoreError, StoreUnavailableError,
@@ -27,6 +32,7 @@ pub struct StorePool {
 }
 
 /// Go `buildStores`: one store per configured account, in service-priority order (TorBox first).
+#[cfg(feature = "debrid")]
 pub fn build_stores(
     config: &Config,
     client: Arc<dyn Doer>,
@@ -62,6 +68,16 @@ pub fn build_stores(
         }
     }
     stores
+}
+
+/// A build without the debrid services has no store to build: validation refuses a config that names an account.
+#[cfg(not(feature = "debrid"))]
+pub fn build_stores(
+    _config: &Config,
+    _client: Arc<dyn Doer>,
+    _cache: Option<Arc<dyn Cache>>,
+) -> Vec<Box<dyn Store>> {
+    Vec::new()
 }
 
 /// Go `isCacheTruthService`.

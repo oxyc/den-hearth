@@ -14,6 +14,9 @@
 //!
 //! Sized under the real ceiling, not at it. The gap absorbs adds this process cannot see: another client
 //! on the same account, a retry TorBox counted and we did not, an add whose response never arrived.
+//!
+//! Without the `debrid` feature nothing adds, so only the budget's reads (`/health`, the runtime) are used.
+#![cfg_attr(not(feature = "debrid"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

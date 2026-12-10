@@ -176,6 +176,28 @@ jobs:
           CARGO_PROFILE_BENCH_LTO: "false"
           CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
 
+  # The stock build: Hearth without Scout's debrid services (`--no-default-features`), which plays only the direct
+  # links household sources serve. Its own runner, as a second build of the workspace, like `benches`.
+  stock:
+    needs: scope
+    if: needs.scope.outputs.source_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build -p den-hearth --no-default-features --locked
+      - name: Clippy
+        run: cargo clippy -p den-scout -p den-hearth --no-default-features --locked --all-targets -- -D warnings
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Tests
+        run: cargo nextest run -p den-scout -p den-hearth --no-default-features --locked --profile ci
+
   # Remux's #[ignore]d end-to-end tests, in the Dockerfile's e2e stage: the ffmpeg the image ships, because another
   # version seeks differently and the segment alignment depends on exactly how it seeks. The stage builds no
   # release binary, and its own cache scope (docker-bake.hcl) keeps it from racing the image build's.
@@ -288,7 +310,7 @@ jobs:
   # separate jobs that a recorded pass can skip. A failed or skipped scope must not read as a pass. The playback e2e is never
   # reused: wherever it was due it must have run and passed in this run.
   test:
-    needs: [scope, checks, benches, e2e, stack-e2e]
+    needs: [scope, checks, benches, stock, e2e, stack-e2e]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -303,12 +325,13 @@ jobs:
           SOURCE_CHANGED: ${{ needs.scope.outputs.source_changed }}
           CHECKS: ${{ needs.checks.result }}
           BENCHES: ${{ needs.benches.result }}
+          STOCK: ${{ needs.stock.result }}
           E2E: ${{ needs.e2e.result }}
         run: |
           if [ "$SOURCE_CHANGED" = false ]; then
-            test "$CHECKS" = skipped && test "$BENCHES" = skipped && test "$E2E" = skipped
+            test "$CHECKS" = skipped && test "$BENCHES" = skipped && test "$STOCK" = skipped && test "$E2E" = skipped
           else
-            test "$CHECKS" = success && test "$BENCHES" = success && test "$E2E" = success
+            test "$CHECKS" = success && test "$BENCHES" = success && test "$STOCK" = success && test "$E2E" = success
           fi
 
   # Record that this exact source tree passed every blocking job, for a later run on byte-identical source. Only a
@@ -316,10 +339,10 @@ jobs:
   # The playback e2e is recorded beside the tree (`stack`: the den-edge it ran against, or `not-run`) but never reused
   # from it (see `scope`).
   verdict:
-    needs: [scope, checks, benches, e2e, controller-image, build-pr, stack-e2e]
+    needs: [scope, checks, benches, stock, e2e, controller-image, build-pr, stack-e2e]
     if: >-
       always() && needs.scope.outputs.source_changed == 'true' && needs.checks.result == 'success'
-      && needs.benches.result == 'success' && needs.e2e.result == 'success'
+      && needs.benches.result == 'success' && needs.stock.result == 'success' && needs.e2e.result == 'success'
       && (needs.stack-e2e.result == 'success' || needs.stack-e2e.result == 'skipped')
       && (needs.build-pr.result == 'success' || (github.event_name == 'push' && needs.build-pr.result == 'skipped'))
       && (needs.controller-image.result == 'success' || (github.event_name == 'push' && needs.controller-image.result == 'skipped'))

@@ -88,6 +88,10 @@ cargo run -p den-hearth        # listens on :8090, and on the four ports below
 You need `ffmpeg` (Reel, Subtitles, Remux), `yt-dlp` (Reel) and `alass` (Subtitles) on the path, as for the
 standalone services. Scout needs nothing outside the binary.
 
+Scout's debrid services (TorBox, Real-Debrid, Premiumize, TorBox's managed HLS and `/validate`) are the `debrid`
+feature, on by default. `cargo build -p den-hearth --no-default-features` builds without them: Scout then plays only
+the direct links household sources serve, refuses a config that names a debrid account, and `/validate` is a 404.
+
 ## Container image
 
 One image, `den-hearth`, replaces the per-service images (`den-reel`, `den-subtitles`, `den-remux`, and the Go
@@ -147,7 +151,7 @@ Remux runs the same encode once at start-up; if it fails, transcoding is off and
 `transcode_unavailable` with ffmpeg's reason in the startup log. `ffmpeg -h encoder=h264_vaapi` listing the encoder
 proves nothing: the free `intel-media-va-driver` lists it and then fails with "Driver does not support any RC mode".
 
-CI (`.github/workflows/`): `ci.yml` formats, lints and tests the workspace, runs the e2e stage, and on `main` builds,
+CI (`.github/workflows/`): `ci.yml` formats, lints and tests the workspace and the build without `debrid`, runs the e2e stage, and on `main` builds,
 probes (`scripts/probe-image.sh`) and scans an immutable candidate. `docker-publish.yml` promotes that digest on a
 `v*` tag (cosign keyless signature, `:latest` last) and rebuilds the newest tag weekly without cache for Debian
 security fixes. `ytdlp-update.yml` and `deno-update.yml` bump the checksummed downloads. `scripts/release.sh X.Y.Z`

@@ -12,6 +12,7 @@ use crate::config::DebridService;
 use crate::loglimit::log_limited;
 use crate::scrape::DoError;
 use crate::stores::pool::StorePool;
+#[cfg(feature = "debrid")]
 use crate::stores::torbox::TORBOX_API;
 use crate::stores::{
     dead_link, error_chain_text, is_cancellation_error, ResolveTarget, Store, StoreError,
@@ -98,6 +99,7 @@ fn now_unix() -> String {
 /// part of it: test, proxy and future TorBox-compatible endpoints may legitimately reuse a token string
 /// while naming completely different accounts. The v2 marker also makes every old token-only persistent
 /// fact miss safely after upgrade rather than being trusted under an arbitrary endpoint.
+#[cfg(feature = "debrid")]
 pub(crate) fn torbox_account_identity(api: &str, token: &str) -> String {
     format!("{TORBOX_IDENTITY_PREFIX}{}:{token}", key_hash(api))
 }
@@ -105,6 +107,7 @@ pub(crate) fn torbox_account_identity(api: &str, token: &str) -> String {
 /// Go `canonicalTorboxIdentity` (stores.go:108). Tests and old internal call sites commonly pass a raw token
 /// to key builders. Interpret that as the canonical production API, while preserving an identity already
 /// assembled by a store.
+#[cfg(feature = "debrid")]
 pub(crate) fn canonical_torbox_identity(identity: &str) -> String {
     if identity.starts_with(TORBOX_IDENTITY_PREFIX) {
         return identity.to_owned();
@@ -116,9 +119,12 @@ pub(crate) fn canonical_torbox_identity(identity: &str) -> String {
 /// callers which pass a raw TorBox token on the production API compatible while ensuring a store configured
 /// for another API never shares facts with it. Other debrid services have no configurable API identity.
 pub(crate) fn service_account_identity(svc: DebridService, identity: &str) -> String {
+    #[cfg(feature = "debrid")]
     if svc == DebridService::TorBox {
         return canonical_torbox_identity(identity);
     }
+    #[cfg(not(feature = "debrid"))]
+    let _ = svc;
     identity.to_owned()
 }
 
@@ -174,6 +180,7 @@ pub(crate) fn batches_failed(batch_ok: &[bool]) -> Result<(), StoreError> {
 
 /// Go `resolveKey` (stores.go:782): the cached torrent id and file list for a hash on this account. Scoped
 /// by the canonical TorBox identity, because the value is an account-scoped torrent id.
+#[cfg(feature = "debrid")]
 pub(crate) fn resolve_key(identity: &str, info_hash: &str) -> String {
     let identity = canonical_torbox_identity(identity);
     format!("torbox:resolve:{}:{}", crate::util::key_hash(&identity), info_hash)
@@ -181,6 +188,7 @@ pub(crate) fn resolve_key(identity: &str, info_hash: &str) -> String {
 
 /// Go `torrentIDKey` (stores.go:786): the torrent id alone, kept apart from the resolve entry so a queued
 /// torrent with no file list is still addressable by `Status`.
+#[cfg(feature = "debrid")]
 pub(crate) fn torrent_id_key(identity: &str, info_hash: &str) -> String {
     let identity = canonical_torbox_identity(identity);
     format!("torbox:torrent:{}:{}", crate::util::key_hash(&identity), info_hash)
@@ -264,6 +272,7 @@ fn without_url(message: &str) -> String {
 ///
 /// Deliberately short: an add can land at any moment, and Status is what tells the viewer their download
 /// is progressing. This only has to collapse a burst of polls, not remember anything for long.
+#[cfg(feature = "debrid")]
 pub(crate) fn torrent_miss_key(identity: &str, info_hash: &str) -> String {
     format!("torbox:notorrent:{}:{info_hash}", key_hash(&canonical_torbox_identity(identity)))
 }
@@ -444,6 +453,7 @@ pub(crate) fn note_add_attempt(cache: &dyn Cache, svc: DebridService, token: &st
     // poll on the "nothing is queued" path instead of "it is downloading". The negative cache and the add
     // loop feed each other. This line was dropped when these helpers were made shared, along with the
     // paragraph saying why, and nothing failed: hence the test that now covers it.
+    #[cfg(feature = "debrid")]
     if svc == DebridService::TorBox {
         clear(cache, &torrent_miss_key(token, info_hash));
     }

@@ -370,6 +370,7 @@ pub(crate) fn dead_link(reason: impl Into<String>) -> StoreError {
 }
 
 /// A `StoreUnavailableError` as the error a store call returns.
+#[cfg(feature = "debrid")]
 pub(crate) fn unavailable(service: DebridService, reason: impl Into<String>, status: u16) -> StoreError {
     StoreError::Unavailable(StoreUnavailableError { service, reason: reason.into(), status })
 }

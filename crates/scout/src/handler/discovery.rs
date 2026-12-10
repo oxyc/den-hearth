@@ -813,7 +813,12 @@ impl Inner {
             // TorBox known down: the list is served at once as "could not check" (degraded `cache-check`), which is
             // exactly what waiting out the clock would have produced. Not asked with nothing to check: the gate hands
             // out TorBox's one recovery probe per window, and a build with no releases would spend it asking nobody.
-            (truth, truth_ok) = if !hashes.is_empty() && self.debrid_down(&pool).is_some() {
+            #[cfg(feature = "debrid")]
+            let torbox_down = !hashes.is_empty() && self.debrid_down(&pool).is_some();
+            // Without the debrid services there is no TorBox whose outage could be known.
+            #[cfg(not(feature = "debrid"))]
+            let torbox_down = false;
+            (truth, truth_ok) = if torbox_down {
                 unasked()
             } else if hashes.is_empty() && config.debrid.is_empty() {
                 // No account, so no torrent was claimed and there is nobody to ask: the list is fully known.

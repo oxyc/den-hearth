@@ -44,9 +44,11 @@ pub fn name_provider(body: &mut Value) {
 mod tests {
     use std::time::Duration;
 
+    #[cfg(feature = "debrid")]
     use serde_json::json;
 
     use super::*;
+    #[cfg(feature = "debrid")]
     use crate::config::DEBRID_SERVICES;
     use crate::managed_hls::ManagedHlsError;
 
@@ -78,6 +80,8 @@ mod tests {
         assert_eq!(neutral_code("source_unavailable"), None);
     }
 
+    // The display names are the store modules' own, so they exist only with the debrid services.
+    #[cfg(feature = "debrid")]
     #[test]
     fn a_body_gains_the_display_name_and_the_neutral_error_beside_the_old_fields() {
         for service in DEBRID_SERVICES {

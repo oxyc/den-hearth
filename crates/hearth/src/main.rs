@@ -12,6 +12,10 @@
 //!
 //! Each service is the same library its standalone binary runs; hearth supplies the listeners, the
 //! runtime and the signal handling, and gives each service its own environment (see `env`).
+//!
+//! The `debrid` feature (on by default) builds Scout with its debrid services. Without it, the test helpers that only
+//! the tests driving Scout with a debrid account use go unused.
+#![cfg_attr(all(test, not(feature = "debrid")), allow(dead_code, unused_imports))]
 
 mod activity;
 mod admit;
@@ -32,7 +36,7 @@ mod scout;
 mod server;
 mod services;
 mod sock;
-#[cfg(any(test, feature = "stub-upstreams"))]
+#[cfg(any(all(test, feature = "debrid"), feature = "stub-upstreams"))]
 mod stub;
 mod wake;
 mod wanted;

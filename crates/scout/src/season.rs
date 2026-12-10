@@ -1,5 +1,8 @@
 //! Port of `internal/scout/season.go`: picking the right file out of a season pack (SxxExx, 1x02,
 //! "season 1 episode 2", absolute numbering). Every store lists files as `TorrentFile`.
+//!
+//! Without the `debrid` feature there is no store to list a pack, and the file picking goes unused.
+#![cfg_attr(not(feature = "debrid"), allow(dead_code))]
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};

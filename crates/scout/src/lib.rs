@@ -1,5 +1,9 @@
 //! den-scout: Hearth's stream-list and play service. den-hearth serves it (`crates/hearth`):
 //! `handler::new_handler` over `deps::build_deps`.
+//!
+//! The `debrid` feature (on by default) holds the debrid services. Without it, the test-only helpers that only the
+//! debrid tests call go unused.
+#![cfg_attr(all(test, not(feature = "debrid")), allow(dead_code))]
 
 pub mod addbudget;
 pub mod attributes;
@@ -26,6 +30,7 @@ pub mod linkmemo;
 pub mod locator;
 pub mod loglimit;
 pub mod managed_hls;
+#[cfg(feature = "debrid")]
 mod managed_subtitles;
 pub mod manifest;
 pub mod metrics;
@@ -51,6 +56,7 @@ pub mod ticket;
 mod traits;
 pub mod upstreampause;
 pub mod util;
+#[cfg(feature = "debrid")]
 pub mod validate;
 
 /// The release this process reports (manifest, startup line, `/metrics`).

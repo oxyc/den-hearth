@@ -19,7 +19,9 @@ use crate::decisionlog::{quote_go, set_log_identity};
 use crate::handler::{go_duration, DEFAULT_LIST_TTL, DEFAULT_TIMEOUT};
 use crate::indexerconfig::enable_indexer_config_minting;
 use crate::loglimit::emit;
-use crate::managed_hls::{ManagedHlsResolver, TorBoxManagedHls};
+use crate::managed_hls::ManagedHlsResolver;
+#[cfg(feature = "debrid")]
+use crate::managed_hls::TorBoxManagedHls;
 use crate::manifest::manifest_version;
 use crate::runtime::{shared_runtime, ScoutRuntime};
 use crate::scrape::{make_scrapers, new_source_doer, DoError, Doer, Scraper};
@@ -469,9 +471,13 @@ fn build_deps_with(
     let indexer_urls = settings.indexer_urls.clone();
     let scraper_doer = doer.clone();
     let (store_doer, store_cache) = (doer.clone(), cache.clone());
+    #[cfg(feature = "debrid")]
     let managed_hls = TorBoxManagedHls::new(doer.clone(), cache.clone())
         .ok()
         .map(|resolver| Arc::new(resolver) as Arc<dyn ManagedHlsResolver>);
+    // Only TorBox prepares managed streams, so a build without it answers every request `Unavailable`.
+    #[cfg(not(feature = "debrid"))]
+    let managed_hls: Option<Arc<dyn ManagedHlsResolver>> = None;
     let (seal_keyring, config_key_invalid) = build_keyring(&settings.config_key, &settings.config_keys_prev);
     Deps {
         runtime,

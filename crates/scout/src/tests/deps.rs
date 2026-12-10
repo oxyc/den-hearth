@@ -124,6 +124,7 @@ fn settings_from_env() {
     );
 }
 
+#[cfg(feature = "debrid")]
 #[tokio::test]
 async fn build_deps() {
     use std::sync::Arc;

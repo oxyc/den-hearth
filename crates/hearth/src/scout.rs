@@ -49,6 +49,8 @@ pub struct Scout {
     den_local: Handler,
     cache: Arc<TieredCache>,
     runtime: Arc<ScoutRuntime>,
+    /// For TorBox's public-status watch, the one call made outside a handler.
+    #[cfg(feature = "debrid")]
     client: Arc<dyn Doer>,
     summary: String,
 }
@@ -129,6 +131,7 @@ impl Scout {
             den_local: new_handler(den_deps(crate::playback::DEN_ADDON_BASE.to_string())),
             cache,
             runtime,
+            #[cfg(feature = "debrid")]
             client,
             summary,
         }
@@ -156,6 +159,7 @@ impl Scout {
                 }
             }
         });
+        #[cfg(feature = "debrid")]
         self.runtime.start_torbox_public_status(self.client.clone());
     }
 
@@ -213,7 +217,7 @@ impl Scout {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "debrid"))]
     pub(crate) fn runtime(&self) -> &ScoutRuntime {
         &self.runtime
     }

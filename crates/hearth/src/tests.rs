@@ -1,8 +1,12 @@
 use super::*;
 use hyper::Method;
 
+// These three drive Scout with a TorBox account, which a build without Scout's debrid services refuses.
+#[cfg(feature = "debrid")]
 pub(crate) mod den_addon;
+#[cfg(feature = "debrid")]
 mod outage_recovery;
+#[cfg(feature = "debrid")]
 mod wanted_downloads;
 
 fn hearth_with(limits: Limits, token: Option<&str>) -> Arc<Hearth> {
@@ -716,6 +720,7 @@ async fn health_reports_all_four() {
     assert_eq!(mounted_body, body, "the routes-v1 probe sees Hearth's aggregate health");
 }
 
+#[cfg(feature = "debrid")]
 #[tokio::test]
 async fn public_torbox_status_warns_without_becoming_a_liveness_gate() {
     let node = hearth();

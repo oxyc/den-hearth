@@ -2301,6 +2301,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn jobs_resolve_neutral_tmdb_season_without_client_identity_translation() {
         let fixture =
@@ -2363,6 +2364,7 @@ mod tests {
             .all(|target| { target["content"]["namespace"] == "tmdb" }));
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn jobs_resolve_exact_default_video_when_metadata_has_no_videos_array() {
         let fixture =
@@ -2392,6 +2394,7 @@ mod tests {
             .any(|(path, _)| path == "stream/series/stock:default:only"));
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn jobs_repeat_resolution_reconciles_existing_wanted_job_without_second_start() {
         let fixture =
@@ -2444,6 +2447,7 @@ mod tests {
         assert!(hearth.jobs.has_execution_for_test(&job_id));
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn jobs_resolve_empty_sources_catalogs_and_read_neutral_durable_targets() {
         let fixture =
@@ -3132,6 +3136,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn guest_addon_opens_managed_source_with_the_personal_install_config() {
         let fixture =
@@ -3201,6 +3206,7 @@ mod tests {
         assert_eq!(hearth.jobs.state_for_test(&job_id).as_deref(), Some("cancelled"));
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn recovered_guest_managed_source_claims_durable_ownership_before_retry_execution() {
         let fixture =
@@ -3272,6 +3278,7 @@ mod tests {
         assert_eq!(hearth.jobs.state_for_test(&durable_job).as_deref(), Some("cancelled"));
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn direct_addon_replacement_claims_and_settles_the_managed_durable_job() {
         let fixture =
@@ -3595,6 +3602,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "debrid")]
     #[tokio::test]
     async fn member_overlay_serves_read_and_jobs_target_resolve_with_direct_playback_scope() {
         let fixture =

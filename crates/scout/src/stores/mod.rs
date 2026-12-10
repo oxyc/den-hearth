@@ -6,11 +6,18 @@
 //! - `torbox.rs`: the TorBox store, its listing, status and cancel
 //! - `realdebrid.rs`, `premiumize.rs`: the other two stores
 //! - `pool.rs`: `StorePool`, `build_stores`
+//!
+//! Without the `debrid` feature the three stores are compiled out, and the helpers here and in `refusal.rs` that
+//! only they call are left unused.
+#![cfg_attr(not(feature = "debrid"), allow(dead_code))]
 
 pub mod pool;
+#[cfg(feature = "debrid")]
 pub mod premiumize;
+#[cfg(feature = "debrid")]
 pub mod realdebrid;
 pub mod refusal;
+#[cfg(feature = "debrid")]
 pub mod torbox;
 
 use std::fmt;
@@ -19,7 +26,9 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-pub(crate) use crate::store::{dead_link, unavailable};
+pub(crate) use crate::store::dead_link;
+#[cfg(feature = "debrid")]
+pub(crate) use crate::store::unavailable;
 pub use crate::store::{
     AccountSummary, CacheTruth, CancelOutcome, DeadLinkError, ProviderStatus, ResolveTarget, Store,
     StoreError, StoreStatus, StoreUnavailableError, ERR_CHECK_FAILED, ERR_TORRENT_GONE, ERR_WOULD_ADD,
@@ -43,6 +52,7 @@ pub const MAX_LISTING_BYTES: usize = 64 << 20;
 // Debrid stores (ported from src/stores/*). Two ops: CacheCheck (which hashes are cached?) and Resolve
 // (infohash → playable https link). Scout resolves server-side; the token never leaves the server.
 
+#[cfg(feature = "debrid")]
 impl From<torbox::TorboxAccountSummary> for AccountSummary {
     fn from(s: torbox::TorboxAccountSummary) -> AccountSummary {
         AccountSummary {

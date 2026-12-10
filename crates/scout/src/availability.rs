@@ -32,8 +32,14 @@ use crate::metrics::metrics;
 use crate::rank::RawStream;
 use crate::store::CacheTruth;
 use crate::stores::pool::{config_has_service, has_cache_truth, StorePool};
+#[cfg(feature = "debrid")]
 use crate::stores::torbox::CACHE_BATCH;
 use crate::util::{fold_json_keys, key_hash, Shape, LEAF};
+
+/// Without the debrid services no config has a store with cache truth, so `rank_availability` never reaches its
+/// batched cache check and the step only has to be valid.
+#[cfg(not(feature = "debrid"))]
+const CACHE_BATCH: usize = 1;
 
 /// The TV's verdict lifetimes, asymmetric for its reason: a title with streams keeps them, while a
 /// just-released one gains them within hours, so "none" is asked again in minutes.

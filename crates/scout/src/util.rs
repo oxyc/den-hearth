@@ -201,6 +201,7 @@ impl<T: Clone + Send + Sync + 'static> DetachedFlight<T> {
     /// Like [`Self::run`], but a new key is installed only when `admission` has a permit immediately available.
     /// An existing key is checked first and can always be joined, including while every permit is in use. `None`
     /// means this distinct key was refused; a completed or panicked admitted run is the tuple inside `Some`.
+    #[cfg(any(feature = "debrid", test))]
     pub(crate) async fn run_admitted<F, Fut>(
         &self,
         key: &str,

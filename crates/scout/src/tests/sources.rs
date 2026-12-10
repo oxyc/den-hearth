@@ -71,6 +71,7 @@ fn normalize_sources() {
 
 // Sources ride in the install config, and an unusable one is dropped rather than refusing the config, like
 // every other field there.
+#[cfg(feature = "debrid")]
 #[test]
 fn decode_config_carries_sources() {
     use crate::config::decode_config;

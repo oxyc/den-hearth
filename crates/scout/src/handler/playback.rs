@@ -399,6 +399,7 @@ impl Inner {
             ..Default::default()
         };
         let trace = crate::calltrace::new_trace();
+        #[cfg_attr(not(feature = "debrid"), allow(unused_mut))]
         let mut resp = crate::calltrace::scope(
             Some(trace.clone()),
             self.answer_play(req, config, rt.clone(), rid.clone(), start, phases),
@@ -410,6 +411,7 @@ impl Inner {
         } else if resp.status() == StatusCode::NOT_FOUND {
             crate::continuity::forget(&*self.deps.cache, config, &rt);
         }
+        #[cfg(feature = "debrid")]
         mark_debrid_health(&mut resp, config, self.deps.runtime.torbox.health.state());
         let route = if query_is(req, "probe", "1") { "probe" } else { "play" };
         crate::releaselog::observe(&rt, &rid, route, start.elapsed(), phases, &resp);
@@ -523,6 +525,7 @@ impl Inner {
 
         // TorBox known down: every read below would wait out its budget for nothing, and the client polls again in
         // seconds. After the link memo, which asks nobody and can still serve a link minted before the outage.
+        #[cfg(feature = "debrid")]
         if let Some(down) = self.debrid_down(&pool) {
             log_limited(
                 "play-debrid-down",
@@ -1050,6 +1053,7 @@ impl Inner {
         deadline: TokioInstant,
     ) -> Resp {
         let start = Instant::now();
+        #[cfg(feature = "debrid")]
         if let Some(down) = self.debrid_down(pool) {
             log_limited(
                 "probe-debrid-down",

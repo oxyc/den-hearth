@@ -6,8 +6,10 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::loglimit::log_limited;
 use crate::scrape::Doer;
+#[cfg(feature = "debrid")]
 use crate::season::TorrentFile;
 use crate::store::ResolveTarget;
+#[cfg(feature = "debrid")]
 use crate::stores::realdebrid::rd_torrent_key;
 use crate::stores::refusal::transport_kind;
 use crate::util::go_url_parse;
@@ -181,11 +183,13 @@ pub async fn verify_link(
 }
 
 /// Go `rdSizeKey` is the byte size RD listed for the file a remembered torrent serves. Same scope as the id.
+#[cfg(feature = "debrid")]
 pub(crate) fn rd_size_key(token: &str, info_hash: &str, t: &ResolveTarget) -> String {
     format!("{}:bytes", rd_torrent_key(token, info_hash, t))
 }
 
 /// Go `sizeOf`: the listed size of file `id`, when the list names one.
+#[cfg(feature = "debrid")]
 pub(crate) fn size_of(files: &[TorrentFile], id: i64) -> Option<i64> {
     files.iter().find(|f| f.index == id && f.size_bytes.is_some_and(|n| n > 0)).and_then(|f| f.size_bytes)
 }

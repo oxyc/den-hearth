@@ -7,15 +7,19 @@ publish = false
 license = "MIT"
 
 [features]
+default = ["debrid"]
+# Scout's debrid services (den-scout's `debrid`). Without it Hearth is a stock build: Scout plays only the direct
+# links household sources serve, and a config naming a debrid account is refused.
+debrid = ["den-scout/debrid"]
 # Benchmark and cross-repo e2e builds only (bench/http, den-edge's web/e2e-stack): the upstream bases come from
 # HEARTH_STUB_* (see bootstrap.rs). Never in a shipped image.
-stub-upstreams = ["den-scout/stub-upstreams", "den-remux/stub-upstreams"]
+stub-upstreams = ["debrid", "den-scout/stub-upstreams", "den-remux/stub-upstreams"]
 
 [dependencies]
 den-reel = { path = "../reel" }
 den-subtitles = { path = "../subtitles" }
 den-remux = { path = "../remux" }
-den-scout = { path = "../scout" }
+den-scout = { path = "../scout", default-features = false }
 # The body type every service answers with, the JSON builders and the metrics bearer check.
 den-http.workspace = true
 # The combined Den addon's keys, revocation and config (`den.rs`).
@@ -52,7 +56,7 @@ tikv-jemalloc-ctl = "0.7"
 
 [dev-dependencies]
 # TorBox's health put into a state, for the playback facade's tests (`tests/den_addon.rs`).
-den-scout = { path = "../scout", features = ["test-support"] }
+den-scout = { path = "../scout", default-features = false, features = ["test-support"] }
 # Config segments, and Reel's link tags, for the Den addon's tests (`tests/den_addon.rs`).
 futures-util = { workspace = true, features = ["std", "async-await"] }
 tokio = { workspace = true, features = ["test-util", "io-util"] }
