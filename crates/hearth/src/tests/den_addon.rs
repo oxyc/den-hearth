@@ -512,6 +512,70 @@ async fn a_personal_only_guest_has_no_hidden_host_fallback() {
     assert_eq!(json_of(response).await["error"], "playback_unavailable");
 }
 
+/// A guest's request through the overlay, as Edge sends it for grant `deadbeef`.
+async fn guest_operation(
+    hearth: &Arc<Hearth>,
+    personal: Option<&str>,
+    host: Value,
+    request: Value,
+) -> Response<Body> {
+    let mut body = serde_json::json!({"host": host, "request": request});
+    if let Some(personal) = personal {
+        body["personal"] = serde_json::json!(personal);
+    }
+    guest_overlay(hearth, body, "10.0.0.2", "edge-secret").await
+}
+
+/// The host's debrid account reaches a guest only through Remux: the guest's play is a Remux session whose bytes
+/// Hearth fetches from the host's Scout itself, no managed (direct TorBox) preparation runs on the host's
+/// credentials, and nothing in the answer is a play ticket a player of the guest's could open. The guest cannot
+/// list the host's streams or present one of its tickets either.
+#[tokio::test]
+async fn a_guest_plays_the_hosts_debrid_only_through_remux() {
+    let host = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch) = facade_early_answer_hearth(&host, calls.clone()).await;
+    let shared = serde_json::json!({"den": host});
+
+    let play = serde_json::json!({"method": "POST", "path": "/playback", "body": {"imdb": "tt0000081"}});
+    let (status, _, bytes) = response_bytes(guest_operation(&hearth, None, shared.clone(), play).await).await;
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value["url"].as_str().unwrap().starts_with("/remux/s/"), "not a Remux session: {text}");
+    assert!(!text.contains("/p/") && !text.contains(&host), "a ticket or the host install left: {text}");
+    assert_eq!(managed_attempts(&hearth), 0, "a direct preparation ran on the host's debrid");
+    assert!(
+        calls.plays.lock().unwrap().iter().any(|imdb| imdb == "tt0000081"),
+        "Remux never opened the release"
+    );
+
+    let list = serde_json::json!({"method": "GET", "path": "/stream/movie/tt0000081.json"});
+    let response = guest_operation(&hearth, None, shared.clone(), list).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "the host's stream list reached a guest");
+    let ticket = serde_json::json!({"method": "GET", "path": "/p/tt0000081"});
+    let response = guest_operation(&hearth, None, shared, ticket).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "a guest presented a play ticket");
+    assert_eq!(json_of(response).await["error"], "guest_overlay_refused");
+}
+
+/// A guest who brings their own debrid account plays with it as any install does: the managed (direct) preparation
+/// runs on the guest's own config, and on the host's only through Remux.
+#[tokio::test]
+async fn a_guests_own_debrid_is_prepared_directly_and_the_hosts_never_is() {
+    let hearth = trusted_offline_playback_hearth();
+    let host = plain(&config(0, &[SCOUT]));
+    let own = plain(
+        r#"{"iid":"BAECAwQFBgcICQoLDA0ODw","ep":0,"scout":{"debrid":[{"service":"torbox","token":"guest"}]}}"#,
+    );
+    // An audio track keeps a request on the managed path when one is open to it.
+    let play = serde_json::json!({"method": "POST", "path": "/playback", "body": {"imdb": "tt0111161", "audioTrack": 1}});
+    let _ = guest_operation(&hearth, None, serde_json::json!({"den": host}), play.clone()).await;
+    assert_eq!(managed_attempts(&hearth), 0, "the host's debrid was prepared for a guest");
+    let _ = guest_operation(&hearth, Some(&own), serde_json::json!({"den": host}), play).await;
+    assert_eq!(managed_attempts(&hearth), 1, "the guest's own debrid was not tried directly");
+}
+
 #[tokio::test]
 async fn playback_route_pins_its_http_contract_end_to_end() {
     let hearth = playback_hearth();

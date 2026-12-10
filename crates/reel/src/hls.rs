@@ -410,6 +410,9 @@ pub async fn handle_segment(
         if !ok {
             return refused();
         }
+    } else if !state.cfg.anonymous {
+        // Unsigned, a segment URL is anyone's to write.
+        return refused();
     }
     let lease = if direct {
         match state.media_gate.try_enter() {

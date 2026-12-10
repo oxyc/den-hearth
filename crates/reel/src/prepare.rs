@@ -79,11 +79,16 @@ pub async fn handle_prepare(
                 "intent": intent,
             }),
         };
-        let cache = crate::addon::negative_cache_control(
-            cfg.is_some(),
-            discovered.degraded,
-            discovered.all_dead_for_ms,
-        );
+        // An answer refused before any lookup (a bad id, or anonymous access off) is no fact to cache.
+        let cache = if discovered.valid {
+            crate::addon::negative_cache_control(
+                cfg.is_some(),
+                discovered.degraded,
+                discovered.all_dead_for_ms,
+            )
+        } else {
+            "no-store".to_owned()
+        };
         let mut response = httputil::timed(
             httputil::json(StatusCode::OK, &body, &[("cache-control", cache.as_str())]),
             &discovered.timing,

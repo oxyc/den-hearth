@@ -951,12 +951,14 @@ fn refusal_condition(why: &userconfig::Rejected) -> &'static str {
 /// Den addon mints only install-bound links, so there an unbound, untagged or pre-binding link is refused: those
 /// are Reel's own (its config-less `/meta` and `/prepare`, and its grace), and verify only on Reel's routes.
 fn signature_ok(state: &Arc<AppState>, terms: &userconfig::Terms, vid: &str, query: &str) -> bool {
-    let Some(secret) = state.cfg.play_secret.as_deref() else { return true };
+    // With anonymous access off only an install-bound link is served, and without a secret no link can be one.
+    let anonymous = state.cfg.anonymous;
+    let Some(secret) = state.cfg.play_secret.as_deref() else { return anonymous };
     let prev = &state.cfg.play_secrets_prev;
     let den = terms.addon.is_some();
     let Some(presented) = query_param(query, "s") else {
         // A missing tag rides the grace window: a URL issued before signing was turned on carries none.
-        if !den && in_grace(&state.cfg, (state.clock)()) {
+        if !den && anonymous && in_grace(&state.cfg, (state.clock)()) {
             note_served_in_grace(vid, "without a tag");
             return true;
         }
@@ -973,6 +975,10 @@ fn signature_ok(state: &Arc<AppState>, terms: &userconfig::Terms, vid: &str, que
             Err(_) => return false,
         },
     };
+    // The config-less routes' links, and the pre-binding tags below, name nobody.
+    if binding == sign::Binding::Unbound && !anonymous {
+        return false;
+    }
     if sign::verify_any(secret, prev, &sign::message(vid, binding), Some(&presented)) {
         return install_admitted(terms.revocation, vid, binding);
     }
@@ -1218,7 +1224,7 @@ pub fn startup_line(state: &AppState) -> String {
     let sealed = if state.config_key_invalid { "invalid" } else { on(state.config_keyring.is_some()) };
     format!(
         "den-reel {} listening on :{} — metrics={} log_requests={} sealed={} revoked={} epoch={} \
-         require_iid={} play_signing={} direct_media_max={} env_tmdb_key={} cache={} max_height={}",
+         require_iid={} play_signing={} anonymous={} direct_media_max={} env_tmdb_key={} cache={} max_height={}",
         release_version(),
         cfg.port,
         on(cfg.metrics_token.is_some()),
@@ -1228,6 +1234,7 @@ pub fn startup_line(state: &AppState) -> String {
         cfg.revocation.epoch(),
         on(cfg.revocation.requires_install_id()),
         play_signing_state(cfg, (state.clock)()),
+        on(cfg.anonymous),
         cfg.direct_media_concurrency,
         on(cfg.tmdb_key.is_some()),
         cfg.cache_dir.display(),

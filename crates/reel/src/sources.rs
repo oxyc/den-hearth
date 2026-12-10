@@ -335,6 +335,10 @@ fn checked_media(
     if media.den != terms.addon.is_some() || (media.den && media.e.is_none()) {
         return Err(CapabilityError::Refused);
     }
+    // Anonymous access off: only a signed capability minted for an install is served.
+    if !cfg.anonymous && (secret.is_none() || media.e.is_none()) {
+        return Err(CapabilityError::Refused);
+    }
     if media.x.saturating_mul(1000) <= (state.clock)() {
         return Err(CapabilityError::Expired);
     }
