@@ -308,9 +308,11 @@ async fn the_manifest_declares_only_what_the_install_configured() {
         assert_eq!(manifest["name"], "Den Hearth");
         assert_eq!(manifest["denInstallId"], IID);
         assert_eq!(manifest["behaviorHints"]["configurationRequired"], false);
-        // Trailers take tmdb ids too, and only a Reel member brings that prefix.
-        let tmdb = manifest["idPrefixes"].as_array().unwrap().contains(&serde_json::json!("tmdb:"));
-        assert_eq!(tmdb, members.contains(&REEL), "{members:?}");
+        // Every member takes tmdb ids: trailers natively, streams and subtitles mapped to the IMDb id in hearth.
+        assert_eq!(manifest["idPrefixes"], serde_json::json!(["tt", "tmdb:"]), "{members:?}");
+        for resource in manifest["resources"].as_array().unwrap() {
+            assert_eq!(resource["idPrefixes"], serde_json::json!(["tt", "tmdb:"]), "{members:?}");
+        }
         // Credits travel with the resource they belong to.
         let credits = manifest["denAttribution"].to_string();
         assert_eq!(credits.contains("OpenSubtitles"), members.contains(&SUBS), "{members:?}");

@@ -59,6 +59,28 @@ pub fn validated_install_member(state: &AppState, blob: &str) -> Option<serde_js
     member.remove("ep");
     Some(value)
 }
+/// The TMDB key a lookup for a request is asked with: the install's own when `install` names a combined Den
+/// config (its Reel member, opened on the Den addon's terms and admitted by its revocation), else the server's
+/// `TMDB_KEY`. `None` when neither exists.
+pub fn tmdb_key_for(state: &AppState, install: Option<(&den_seal::Addon, &str)>) -> Option<String> {
+    let own = install.and_then(|(addon, blob)| {
+        userconfig::Terms::of(state, Some(addon)).decode_checked(blob).ok().map(|cfg| cfg.tmdb_key)
+    });
+    own.or_else(|| state.cfg.tmdb_key.clone()).filter(|key| !key.is_empty())
+}
+
+/// A TMDB id → the title's IMDb id, asked of TMDB on Reel's client, with Reel's pause and redaction. `Ok(None)` is
+/// TMDB's answer that the title is not there or has no IMDb id; `Err` is no answer at all.
+pub async fn tmdb_imdb_id(
+    state: &AppState,
+    tmdb_key: &str,
+    tmdb_id: u32,
+    series: bool,
+) -> Result<Option<String>, ()> {
+    let ty = if series { "series" } else { "movie" };
+    state.upstream.tmdb_imdb_id(tmdb_key, tmdb_id, ty).await.map_err(|_| ())
+}
+
 pub use crate::userconfig::is_valid as is_valid_config;
 pub use crate::ytdlp::kill_live_groups;
 
