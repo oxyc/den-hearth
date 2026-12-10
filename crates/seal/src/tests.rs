@@ -304,6 +304,82 @@ fn a_derived_ring_is_another_ring_that_rotates_with_its_source() {
 }
 
 #[test]
+fn a_config_s_install_identity_is_validated_whole() {
+    assert_eq!(install_identity(None, None), Some((None, 0)));
+    assert_eq!(install_identity(Some(IID.into()), Some(3)), Some((Some(IID.into()), 3)));
+    assert_eq!(install_identity(None, Some(MAX_EPOCH)), Some((None, MAX_EPOCH)));
+    assert_eq!(install_identity(None, Some(MAX_EPOCH + 1)), None);
+    for bad in ["short", "AAECAwQFBgcICQoLDA0ODw==", ""] {
+        assert_eq!(install_identity(Some(bad.into()), Some(0)), None, "accepted {bad:?}");
+    }
+}
+
+/// A lookup over fixed pairs, answering `None` for anything else.
+fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let pairs: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+}
+
+#[test]
+fn revocation_is_read_from_the_service_s_own_variables() {
+    let said = std::cell::Cell::new(0);
+    let warn = |_: &str| said.set(said.get() + 1);
+    let get = vars(&[
+        ("REVOKED_INSTALLS", &format!(" {IID} ,, not-an-id")),
+        ("CONFIG_EPOCH", "2"),
+        ("REQUIRE_INSTALL_ID", "1"),
+    ]);
+    let revocation = Revocation::from_vars("", &get, &warn);
+    assert_eq!(
+        (revocation.revoked_count(), revocation.epoch(), revocation.requires_install_id()),
+        (1, 2, true)
+    );
+    assert_eq!(said.get(), 1, "the malformed entry is said");
+
+    // The prefix picks the variables: unprefixed ones are not this addon's.
+    let prefixed = Revocation::from_vars("HEARTH_", &get, &warn);
+    assert_eq!((prefixed.revoked_count(), prefixed.epoch(), prefixed.requires_install_id()), (0, 0, false));
+    let get = vars(&[("HEARTH_REVOKED_INSTALLS", IID), ("HEARTH_CONFIG_EPOCH", "4")]);
+    let prefixed = Revocation::from_vars("HEARTH_", &get, &warn);
+    assert_eq!((prefixed.revoked_count(), prefixed.epoch()), (1, 4));
+}
+
+#[test]
+fn require_install_id_is_on_for_anything_but_unset_empty_or_zero() {
+    let require = |v: Option<&str>| {
+        let get = |name: &str| (name == "REQUIRE_INSTALL_ID").then(|| v.map(str::to_owned)).flatten();
+        Revocation::from_vars("", get, &|_| {}).requires_install_id()
+    };
+    assert!(!require(None));
+    assert!(!require(Some("")));
+    assert!(!require(Some("0")));
+    assert!(require(Some("1")) && require(Some("true")) && require(Some("no")));
+    // Untrimmed: a lookup that does not trim (Scout's, hearth's) reads " 0" as on, one that trims (Reel's,
+    // Subtitles') hands over "0". The rule is applied to what the lookup answers.
+    assert!(require(Some(" 0")));
+    assert!(require(Some(" ")));
+}
+
+#[test]
+fn loading_a_keyring_fails_closed_and_says_why_once() {
+    let said = std::cell::RefCell::new(Vec::new());
+    let invalid = |e: &str| said.borrow_mut().push(e.to_owned());
+
+    let (kr, bad) = Keyring::load("", "", &|_| {}, invalid);
+    assert!(kr.is_none() && !bad, "unset is sealing off");
+    let (kr, bad) = Keyring::load("not-a-key", "", &|_| {}, invalid);
+    assert!(kr.is_none() && bad, "a malformed current key refuses, never seals off");
+    assert_eq!(said.borrow().len(), 1);
+    assert!(said.borrow()[0].contains("bad config key"), "{:?}", said.borrow());
+
+    // A malformed prior key goes to `warn` and does not make the ring invalid.
+    let warned = std::cell::Cell::new(0);
+    let (kr, bad) = Keyring::load(VEC_PRIV_B64, "not-a-key", &|_| warned.set(warned.get() + 1), invalid);
+    assert!(!bad && kr.is_some_and(|kr| kr.keys.len() == 1));
+    assert_eq!((warned.get(), said.borrow().len()), (1, 1));
+}
+
+#[test]
 fn an_epoch_that_is_not_an_integer_in_range_enforces_zero() {
     assert_eq!(Revocation::from_env("", None).epoch(), 0);
     assert_eq!(Revocation::from_env("", Some("two")).epoch(), 0);
