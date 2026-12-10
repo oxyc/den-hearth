@@ -107,8 +107,16 @@ pub(crate) struct RankFilters {
     pub episode: Option<[i64; 2]>,
     /// The browser the list is ranked for (X-Den-Playable); `None` for the Apple TV.
     pub client: Option<ClientPlayable>,
-    /// Drops a release whose parsed year is clearly different from this one. `None` means no year filter.
+    /// Drops a release whose parsed year is clearly different from this one and from `agreed_year`. `None` means no
+    /// year filter.
     pub expected_year: Option<i64>,
+    /// The year a film's releases agree on where it is not `expected_year` (`releases_agreed_year`). A release near
+    /// it is admitted too, and one kept only for `expected_year` sinks below it.
+    pub agreed_year: Option<i64>,
+    /// The years a series ran, first and last (`None` for the last while it still runs). An episode release whose
+    /// name gives a year outside that run is another series of the same name, a reboot, and sinks. `None` for a
+    /// movie, or when the run is unknown.
+    pub show_run: Option<(i64, Option<i64>)>,
     /// Significant tokens of the requested title, applied only to a release with no parseable year.
     pub expected_title_tokens: HashSet<String>,
     /// ISO 639-1 languages a release's audio may be in without sinking: the title's original language(s), plus
@@ -571,6 +579,64 @@ fn year_mismatch_traits(t: &ReleaseTraits, expected: i64) -> bool {
     t.has_year() && !t.year_in(expected - 1, expected + 1)
 }
 
+/// How far from a film's metadata year the year its releases name may lie and still be taken over it. Cinemeta can
+/// give a foreign film its US release year, measured two to four years after the year every release names. The
+/// mistags the year filter exists for, a remake or a sequel, lie further off.
+const YEAR_DRIFT_REACH: i64 = 5;
+
+/// The fewest releases that must name one year before it can stand in for the metadata's.
+const YEAR_AGREEMENT_MIN: usize = 3;
+
+/// What a film's release costs when its name gives a year, but not the one the other releases agree on
+/// (`RankFilters::agreed_year`): it clears everything a release naming the right year, or none, can earn.
+const WRONG_YEAR_SINK: i64 = WRONG_SHOW_SINK;
+
+/// The year a film's releases agree on, when it is not the metadata's `expected` year: one between 2 and
+/// `YEAR_DRIFT_REACH` years off, named by at least `YEAR_AGREEMENT_MIN` releases and by more than half of the
+/// releases that name a year. Only releases sharing a word with the title count, and only when the title is known.
+/// `None` when the releases do not outvote the metadata.
+pub(crate) fn releases_agreed_year(
+    streams: &[RawStream],
+    expected: i64,
+    title: &HashSet<String>,
+) -> Option<i64> {
+    if title.is_empty() {
+        return None;
+    }
+    const SPAN: usize = (2 * YEAR_DRIFT_REACH + 1) as usize;
+    let mut named = [0usize; SPAN];
+    let mut dated = 0;
+    for s in streams {
+        let t = s.traits();
+        if !t.has_year() || !title_overlap(&s.title, title) {
+            continue;
+        }
+        dated += 1;
+        for (i, n) in named.iter_mut().enumerate() {
+            let year = expected + i as i64 - YEAR_DRIFT_REACH;
+            if (year - expected).abs() > 1 && t.year_in(year, year) {
+                *n += 1;
+            }
+        }
+    }
+    // A majority, so at most one year qualifies.
+    let i = named.iter().position(|&n| n >= YEAR_AGREEMENT_MIN && 2 * n > dated)?;
+    Some(expected + i as i64 - YEAR_DRIFT_REACH)
+}
+
+/// Whether an episode release names its show with a year, and none inside the series' run (one year of slack at each
+/// end): "The Show 2019 S01E01" asked for a 1990–2000 series is its 2019 reboot's episode. Only the name before the
+/// episode marker is read, or the whole name when it has none, so a year after the marker (an air year) or in a group
+/// tag ("GRP2020") is not taken for the show's.
+fn outside_run(title: &str, (first, last): (i64, Option<i64>)) -> bool {
+    let stripped = RELEASE_PREFIX_RE.replace_all(title, "");
+    let name = SHOW_END_RE.find(&stripped).map_or(&*stripped, |end| &stripped[..end.start()]);
+    let lower = str::to_lowercase(name);
+    let years: Vec<i64> = crate::traits::year_matches(&lower).collect();
+    let hi = last.map_or(i64::MAX, |l| l + 1);
+    !years.is_empty() && !years.iter().any(|&y| (first - 1..=hi).contains(&y))
+}
+
 /// Rewrites a user's pattern, written for Go's RE2, so the regex crate reads it the way RE2 does.
 ///
 /// A `.` must match a whole codepoint, which needs the regex crate's Unicode mode, but in that mode its `\d`,
@@ -756,8 +822,11 @@ pub(crate) fn rank_order(
             drop_n(&mut debug, "excludeRegex", 1);
             continue;
         }
-        // Drop a mistagged torrent (another film's IMDb id): its release year is clearly wrong.
-        if f.expected_year.is_some_and(|y| year_mismatch_traits(t, y)) {
+        // Drop a mistagged torrent (another film's IMDb id): its release year is clearly wrong. A year the releases
+        // agree on is right too, since the metadata's can be a late US release.
+        if f.expected_year.is_some_and(|y| year_mismatch_traits(t, y))
+            && f.agreed_year.is_none_or(|y| year_mismatch_traits(t, y))
+        {
             drop_n(&mut debug, "yearMismatch", 1);
             continue;
         }
@@ -820,8 +889,13 @@ pub(crate) fn rank_order(
             score -= PREFERENCE_SINK;
         }
         score -= foreign_language_sink(t, &f);
+        // Kept for the metadata's year alone, against the year the other releases name.
+        if f.agreed_year.is_some_and(|y| year_mismatch_traits(t, y)) {
+            score -= WRONG_YEAR_SINK;
+        }
         if let Some([season, episode]) = f.episode {
             if (!f.show_tokens.is_empty() && other_show(&s.title, &f.show_tokens))
+                || f.show_run.is_some_and(|run| outside_run(&s.title, run))
                 || other_episode(&s.title, season, episode)
             {
                 score -= WRONG_SHOW_SINK;

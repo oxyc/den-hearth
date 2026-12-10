@@ -7,8 +7,8 @@ use crate::label::clean_label;
 use crate::probe::codec_from_matroska_id;
 use crate::probe_avi::codec_from_four_cc;
 use crate::rank::{
-    detect_resolution, quality_score, rank_streams, release_years, title_overlap, title_tokens,
-    year_mismatch, RankFilters, RawStream, GIB,
+    detect_resolution, quality_score, rank_streams, release_years, releases_agreed_year, title_overlap,
+    title_tokens, year_mismatch, RankFilters, RawStream, GIB,
 };
 use crate::scrape::parse_stremio_streams;
 use crate::season::{episode_patterns, matches_episode};
@@ -73,6 +73,51 @@ fn rank_drops_year_mistag() {
     for s in &out {
         assert!(!s.title.contains("2024"), "mistagged 2024 stream survived: {:?}", s.title);
     }
+}
+
+// Cinemeta can give a foreign film its US release year, two years after the year every release names, and the year
+// filter then dropped every release but the one named for the US year, which led. When the releases outvote the
+// metadata with a year a few years off, that year is admitted too, and a release kept only for the metadata's year
+// sinks below them, cached or not. The names follow a real list of that shape.
+#[test]
+fn rank_trusts_the_year_the_releases_agree_on_over_a_late_metadata_year() {
+    let hash = |c: char| crate::locator::SourceLocator::torrent(c.to_string().repeat(40), None);
+    let streams = [
+        rs("Old Film 1956 1080p.ts", |s| {
+            s.locator = hash('a');
+            s.cached = true;
+            s.cache_known = true;
+        }),
+        rs("Old.Film.1954.2160p.UHD.BluRay.x265.HEVC.FLAC-GRPA.mkv", |s| s.locator = hash('b')),
+        rs("Old Film 1954 2160p UHD Blu-ray Remux DV HDR HEVC FLAC 1 0-GRPB", |s| s.locator = hash('c')),
+        rs("Old.Film.1954.JAPANESE.1080p.BluRay.x264.AAC", |s| s.locator = hash('d')),
+        rs("Old Film (1954) (1080p BluRay x265 GRPC).mkv", |s| s.locator = hash('e')),
+    ];
+    let title = title_tokens("Old Film");
+    let rank = |streams: &[RawStream]| {
+        let filters = RankFilters {
+            expected_year: Some(1956),
+            agreed_year: releases_agreed_year(streams, 1956, &title),
+            expected_title_tokens: title.clone(),
+            result_cap: 10,
+            ..Default::default()
+        };
+        rank_streams(streams, filters).iter().map(|s| s.title.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(releases_agreed_year(&streams, 1956, &title), Some(1954));
+    let got = rank(&streams);
+    assert_eq!(got.len(), streams.len(), "every release must be listed; got {got:?}");
+    assert_eq!(
+        got.last().map(String::as_str),
+        Some(streams[0].title.as_str()),
+        "the 1956 release sinks; got {got:?}"
+    );
+
+    // Two releases do not outvote the metadata: with only them, the year filter stands.
+    let few = rank(&streams[..3]);
+    assert_eq!(few, [streams[0].title.clone()], "two 1954 releases against Cinemeta's 1956 stay dropped");
+    // Nor does a year the releases name without naming the title.
+    assert_eq!(releases_agreed_year(&streams, 1956, &title_tokens("Another Picture")), None);
 }
 
 // Why the title-token filter is NOT applied to series, pinned so nobody re-enables it on the strength of
@@ -182,6 +227,31 @@ async fn cinemeta_meta() {
     let bad = cinemeta_meta(bad_client, "x", Arc::new(MemoryCache::new(1 << 20)));
     let (_, found) = bad.lookup("movie", "tt1").await;
     assert!(!found, "cinemeta failure should return found=false");
+}
+
+// A series' run is read from Cinemeta's span: its last year when it has ended, none while it runs.
+#[tokio::test]
+async fn cinemeta_meta_reads_a_series_run() {
+    use crate::cache::MemoryCache;
+    use crate::cinemeta::cinemeta_meta;
+    use std::sync::Arc;
+
+    // Ids of their own: concurrent lookups of one key share a single flight across tests.
+    for (imdb, year, want) in [
+        ("tt9900001", "1990–2000", (1990, 2000)),
+        ("tt9900002", "2019–", (2019, 0)),
+        ("tt9900003", "2024", (2024, 0)),
+    ] {
+        let body = format!(r#"{{"meta":{{"id":"{imdb}","name":"The Show","year":"{year}"}}}}"#);
+        let client: Arc<dyn crate::scrape::Doer> =
+            Arc::new(crate::tests::mock::MockDoer(move |_r: reqwest::Request| -> Answer {
+                Ok(crate::tests::mock::resp(200, &body))
+            }));
+        let meta = cinemeta_meta(client, "https://cinemeta.example", Arc::new(MemoryCache::new(1 << 20)));
+        let (m, found) = meta.lookup("series", imdb).await;
+        assert!(found, "{year}: {m:?}");
+        assert_eq!((m.year, m.end_year), want, "{year}");
+    }
 }
 
 // Every movie list build asks Cinemeta, so an answer is remembered for a week and a failure for ten minutes;
@@ -506,6 +576,102 @@ fn rank_min_seeders_keeps_unknown() {
         out.len() == 1 && out[0].locator.info_hash() == Some("a".repeat(40).as_str()),
         "minSeeders should keep unknown-seeder streams and drop known-below-threshold: {out:?}"
     );
+}
+
+/// The release names a stream list serves, in order, for `path` when Cinemeta answers `meta` and the one indexer
+/// answers `titles` (each its own hash), the first one alone cached.
+async fn served_names(path: &str, meta: &'static str, titles: &'static [&'static str]) -> Vec<String> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use crate::cache::MemoryCache;
+    use crate::cinemeta::cinemeta_meta;
+    use crate::config::DebridService;
+    use crate::handler::new_handler;
+    use crate::tests::handler::{blob, body_str, fake_scraper, get, test_deps, FakeStore};
+
+    let hash = |i: usize| format!("{:040x}", i + 1);
+    let meta_client: Arc<dyn crate::scrape::Doer> =
+        Arc::new(crate::tests::mock::MockDoer(move |_r: reqwest::Request| -> Answer {
+            Ok(crate::tests::mock::resp(200, meta))
+        }));
+    let h = new_handler(test_deps(|d| {
+        d.meta = Some(Arc::new(cinemeta_meta(
+            meta_client,
+            "https://cinemeta.example",
+            Arc::new(MemoryCache::new(1 << 20)),
+        )));
+        d.make_scrapers = Arc::new(move |_| {
+            vec![fake_scraper("torrentio", move || {
+                Box::pin(async move {
+                    Ok(titles
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| RawStream {
+                            locator: crate::locator::SourceLocator::torrent(hash(i), None),
+                            title: (*t).into(),
+                            size_bytes: Some(2 << 30),
+                            ..Default::default()
+                        })
+                        .collect())
+                })
+            })]
+        });
+        d.make_stores = Arc::new(move |_| {
+            vec![Box::new(FakeStore {
+                svc: DebridService::TorBox,
+                check: (0..titles.len()).map(|i| (hash(i), i == 0)).collect::<HashMap<_, _>>(),
+                check_err: None,
+                resolve: Arc::new(|| Ok(String::new())),
+                status: None,
+                status_blocks: false,
+            })]
+        });
+    }));
+    let config = blob(r#"{"debrid":[{"service":"torbox","token":"tb-secret"}],"indexers":["torrentio"]}"#);
+    // Den's marker: a stock player is served only the ready releases.
+    let rr = get(&h, &format!("/{config}{path}"), &[("X-Request-Id", "rank-test")]).await;
+    assert_eq!(rr.status(), 200, "{path}");
+    let body: serde_json::Value = serde_json::from_str(&body_str(&rr)).expect("a JSON list");
+    body["streams"]
+        .as_array()
+        .expect("streams")
+        .iter()
+        .map(|s| s["behaviorHints"]["filename"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+// Both year rules through the whole stream route, Cinemeta answer included: a film Cinemeta dates by its US
+// release no longer leads with the one release named for that year, and a 1990–2000 series no longer leads with its
+// 2019 reboot's episode. In both the misnamed release is the cached one.
+#[tokio::test]
+async fn stream_list_leads_with_the_film_year_and_the_series_run_the_releases_name() {
+    const FILM: &[&str] = &[
+        "Old Film 1956 1080p.ts",
+        "Old.Film.1954.2160p.UHD.BluRay.x265.HEVC.FLAC-GRPA.mkv",
+        "Old Film 1954 2160p UHD Blu-ray Remux DV HDR HEVC FLAC 1 0-GRPB",
+        "Old Film (1954) (1080p BluRay x265 GRPC).mkv",
+    ];
+    let film = served_names(
+        "/stream/movie/tt9900020.json",
+        r#"{"meta":{"id":"tt9900020","name":"Old Film","year":"1956"}}"#,
+        FILM,
+    )
+    .await;
+    assert_eq!(film.len(), FILM.len(), "every release is listed; got {film:?}");
+    assert_eq!(film.last().map(String::as_str), Some(FILM[0]), "the 1956 release sinks; got {film:?}");
+
+    const SHOW: &[&str] = &[
+        "The Show 2019 S01E01 720p HDTV x264-GRPA",
+        "The Show (1991) - S01E01 - The Tale of the Pilot (480p DVD x265 GRPC).mkv",
+    ];
+    let show = served_names(
+        "/stream/series/tt9900021:1:1.json",
+        r#"{"meta":{"id":"tt9900021","name":"The Show?","year":"1990–2000"}}"#,
+        SHOW,
+    )
+    .await;
+    assert_eq!(show, [SHOW[1], SHOW[0]], "the series' own episode leads the reboot's");
 }
 
 #[tokio::test]

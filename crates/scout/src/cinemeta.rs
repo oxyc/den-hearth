@@ -4,9 +4,10 @@
 //! torrents a tracker mistagged with another title's id. It's a best-effort side lookup: any failure
 //! returns ok=false and the stream list is served unfiltered.
 //!
-//! A series is looked up for its title alone, and that title only SINKS a release naming another show
-//! (rank.go's otherShow, wrongShowSink) — it never drops one. Sinking is safe where dropping is not: when
-//! every release is named in romaji or the original title, they all sink together and keep their order.
+//! A series is looked up for its title and its run, and both only SINK a release naming another show
+//! (rank.go's otherShow, wrongShowSink; a year outside the run is a reboot of the same name) — they never drop
+//! one. Sinking is safe where dropping is not: when every release is named in romaji or the original title,
+//! they all sink together and keep their order.
 //!
 //! The DROP filters are movies only, for two reasons. The first is the obvious one: Cinemeta gives a series a span —
 //! "2019–2023" — of which firstYear can only take the start, and rank.go's year check allows ±1 around
@@ -60,6 +61,9 @@ pub(crate) struct CineMeta {
     pub title: String,
     #[serde(rename = "Year")]
     pub year: i64,
+    /// A series' last year, from a span like "1990–2000"; 0 when it still runs ("2019–") or is unknown.
+    #[serde(rename = "EndYear", default)]
+    pub end_year: i64,
     /// The production countries as Cinemeta lists them ("Sweden, Finland, United Kingdom, Norway"); "" when unknown.
     #[serde(rename = "Country", default)]
     pub country: String,
@@ -177,8 +181,8 @@ impl Cinemeta {
 
 /// Go `cinemetaCacheKey`: the key a lookup is cached under. The base is hashed, so the URL itself is not stored.
 pub(crate) fn cinemeta_key(base: &str, typ: &str, imdb: &str) -> String {
-    // v3: entries carry `Country`. A v2 entry would answer without it for a week.
-    format!("cinemeta:v3:{}:{typ}:{imdb}", key_hash(base.trim_end_matches('/')))
+    // v4: entries carry `EndYear` (v3 added `Country`). An older entry would answer without it for a week.
+    format!("cinemeta:v4:{}:{typ}:{imdb}", key_hash(base.trim_end_matches('/')))
 }
 
 /// The record Cinemeta answers a lookup with, as far as it is read.
@@ -220,19 +224,24 @@ async fn fetch_cinemeta(client: &dyn Doer, base: &str, typ: &str, imdb: &str) ->
     let Some(Ok(body)) = serde_json::Deserializer::from_slice(&raw).into_iter::<CinemetaBody>().next() else {
         return none;
     };
-    let mut m = CineMeta {
+    let span = year_span(&body.meta.year);
+    let (year, end_year) = if span.0 != 0 { span } else { year_span(&body.meta.release_info) };
+    let m = CineMeta {
         title: body.meta.name.trim().to_owned(),
-        year: 0,
+        year,
+        end_year,
         country: body.meta.country.trim().to_owned(),
     };
-    let year = first_year(&body.meta.year);
-    m.year = if year != 0 { year } else { first_year(&body.meta.release_info) };
     // Usable only if we learned at least one signal.
     let ok = m.year != 0 || !m.title.is_empty();
     (m, ok)
 }
 
-/// Go `firstYear` pulls the first plausible 4-digit year out of a string like "2026" or "2019–2023".
-fn first_year(s: &str) -> i64 {
-    YEAR_TOKEN.find(&str::to_lowercase(s)).and_then(|m| m.as_str().parse().ok()).unwrap_or(0)
+/// The first plausible 4-digit year in a string like "2026" or "2019–2023" (Go `firstYear`), and the last one when
+/// it names a second ("2023" there), else 0.
+fn year_span(s: &str) -> (i64, i64) {
+    let lower = str::to_lowercase(s);
+    let mut years = YEAR_TOKEN.find_iter(&lower).filter_map(|m| m.as_str().parse::<i64>().ok());
+    let first = years.next().unwrap_or(0);
+    (first, years.last().unwrap_or(0))
 }
