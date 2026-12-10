@@ -695,15 +695,19 @@ pub async fn worker(st: Arc<AppState>) {
     }
 }
 
+/// A live Remux session of `ep`: the scan looks again in `SESSION_WAIT`. Checked before anything is asked of Scout:
+/// listing and opening a release for a scan that is then put off resolved a play link and read the release's head
+/// from the debrid every `SESSION_WAIT` for as long as the episode played.
+fn in_session(st: &AppState, ep: &Episode) -> Option<Hold> {
+    let id = ep.id();
+    let runtime = st.sessions().values().find(|s| s.imdb == id).map(|s| s.info.duration)?;
+    let not_before = tokio::time::Instant::now() + SESSION_WAIT;
+    Some(Hold { playing: ep.clone(), runtime: Duration::from_secs_f64(runtime.max(0.0)), not_before })
+}
+
 /// Why `ep`, which runs `runtime` seconds, may not be read now: a viewer's play of it, or a live Remux session.
 fn playing(st: &AppState, ep: &Episode, runtime: f64) -> Option<Hold> {
-    let runtime = Duration::from_secs_f64(runtime);
-    let id = ep.id();
-    if st.sessions().values().any(|s| s.imdb == id) {
-        let not_before = tokio::time::Instant::now() + SESSION_WAIT;
-        return Some(Hold { playing: ep.clone(), runtime, not_before });
-    }
-    st.segments.play_hold(ep, runtime)
+    in_session(st, ep).or_else(|| st.segments.play_hold(ep, Duration::from_secs_f64(runtime)))
 }
 
 // ---- a scan ---------------------------------------------------------------------------------------------------
@@ -907,6 +911,9 @@ const OPEN_MAX: usize = 3;
 
 async fn fingerprint(st: &Arc<AppState>, ep: &Episode, base: &str) -> Result<(Prints, Cost), Failure> {
     let started = Instant::now();
+    if let Some(hold) = in_session(st, ep) {
+        return Err(Failure::Held(hold));
+    }
     let src = crate::scout::ScoutSource { base: base.to_string(), key: st.cfg.scout_key.clone() };
     let list = crate::scout::list(st.scout_via(), &src, &ep.id(), None, false, false, false)
         .await

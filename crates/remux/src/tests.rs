@@ -5400,6 +5400,49 @@ async fn a_scan_does_not_read_an_episode_while_it_is_played() {
     );
 }
 
+/// A scan of an episode a Remux session is playing is put off before Scout is asked anything. Listing and opening a
+/// release first resolved a play link and read the release's head from the debrid once a minute for as long as the
+/// episode played, beside the session reading the same release.
+#[tokio::test]
+async fn a_scan_held_by_a_remux_session_asks_scout_nothing() {
+    let origin = origin().await;
+    // The scan's install: a listener no one has connected to, so any request the scan makes is a connection.
+    let install = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = test_config(&origin, 2, Duration::from_secs(600), None);
+    cfg.segments_key = Some(SEGMENTS_KEY.into());
+    cfg.scout_install_url = Some(format!("http://{}/cfg", install.local_addr().unwrap()));
+    let state = state_from(cfg);
+    state.segments_ffmpeg.store(true, Relaxed);
+    let cookie = login(&state, "phone-key").await;
+    let body = format!(r#"{{"imdb":"tt0000004","season":1,"episode":2,"scout":"{origin}/cfg"}}"#);
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), &body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+
+    let asked = Arc::new(AtomicU32::new(0));
+    let counted = asked.clone();
+    tokio::spawn(async move {
+        while install.accept().await.is_ok() {
+            counted.fetch_add(1, Relaxed);
+        }
+    });
+    tokio::spawn(crate::segments::worker(state.clone()));
+    let r = scan(&state, SEGMENTS_KEY, r#"{"imdb":"tt0000004","season":1,"episode":2}"#).await;
+    assert_eq!((r.status, r.json()["status"].clone()), (StatusCode::ACCEPTED, "queued".into()));
+
+    let began = Instant::now();
+    let held = loop {
+        if let Some(held) = state.segments.held_for_test().pop() {
+            break held;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "the scan was never held");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(held.0.episode, 2);
+    assert!(held.1.runtime > Duration::ZERO, "the hold lasts the session's runtime");
+    assert_eq!(asked.load(Relaxed), 0, "Scout was asked for a scan the session holds");
+    state.end_all("test").await;
+}
+
 // ---- an expired source ------------------------------------------------------------------------------
 
 async fn failed_source_session() -> (FakeScout, Arc<AppState>, Arc<crate::session::Session>) {
