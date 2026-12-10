@@ -76,11 +76,12 @@ pub async fn tmdb_imdb_id(
     tmdb_key: &str,
     tmdb_id: u32,
     series: bool,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<String>, NoAnswer> {
     let ty = if series { "series" } else { "movie" };
-    state.upstream.tmdb_imdb_id(tmdb_key, tmdb_id, ty).await.map_err(|_| ())
+    state.upstream.tmdb_imdb_id(tmdb_key, tmdb_id, ty).await
 }
 
+pub use crate::upstream::NoAnswer;
 pub use crate::userconfig::is_valid as is_valid_config;
 pub use crate::ytdlp::kill_live_groups;
 

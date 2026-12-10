@@ -253,8 +253,9 @@ async fn tmdb_mapped(
     let ask = || {
         let reel = hearth.reel.clone()?;
         let key = den_reel::tmdb_key_for(&reel, Some((&hearth.den.reel, blob)))?;
-        Some(Box::pin(async move { den_reel::tmdb_imdb_id(&reel, &key, title.id, title.series).await })
-            as tmdb_ids::Ask)
+        Some(Box::pin(async move {
+            den_reel::tmdb_imdb_id(&reel, &key, title.id, title.series).await.map_err(drop)
+        }) as tmdb_ids::Ask)
     };
     match hearth.tmdb_ids.resolve(title, ask).await {
         tmdb_ids::Mapped::Imdb(imdb) => Ok(named.with_imdb(&imdb)),
