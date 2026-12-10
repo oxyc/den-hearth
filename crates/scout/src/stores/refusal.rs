@@ -229,7 +229,7 @@ pub(crate) fn transport_kind(err: Option<&(dyn std::error::Error + Send + Sync +
 
 /// Cuts the `for url (<url>)` clause out of a transport error's text, and the generic lead-in with it, leaving the
 /// cause (Go's `urlErr.Err.Error()`).
-fn without_url(message: &str) -> String {
+pub(crate) fn without_url(message: &str) -> String {
     let Some(start) = message.find(" for url (") else {
         return message.to_owned();
     };

@@ -44,6 +44,9 @@ hkdf.workspace = true
 # The HTTP seam (`Doer`) takes and returns reqwest's types, so a test can build a response with
 # `http::Response` and hand it over, as the Go tests do with `mockDoer`.
 reqwest = { workspace = true, default-features = false, features = ["rustls-tls", "stream"] }
+# Reads reqwest's transport causes by type (managed_hls.rs `TransportFailure`): a connection closed before its
+# response is a `hyper::Error`, and only its own methods say so. The same hyper reqwest already carries.
+hyper.workspace = true
 futures-util = { workspace = true, features = ["std", "async-await"] }
 serde = { workspace = true, features = ["derive"] }
 # The handler serves `http::Request`/`http::Response`.

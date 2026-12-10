@@ -18,10 +18,10 @@ use crate::config::{Config, DebridService};
 use crate::loglimit::log_limited;
 use crate::managed_subtitles::Sidecar;
 use crate::metrics::metrics;
-use crate::scrape::Doer;
-use crate::stores::refusal::{is_torrent_gone, refusal_is_about_the_account};
+use crate::scrape::{DoError, Doer};
+use crate::stores::refusal::{is_torrent_gone, refusal_is_about_the_account, without_url};
 use crate::stores::torbox::{TorBoxStore, TORBOX_API};
-use crate::stores::{ResolveTarget, StoreError};
+use crate::stores::{redact_token, ResolveTarget, StoreError};
 
 const CREATE_STREAM_URL: &str = "https://api.torbox.app/v1/api/stream/createstream";
 const CREATE_BODY_LIMIT: usize = 64 << 10;
@@ -334,11 +334,36 @@ impl TorBoxManagedHls {
         let audio_track = audio_track.unwrap_or(0);
         let request = create_request(token, torrent_id, file_id, subtitle, audio_track)
             .map_err(report_create_failure_without_status)?;
-        let mut response = match self.create_client.do_request(request).await {
+        let host = request.url().host_str().unwrap_or("unknown").to_owned();
+        // A GET whose only effect is a stream URL for the account's own file, with scrobbling off: the same call this
+        // adapter repeats on every Play and every subtitle switch. Sending it again after an attempt that got no
+        // response asks for nothing a viewer pressing Play again would not.
+        let sent = send_with_one_connection_retry(
+            || {
+                let attempt = request.try_clone();
+                async move {
+                    match attempt {
+                        Some(attempt) => self.create_client.do_request(attempt).await,
+                        None => Err("createstream request cannot be repeated".into()),
+                    }
+                }
+            },
+            |error: &DoError| TransportFailure::of(error.as_ref()),
+        )
+        .await;
+        if let (Ok(_), Some(first)) = (&sent.result, &sent.first_failure) {
+            report_connection_retry("createstream", &transport_detail(first.as_ref(), &host, token, 1));
+        }
+        let attempts = sent.attempts();
+        let mut response = match sent.result {
             Ok(response) => response,
-            Err(_) => {
+            Err(error) => {
                 metrics().torbox_call("createstream", false);
-                return Err(report_create_failure(ManagedHlsError::Transport, None));
+                return Err(report_create_failure_with(
+                    ManagedHlsError::Transport,
+                    None,
+                    &transport_detail(error.as_ref(), &host, token, attempts),
+                ));
             }
         };
         let status = response.status();
@@ -376,7 +401,7 @@ impl TorBoxManagedHls {
             report_create_failure(error, Some(status))
         })?;
         metrics().torbox_call("createstream", true);
-        probe_playlist(&self.probe_client, &prepared.url.0).await.map_err(report_probe_failure)?;
+        probe_playlist(&self.probe_client, &prepared.url.0).await?;
         Ok(prepared)
     }
 }
@@ -469,12 +494,22 @@ fn report_sidecar_skipped(reason: &'static str, selected: Option<i64>) {
 }
 
 fn report_create_failure(error: ManagedHlsError, status: Option<reqwest::StatusCode>) -> ManagedHlsError {
+    report_create_failure_with(error, status, "")
+}
+
+/// `report_create_failure` with `detail` (a `transport_detail`, already redacted) appended to its one line.
+fn report_create_failure_with(
+    error: ManagedHlsError,
+    status: Option<reqwest::StatusCode>,
+    detail: &str,
+) -> ManagedHlsError {
     let status = status.map_or_else(|| "none".to_owned(), |status| status.as_u16().to_string());
     let retry = error.retry_after().map_or_else(|| "none".to_owned(), |wait| wait.as_secs().to_string());
+    let detail = if detail.is_empty() { String::new() } else { format!(" {detail}") };
     log_limited(
         error.code(),
         &format!(
-            "managed HLS: TorBox createstream failed: cause={} http_status={status} retry_after_seconds={retry}",
+            "managed HLS: TorBox createstream failed: cause={} http_status={status} retry_after_seconds={retry}{detail}",
             error.code()
         ),
     );
@@ -485,9 +520,159 @@ fn report_create_failure_without_status(error: ManagedHlsError) -> ManagedHlsErr
     report_create_failure(error, None)
 }
 
-fn report_probe_failure(error: ManagedHlsError) -> ManagedHlsError {
-    log_limited(error.code(), &format!("managed HLS: TorBox playlist probe failed: cause={}", error.code()));
+/// `detail` is a `transport_detail` when the probe got no response, and None for an answer that did not count.
+fn report_probe_failure(detail: Option<&str>) -> ManagedHlsError {
+    let error = ManagedHlsError::PlaylistUnavailable;
+    let detail = detail.map_or_else(String::new, |detail| format!(" {detail}"));
+    log_limited(
+        error.code(),
+        &format!("managed HLS: TorBox playlist probe failed: cause={}{detail}", error.code()),
+    );
     error
+}
+
+/// A first attempt that got no response, followed by a second that did. Logged so a recurring server-side close
+/// stays visible after the retry has hidden it from the viewer.
+fn report_connection_retry(call: &'static str, detail: &str) {
+    log_limited(
+        &format!("torbox-connection-retry-{call}"),
+        &format!("managed HLS: TorBox {call} answered on its second attempt after: {detail}"),
+    );
+}
+
+/// How a request that got no HTTP response failed, read by type from the error's chain. reqwest says only "error
+/// sending request"; the cause underneath (a hyper or io error) is what tells a pooled keep-alive connection the
+/// server was closing apart from a host that is down or a budget that ran out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransportFailure {
+    /// No connection was made (refused, name lookup, TLS handshake), so the request never reached the server.
+    Connect,
+    /// The connection closed before a response arrived: typically a pooled keep-alive connection the server closed
+    /// as the request went down it.
+    Closed,
+    /// The connection was reset or broken before a response arrived.
+    Reset,
+    /// The connection was dropped before the request was dispatched on it.
+    Canceled,
+    /// The attempt ran out of time. Its budget is spent, so it is never sent again.
+    Timeout,
+    /// Anything else, including errors that are not reqwest's own. Never sent again.
+    Other,
+}
+
+impl TransportFailure {
+    fn of(error: &(dyn std::error::Error + 'static)) -> Self {
+        use std::io::ErrorKind;
+        let mut found = None;
+        let mut link = Some(error);
+        while let Some(cause) = link {
+            if cause.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout) {
+                return Self::Timeout;
+            }
+            if let Some(hyper) = cause.downcast_ref::<hyper::Error>() {
+                if hyper.is_timeout() {
+                    return Self::Timeout;
+                }
+                if hyper.is_incomplete_message() {
+                    found = found.or(Some(Self::Closed));
+                } else if hyper.is_canceled() {
+                    found = found.or(Some(Self::Canceled));
+                }
+            }
+            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                match io.kind() {
+                    ErrorKind::TimedOut => return Self::Timeout,
+                    ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof => found = found.or(Some(Self::Reset)),
+                    ErrorKind::ConnectionRefused => found = found.or(Some(Self::Connect)),
+                    _ => {}
+                }
+            }
+            link = cause.source();
+        }
+        found
+            .or_else(|| {
+                error.downcast_ref::<reqwest::Error>().filter(|e| e.is_connect()).map(|_| Self::Connect)
+            })
+            .unwrap_or(Self::Other)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Closed => "closed",
+            Self::Reset => "reset",
+            Self::Canceled => "canceled",
+            Self::Timeout => "timeout",
+            Self::Other => "other",
+        }
+    }
+
+    /// The connection failed and no HTTP response was received, so the attempt can be made again on a new one.
+    fn is_connection_level(self) -> bool {
+        matches!(self, Self::Connect | Self::Closed | Self::Reset | Self::Canceled)
+    }
+}
+
+/// One request's outcome after `send_with_one_connection_retry`.
+struct Sent<T, E> {
+    result: Result<T, E>,
+    /// The first attempt's error when it was sent again.
+    first_failure: Option<E>,
+}
+
+impl<T, E> Sent<T, E> {
+    fn attempts(&self) -> u8 {
+        if self.first_failure.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+/// Sends a request, and once more when the first attempt failed at the connection with no HTTP response
+/// (`TransportFailure::is_connection_level`). For idempotent GET/HEAD requests only. An HTTP status is an answer and
+/// is never retried, nor is a timeout, which has already spent the attempt's time. Whatever outer deadline the caller
+/// holds still bounds both attempts.
+async fn send_with_one_connection_retry<T, E, Attempt, Attempting>(
+    mut send: Attempt,
+    failure: impl Fn(&E) -> TransportFailure,
+) -> Sent<T, E>
+where
+    Attempt: FnMut() -> Attempting,
+    Attempting: Future<Output = Result<T, E>>,
+{
+    match send().await {
+        Err(first) if failure(&first).is_connection_level() => {
+            Sent { result: send().await, first_failure: Some(first) }
+        }
+        result => Sent { result, first_failure: None },
+    }
+}
+
+/// A transport failure for a log line: its kind, the host asked, how many attempts were made, and the error's chain
+/// with any URL cut out and `token` replaced. The host is the only part of the address kept: TorBox's API takes the
+/// account key and its CDN takes a signed query, and neither may reach a log.
+fn transport_detail(
+    error: &(dyn std::error::Error + 'static),
+    host: &str,
+    token: &str,
+    attempts: u8,
+) -> String {
+    let mut chain = Vec::new();
+    let mut link = Some(error);
+    while let Some(cause) = link {
+        chain.push(without_url(&cause.to_string()));
+        link = cause.source();
+    }
+    let chain = redact_token(&chain.join(": "), token).replace('"', "'");
+    format!(
+        "error_kind={} host={host} attempts={attempts} error=\"{chain}\"",
+        TransportFailure::of(error).word()
+    )
 }
 
 fn report_resolution_failure(reason: &'static str, error: ManagedHlsError) -> ManagedHlsError {
@@ -739,30 +924,43 @@ fn classify_failure(body: &[u8]) -> ManagedHlsError {
     }
 }
 
+/// Reads the signed playlist once to prove it is ready, and logs its own failure (one line). A GET of a read-only CDN
+/// object, so an attempt that got no response is sent once more; both attempts share the five-second deadline.
 async fn probe_playlist(client: &reqwest::Client, url: &reqwest::Url) -> Result<(), ManagedHlsError> {
-    tokio::time::timeout(PLAYLIST_PROBE_TIMEOUT, async {
-        let request = client
-            .get(url.clone())
-            .header(ACCEPT, "application/vnd.apple.mpegurl, application/x-mpegURL")
-            .build()
-            .map_err(|_| ManagedHlsError::PlaylistUnavailable)?;
-        let mut response = client.execute(request).await.map_err(|_| ManagedHlsError::PlaylistUnavailable)?;
+    let host = url.host_str().unwrap_or("unknown");
+    let probed = tokio::time::timeout(PLAYLIST_PROBE_TIMEOUT, async {
+        let sent = send_with_one_connection_retry(
+            || {
+                client
+                    .get(url.clone())
+                    .header(ACCEPT, "application/vnd.apple.mpegurl, application/x-mpegURL")
+                    .send()
+            },
+            |error: &reqwest::Error| TransportFailure::of(error),
+        )
+        .await;
+        let attempts = sent.attempts();
+        let Sent { result, first_failure } = sent;
+        if let (Ok(_), Some(first)) = (&result, first_failure) {
+            report_connection_retry("playlist", &transport_detail(&first.without_url(), host, "", 1));
+        }
+        let mut response =
+            result.map_err(|error| Some(transport_detail(&error.without_url(), host, "", attempts)))?;
         // Redirects are deliberately not followed. Only a complete, successful playlist counts as ready.
         if response.status() != reqwest::StatusCode::OK {
-            return Err(ManagedHlsError::PlaylistUnavailable);
+            return Err(None);
         }
-        let body = read_capped(&mut response, PLAYLIST_BODY_LIMIT)
-            .await
-            .map_err(|_| ManagedHlsError::PlaylistUnavailable)?;
-        let text = std::str::from_utf8(&body).map_err(|_| ManagedHlsError::PlaylistUnavailable)?;
+        let body = read_capped(&mut response, PLAYLIST_BODY_LIMIT).await.map_err(|_| None)?;
+        let text = std::str::from_utf8(&body).map_err(|_| None)?;
         let first = text.lines().next().map(str::trim_end);
         if first != Some("#EXTM3U") {
-            return Err(ManagedHlsError::PlaylistUnavailable);
+            return Err(None);
         }
         Ok(())
     })
     .await
-    .map_err(|_| ManagedHlsError::PlaylistUnavailable)?
+    .unwrap_or_else(|_| Err(Some(format!("error_kind=timeout host={host}"))));
+    probed.map_err(|detail| report_probe_failure(detail.as_deref()))
 }
 
 async fn read_capped(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, ManagedHlsError> {
@@ -1373,6 +1571,253 @@ mod tests {
             probe_playlist(&client, &serve(response).await).await,
             Err(ManagedHlsError::PlaylistUnavailable)
         );
+    }
+
+    /// What a `loopback` server does with one connection, after reading the request off it.
+    enum Conn {
+        /// Closes it without a byte of response, as a server closing a keep-alive connection does.
+        Close,
+        /// Resets it (zero linger) without a response.
+        Reset,
+        /// Holds it open, answering nothing, for longer than any test waits.
+        Hang,
+        /// Writes this response.
+        Answer(Vec<u8>),
+    }
+
+    /// A loopback HTTP server that treats its n-th connection as `plan[n]`, and the number of connections it accepted.
+    async fn loopback(plan: Vec<Conn>) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            for conn in plan {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                match conn {
+                    Conn::Close => drop(socket),
+                    Conn::Reset => {
+                        socket.set_zero_linger().unwrap();
+                        drop(socket);
+                    }
+                    Conn::Hang => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        drop(socket);
+                    }
+                    Conn::Answer(response) => {
+                        let _ = socket.write_all(&response).await;
+                    }
+                }
+            }
+        });
+        (addr, accepted)
+    }
+
+    fn http_answer(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut answer =
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                .into_bytes();
+        answer.extend_from_slice(body);
+        answer
+    }
+
+    fn playlist_url(addr: std::net::SocketAddr) -> reqwest::Url {
+        reqwest::Url::parse(&format!("http://{addr}/opaque/index.m3u8?token=cdn-secret-token")).unwrap()
+    }
+
+    /// Starts a capture with this thread's limiter emptied, so a line an earlier case wrote does not hold back the next.
+    fn fresh_capture() -> crate::loglimit::Capture {
+        crate::loglimit::with_limited_log(|logged| logged.clear());
+        crate::loglimit::Capture::start()
+    }
+
+    fn probe_client() -> reqwest::Client {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap()
+    }
+
+    // den-edge's stack e2e: the playlist probe went down a connection the server was closing, and the play failed
+    // `torbox_playlist_unavailable` though the playlist was there to read.
+    #[tokio::test]
+    async fn playlist_probe_retries_once_when_the_first_connection_closes_without_an_answer() {
+        for first in [Conn::Close, Conn::Reset] {
+            let (addr, accepted) = loopback(vec![first, Conn::Answer(http_answer("200 OK", PLAYLIST))]).await;
+            let captured = fresh_capture();
+            assert_eq!(probe_playlist(&probe_client(), &playlist_url(addr)).await, Ok(()));
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let log = captured.text();
+            assert!(log.contains("playlist answered on its second attempt after: error_kind="), "{log}");
+            assert!(log.contains("host=127.0.0.1 attempts=1"), "{log}");
+            assert!(!log.contains("cdn-secret-token"), "{log}");
+        }
+    }
+
+    #[tokio::test]
+    async fn playlist_probe_never_retries_an_http_status_or_a_timeout() {
+        let (addr, accepted) = loopback(vec![
+            Conn::Answer(http_answer("503 Service Unavailable", b"")),
+            Conn::Answer(http_answer("200 OK", PLAYLIST)),
+        ])
+        .await;
+        assert_eq!(
+            probe_playlist(&probe_client(), &playlist_url(addr)).await,
+            Err(ManagedHlsError::PlaylistUnavailable)
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "a status is an answer");
+
+        let (addr, accepted) =
+            loopback(vec![Conn::Hang, Conn::Answer(http_answer("200 OK", PLAYLIST))]).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let captured = fresh_capture();
+        assert_eq!(
+            probe_playlist(&client, &playlist_url(addr)).await,
+            Err(ManagedHlsError::PlaylistUnavailable)
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "a timeout spent its budget");
+        let log = captured.text();
+        assert!(log.contains("error_kind=timeout host=127.0.0.1 attempts=1"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn playlist_probe_failure_log_names_the_kind_and_host_never_the_signed_query() {
+        let (addr, _) = loopback(vec![Conn::Close, Conn::Close]).await;
+        let captured = fresh_capture();
+        assert_eq!(
+            probe_playlist(&probe_client(), &playlist_url(addr)).await,
+            Err(ManagedHlsError::PlaylistUnavailable)
+        );
+        let log = captured.text();
+        assert!(
+            log.contains(
+                "cause=torbox_playlist_unavailable error_kind=closed host=127.0.0.1 attempts=2 error=\""
+            ),
+            "{log}"
+        );
+        assert!(log.contains("connection closed before message completed"), "{log}");
+        for secret in ["cdn-secret-token", "token=", "opaque", "index.m3u8"] {
+            assert!(!log.contains(secret), "log leaked {secret:?}: {log}");
+        }
+    }
+
+    /// TorBox's API, served from a loopback server: the request keeps its path, query and headers, and only its origin
+    /// is moved, so the adapter's own URL and host are the ones it reports.
+    struct ToLoopback {
+        addr: std::net::SocketAddr,
+        client: crate::deps::ReqwestDoer,
+    }
+
+    #[async_trait]
+    impl Doer for ToLoopback {
+        async fn do_request(&self, mut request: reqwest::Request) -> Result<reqwest::Response, DoError> {
+            let url = request.url_mut();
+            url.set_scheme("http").unwrap();
+            url.set_host(Some("127.0.0.1")).unwrap();
+            url.set_port(Some(self.addr.port())).unwrap();
+            self.client.do_request(request).await
+        }
+    }
+
+    fn loopback_adapter(addr: std::net::SocketAddr) -> TorBoxManagedHls {
+        let doer = Arc::new(ToLoopback { addr, client: crate::deps::ReqwestDoer(reqwest::Client::new()) });
+        TorBoxManagedHls::new(doer, Arc::new(MemoryCache::new(1 << 20))).unwrap()
+    }
+
+    // den-edge's stack e2e: createstream went down a pooled connection the server was closing and failed
+    // `torbox_unreachable http_status=none`, with nothing in the log to say why.
+    #[tokio::test]
+    async fn createstream_is_sent_again_when_the_first_connection_closes_without_an_answer() {
+        for first in [Conn::Close, Conn::Reset] {
+            let not_found = http_answer("500 Internal Server Error", NOT_FOUND);
+            let (addr, accepted) = loopback(vec![first, Conn::Answer(not_found)]).await;
+            // TorBox's own answer to the second attempt (no such item) shows the request got through.
+            assert_eq!(
+                loopback_adapter(addr).create("key", 1, None, None, None).await,
+                Err(ManagedHlsError::NotFound)
+            );
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn createstream_is_not_sent_again_after_an_http_status() {
+        let (addr, accepted) = loopback(vec![
+            Conn::Answer(http_answer("503 Service Unavailable", b"{}")),
+            Conn::Answer(http_answer("500 Internal Server Error", NOT_FOUND)),
+        ])
+        .await;
+        assert_eq!(
+            loopback_adapter(addr).create("key", 1, None, None, None).await,
+            Err(ManagedHlsError::Unavailable)
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn createstream_failure_log_names_the_kind_and_host_never_the_key() {
+        let (addr, accepted) = loopback(vec![Conn::Close, Conn::Close]).await;
+        let captured = fresh_capture();
+        assert_eq!(
+            loopback_adapter(addr).create("never-log-this-key", 123456, Some(789), None, None).await,
+            Err(ManagedHlsError::Transport)
+        );
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let log = captured.text();
+        assert!(
+            log.contains(
+                "cause=torbox_unreachable http_status=none retry_after_seconds=none error_kind=closed \
+                 host=api.torbox.app attempts=2 error=\""
+            ),
+            "{log}"
+        );
+        assert!(log.contains("connection closed before message completed"), "{log}");
+        assert_eq!(log.lines().count(), 1, "one line per failure: {log}");
+        for secret in ["never-log-this-key", "123456", "789", "createstream?"] {
+            assert!(!log.contains(secret), "log leaked {secret:?}: {log}");
+        }
+    }
+
+    // An error that is only text (a wrapper that kept a message) is not read as a connection failure, so it is not
+    // sent again; its URL and any echo of the key are still cut from the line.
+    #[tokio::test]
+    async fn an_untyped_transport_error_is_logged_redacted_and_not_retried() {
+        const TOKEN: &str = "tb-super-secret-token-do-not-log";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let managed = adapter(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(format!(
+                "error sending request for url (https://api.torbox.app/v1/api/stream/createstream?token={TOKEN}): \
+                 proxy echoed Bearer {TOKEN}"
+            )
+            .into())
+        });
+        let captured = fresh_capture();
+        assert_eq!(managed.create(TOKEN, 1, None, None, None).await, Err(ManagedHlsError::Transport));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let log = captured.text();
+        assert!(
+            log.contains(
+                "error_kind=other host=api.torbox.app attempts=1 error=\"proxy echoed Bearer <token>\""
+            ),
+            "{log}"
+        );
+        assert!(!log.contains(TOKEN), "{log}");
+    }
+
+    #[test]
+    fn a_timeout_is_never_a_connection_failure() {
+        let timed_out: DoError = Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert_eq!(TransportFailure::of(timed_out.as_ref()), TransportFailure::Timeout);
+        assert!(!TransportFailure::Timeout.is_connection_level());
+        let reset: DoError = Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert_eq!(TransportFailure::of(reset.as_ref()), TransportFailure::Reset);
     }
 
     #[tokio::test]

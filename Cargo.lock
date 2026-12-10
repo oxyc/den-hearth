@@ -708,6 +708,7 @@ dependencies = [
  "hkdf",
  "http",
  "http-body-util",
+ "hyper",
  "regex",
  "reqwest",
  "serde",
