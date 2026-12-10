@@ -439,6 +439,131 @@ async fn play_ticket_a_viewers_episode_play_is_reported() {
     assert_eq!(*plays.lock().unwrap(), ["tt2309405:1:3"]);
 }
 
+/// A store that already holds every release and records whether each resolve was allowed to add.
+struct HoldingStore {
+    no_add: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::stores::Store for HoldingStore {
+    fn service(&self) -> DebridService {
+        DebridService::TorBox
+    }
+
+    async fn cache_check(
+        &self,
+        _hashes: &[String],
+    ) -> Result<HashMap<String, bool>, crate::stores::StoreError> {
+        Ok(HashMap::new())
+    }
+
+    async fn resolve(&self, t: &crate::stores::ResolveTarget) -> Result<String, crate::stores::StoreError> {
+        self.no_add.lock().unwrap().push(t.no_add);
+        Ok(format!("https://cdn.torbox/{}.mkv", t.info_hash))
+    }
+
+    fn holds_torrent(&self, _t: &crate::stores::ResolveTarget) -> Option<bool> {
+        Some(true)
+    }
+}
+
+fn episode_ticket() -> String {
+    let kr = ticket_keyring();
+    let config =
+        decode_config(Some(&kr), &sealed_config(&kr, &format!("{TICKET_CFG}}}"))).unwrap_or_default();
+    let episode = PlayTarget {
+        locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+        season: Some(1),
+        episode: Some(3),
+        imdb: "tt2309405".into(),
+        ..Default::default()
+    };
+    ticket_keys(&kr).mint(&config, &episode, SystemTime::now() + Duration::from_secs(3600))
+}
+
+fn play_recorder(runtime: &crate::runtime::ScoutRuntime) -> Arc<std::sync::Mutex<Vec<String>>> {
+    let plays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = plays.clone();
+    runtime.observe_plays(Arc::new(move |imdb: &str, season, episode| {
+        seen.lock().unwrap().push(format!("{imdb}:{season}:{episode}"))
+    }));
+    plays
+}
+
+// Stremio sends HEAD before it plays. For a release no store holds, finding GET's answer means resolving, which can
+// add it to the account, so a HEAD answers 202 without resolving. Once a GET has minted the link, a HEAD answers
+// exactly as that GET did, from the remembered link. A HEAD is never a viewer's play.
+#[tokio::test]
+async fn play_ticket_head_never_resolves_an_unheld_release() {
+    let ticket = episode_ticket();
+    let runtime = crate::runtime::ScoutRuntime::new();
+    let plays = play_recorder(&runtime);
+    let resolves = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let counter = resolves.clone();
+    let h = with_keyring(move |d| {
+        d.runtime = runtime.clone();
+        let inner = d.make_stores.clone();
+        d.make_stores = Arc::new(move |c| {
+            vec![Box::new(super::handler::CountingStore {
+                inner: inner(c).into_iter().next().expect("a store"),
+                resolved: counter.clone(),
+            }) as Box<dyn crate::stores::Store>]
+        });
+    });
+    let resolved = || resolves.load(std::sync::atomic::Ordering::SeqCst);
+    let play = format!("/p/{ticket}");
+
+    let head = method(&h, http::Method::HEAD, &play, &[]).await;
+    assert_eq!(head.status(), 202, "HEAD before any GET");
+    assert_eq!(hdr(&head, "cache-control"), "no-store");
+    assert!(hdr(&head, "location").is_empty() && head.body().is_empty(), "HEAD 202 carries nothing");
+    assert_eq!(resolved(), 0, "HEAD resolved a release no store holds");
+    assert!(plays.lock().unwrap().is_empty(), "HEAD reported a play");
+
+    let got = get(&h, &play, &[]).await;
+    assert_eq!(got.status(), 302, "GET");
+    assert_eq!(resolved(), 1, "GET resolves once");
+
+    let head = method(&h, http::Method::HEAD, &play, &[]).await;
+    assert_eq!(head.status(), 302, "HEAD after GET");
+    for name in ["location", "cache-control", "content-length"] {
+        assert_eq!(hdr(&head, name), hdr(&got, name), "HEAD {name}");
+    }
+    assert_eq!(resolved(), 1, "HEAD resolved again");
+    assert_eq!(*plays.lock().unwrap(), ["tt2309405:1:3"], "only the GET is a play");
+}
+
+// A release a store already holds is resolved by a HEAD read-only (NoAdd), and the GET that follows is served the
+// link the HEAD minted rather than resolving again.
+#[tokio::test]
+async fn play_ticket_head_resolves_a_held_release_read_only_once() {
+    let ticket = episode_ticket();
+    let runtime = crate::runtime::ScoutRuntime::new();
+    let plays = play_recorder(&runtime);
+    let no_add = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = no_add.clone();
+    let h = with_keyring(move |d| {
+        d.runtime = runtime.clone();
+        d.make_stores = Arc::new(move |_| {
+            vec![Box::new(HoldingStore { no_add: recorded.clone() }) as Box<dyn crate::stores::Store>]
+        });
+    });
+    let play = format!("/p/{ticket}");
+
+    let head = method(&h, http::Method::HEAD, &play, &[]).await;
+    assert_eq!(head.status(), 302, "HEAD on a held release");
+    let location = hdr(&head, "location");
+    assert_eq!(location, format!("https://cdn.torbox/{}.mkv", "a".repeat(40)));
+    assert_eq!(*no_add.lock().unwrap(), [true], "HEAD resolved without NoAdd");
+    assert!(plays.lock().unwrap().is_empty(), "HEAD reported a play");
+
+    let got = get(&h, &play, &[]).await;
+    assert_eq!(got.status(), 302, "GET");
+    assert_eq!(hdr(&got, "location"), location, "GET location");
+    assert_eq!(*no_add.lock().unwrap(), [true], "GET resolved again instead of serving HEAD's link");
+    assert_eq!(*plays.lock().unwrap(), ["tt2309405:1:3"], "only the GET is a play");
+}
+
 // With a key set, every play URL in a list is a ticket, carries neither the config nor the token, and plays.
 #[tokio::test]
 async fn play_ticket_a_stream_list_names_tickets_that_play() {
@@ -465,7 +590,8 @@ async fn play_ticket_a_stream_list_names_tickets_that_play() {
         rr.status()
     );
     let head = method(&h, http::Method::HEAD, &play, &[]).await;
-    assert_eq!(head.status(), 405, "HEAD /p/<ticket>: {}, want 405", head.status());
+    assert_eq!(head.status(), 302, "HEAD /p/<ticket>: {}, want 302", head.status());
+    assert_eq!(hdr(&head, "location"), location, "HEAD /p/<ticket> location");
 }
 
 // Without CONFIG_KEY nothing changes: the list names the legacy route and /p/ does not exist.
