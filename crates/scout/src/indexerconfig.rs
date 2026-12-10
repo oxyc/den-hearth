@@ -1,20 +1,20 @@
 //! Port of `internal/scout/indexerconfig.go`.
 //!
-//! Minting the per-install config segment that comet and mediafusion require.
+//! Minting the per-install config segment some Stremio stream addons require.
 //!
-//! Both serve streams only from `/{config}/stream/...`, where the config is produced by their own
-//! /configure page. Asked bare they do not fail usefully — comet answers 403 and mediafusion answers 200
-//! with an empty list, a dead indexer wearing a healthy status — so scout skips an indexer it cannot
-//! address, and the install was left querying exactly ONE source. Every resilience rule in this package
-//! (the answered-quorum, the shed-request retry, dropping dead indexers) then reduces to "torrentio said
-//! so".
+//! Such an addon serves streams only from `/{config}/stream/...`, where the config is produced by its own
+//! /configure page. Asked bare it does not fail usefully — a 403, or a 200 with an empty list, a dead
+//! indexer wearing a healthy status — so scout skips an indexer it cannot address, and an install can be
+//! left querying exactly ONE source. Every resilience rule in this package (the answered-quorum, the
+//! shed-request retry, dropping dead indexers) then reduces to "that one said so".
 //!
 //! Scout is already given the debrid account on every request, so it can build those configs itself
-//! rather than asking the operator to paste two URLs. **This sends the debrid token to the indexer**,
-//! which is a real change in who holds it: it goes from "our homelab and the debrid" to "and the two
-//! indexer hosts too". That is why it is opt-in via MINT_INDEXER_CONFIGS, and why an explicit
-//! COMET_URL / MEDIAFUSION_URL always wins — an operator who has pasted a token-free config
-//! keeps it.
+//! rather than asking the operator to paste a URL per indexer. It knows two segment shapes (`MINT_SHAPES`),
+//! named for the addons that use them; the operator names the instance (`<NAME>_MINT_URL`), and an indexer
+//! whose name is not one of the shapes is never minted for. **This sends the debrid token to the indexer**,
+//! which is a real change in who holds it: it goes from "our homelab and the debrid" to "and the indexer
+//! hosts too". That is why it is opt-in via MINT_INDEXER_CONFIGS, and why an explicit `<NAME>_URL` always
+//! wins — an operator who has pasted a token-free config keeps it.
 //!
 //! The indexers are asked to SEARCH, not to resolve: scout takes infohashes from them and does its own
 //! debrid work, so a minted config should never cause an add against the account. That is an assumption
@@ -36,7 +36,7 @@ use tokio::sync::OnceCell;
 use crate::config::{Config, DebridAccount, DebridService, Indexer};
 use crate::loglimit::log_limited;
 use crate::rank::RawStream;
-use crate::scrape::{DoError, Doer, ScrapeQuery, Scraper, UnaskableError, INDEXER_URLS, SCRAPE_USER_AGENT};
+use crate::scrape::{DoError, Doer, ScrapeQuery, Scraper, UnaskableError, SCRAPE_USER_AGENT};
 use crate::util::key_hash;
 
 /// Go `mintedTTL`: how long a minted config is reused. Long enough that minting is rare, short enough that a
@@ -221,14 +221,18 @@ pub(crate) fn primary_debrid(cfg: Option<&Config>) -> Option<DebridAccount> {
     cfg?.debrid.first().cloned()
 }
 
-/// Go `defaultIndexerURLs`: the public base URL of an indexer, or "" for one that has none.
-fn default_indexer_url(id: &str) -> &'static str {
-    INDEXER_URLS.iter().find(|(name, _)| *name == id).map_or("", |&(_, url)| url)
+/// The config-segment shapes scout can mint, by the indexer name an operator gives that addon: `comet` is a
+/// base64 JSON object built locally, `mediafusion` an opaque string the addon encrypts on a POST.
+pub(crate) const MINT_SHAPES: [&str; 2] = ["comet", "mediafusion"];
+
+/// Whether scout can mint a config segment for an indexer of this name.
+pub(crate) fn can_mint(id: &Indexer) -> bool {
+    MINT_SHAPES.contains(&id.0.as_str())
 }
 
-/// Go `mintCometURL`: the Comet config built locally from the account, carrying its debrid token. Comet's
+/// Go `mintCometURL`: the config built locally from the account under `base`, carrying its debrid token. The
 /// config is base64 of a plain JSON object; no round trip to the service is needed.
-pub(crate) fn mint_comet_url(account: &DebridAccount) -> String {
+pub(crate) fn mint_comet_url(base: &str, account: &DebridAccount) -> String {
     let service =
         if account.service == DebridService::RealDebrid { "realdebrid" } else { account.service.as_str() };
     let body = serde_json::json!({
@@ -245,12 +249,16 @@ pub(crate) fn mint_comet_url(account: &DebridAccount) -> String {
         "options": {},
     });
     let encoded = base64::engine::general_purpose::STANDARD.encode(body.to_string());
-    format!("{}/{encoded}", default_indexer_url("comet"))
+    format!("{base}/{encoded}")
 }
 
-/// Go `mintMediaFusionURL`: MediaFusion encrypts its config server-side: POST the settings, get an opaque
+/// Go `mintMediaFusionURL`: this shape is encrypted server-side: POST the settings to `base`, get an opaque
 /// string back. "" on a refusal or an unreachable host.
-pub(crate) async fn mint_media_fusion_url(account: &DebridAccount, client: Option<&dyn Doer>) -> String {
+pub(crate) async fn mint_media_fusion_url(
+    base: &str,
+    account: &DebridAccount,
+    client: Option<&dyn Doer>,
+) -> String {
     let Some(client) = client else { return String::new() };
     let body = serde_json::json!({
         "streaming_provider": {
@@ -262,7 +270,6 @@ pub(crate) async fn mint_media_fusion_url(account: &DebridAccount, client: Optio
         "max_size": "inf",
         "torrent_sorting_priority": [],
     });
-    let base = default_indexer_url("mediafusion");
     let Ok(target) = reqwest::Url::parse(&format!("{base}/encrypt-user-data")) else {
         return String::new();
     };
@@ -355,6 +362,7 @@ fn is_transient_failure(indexer: &Indexer, url: &str) -> bool {
 /// when a URL was returned.
 pub(crate) async fn indexer_base_with_config(
     indexer: &Indexer,
+    mint_base: &str,
     cfg: &Config,
     client: Option<&dyn Doer>,
 ) -> (String, bool) {
@@ -381,8 +389,8 @@ pub(crate) async fn indexer_base_with_config(
     let url = MINT_FLIGHT
         .run(&key, async {
             match indexer.0.as_str() {
-                "comet" => mint_comet_url(&acct),
-                "mediafusion" => mint_media_fusion_url(&acct, client).await,
+                "comet" => mint_comet_url(mint_base, &acct),
+                "mediafusion" => mint_media_fusion_url(mint_base, &acct, client).await,
                 _ => String::new(),
             }
         })

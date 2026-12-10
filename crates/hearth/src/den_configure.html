@@ -173,13 +173,6 @@
         <input id="token" type="password" autocomplete="off" placeholder="Paste your debrid API key" aria-describedby="testResult"></div>
         <button id="test" type="button">Test token</button></div>
       <p class="note" id="testResult" role="status" aria-live="polite"></p>
-      <p class="kicker" id="indexersLabel">Public torrent indexers <span class="optional">Optional · none selected</span></p>
-      <div role="group" aria-labelledby="indexersLabel" aria-describedby="indexersHint">
-        <label class="chk"><input type="checkbox" name="indexer" value="torrentio"> Torrentio</label>
-        <label class="chk"><input type="checkbox" name="indexer" value="comet"> Comet</label>
-        <label class="chk"><input type="checkbox" name="indexer" value="mediafusion"> MediaFusion</label>
-      </div>
-      <p class="hint" id="indexersHint">Searched beside your addons, with your debrid account. Only the ones ticked here are ever asked.</p>
       </div>
     </details>
     </div>
@@ -361,6 +354,12 @@ function denFetch(url, options) {
 // --- Streams (Scout) -------------------------------------------------------------------------------------
 var MAX_SOURCES = 3, MAX_SOURCE_URL = 2048;
 var readAddonRecords = [];
+// The operator's suggested addons (Scout's DEFAULT_SOURCES), put in the addon box for a form that opens empty.
+var DEFAULT_SOURCES = /*__DEN_DEFAULT_SOURCES__*/ [];
+// The `indexers` a scout member carries. Which indexers exist is the operator's, so the page offers none: a new
+// member names none (an empty list asks none), and a reopened one is written back with exactly what it carried,
+// an absent field included, which leaves it on the operator's defaults.
+var carriedIndexers = [];
 
 function mintAddonAuthority() {
   var bytes = new Uint8Array(16);
@@ -441,18 +440,17 @@ function collectScout(err) {
   var token = $("token").value.trim();
   var parsed = parseSources();
   if (parsed.error) { err.textContent = parsed.error; revealAndFocus("sources"); return null; }
-  var indexers = checkedVals("indexer");
-  if (!token) {
-    if (indexers.length) { err.textContent = "Torrent indexers need a debrid account."; revealAndFocus("token"); return null; }
-    return undefined;
-  }
-  if (!parsed.sources.length && !indexers.length) {
-    err.textContent = "A debrid account needs something to search: add an addon link or pick an indexer.";
+  var indexers = carriedIndexers === undefined ? undefined : carriedIndexers.slice();
+  if (!token) return undefined;
+  // An absent `indexers` asks the operator's defaults, so only a member that names none and has no addon has
+  // nothing to search.
+  if (!parsed.sources.length && indexers && !indexers.length) {
+    err.textContent = "A debrid account needs something to search: add an addon link.";
     revealAndFocus("sources");
     return null;
   }
-  // The indexers are always written, an empty list included: a member that names none asks none. Defaults means
-  // the member carries no filters, so the link follows the server's defaults as they change.
+  // `indexers` is written as carried (JSON leaves out an undefined one). Defaults means the member carries no
+  // filters, so the link follows the server's defaults as they change.
   var config = { debrid: [{ service: $("service").value, token: token }], indexers: indexers };
   if (parsed.sources.length) config.sources = parsed.sources;
   if (!$("useDefaults").checked) {
@@ -493,8 +491,7 @@ function fillScout(s) {
     if (s.debrid[0].token) $("token").value = s.debrid[0].token;
   }
   if (s.sources && s.sources.length) $("sources").value = s.sources.join("\n");
-  // Only what the link itself names is ticked: nothing is picked on the household's behalf.
-  setChecks("indexer", s.indexers || []);
+  carriedIndexers = Array.isArray(s.indexers) ? s.indexers.slice() : undefined;
   $("debridOptions").open = !!(s.debrid && s.debrid[0]);
   var pinned = !!s.filters || typeof s.cachedOnly === "boolean" || s.resultCap != null;
   $("useDefaults").checked = !pinned;
@@ -647,7 +644,7 @@ function fillForm(s) {
 
 function updateSummary() {
   var states = [
-    { id: "streamSummary", stateId: "streamState", ready: !!($("token").value.trim() || $("sources").value.trim()), partial: checkedVals("indexer").length > 0 || !$("useDefaults").checked,
+    { id: "streamSummary", stateId: "streamState", ready: !!($("token").value.trim() || $("sources").value.trim()), partial: !$("useDefaults").checked,
       label: $("token").value.trim() ? $("service").options[$("service").selectedIndex].text : "Your addons" },
     { id: "subsSummary", stateId: "subsState", ready: !!$("osKey").value.trim(), partial: !!($("osToken").value.trim() || $("apiKey").value.trim()), label: $("apiKey").value.trim() ? "On + translation" : "On" },
     { id: "reelSummary", stateId: "reelState", ready: !!$("tmdbKey").value.trim(), partial: !!$("kinocheckKey").value.trim(), label: "On" }
@@ -892,6 +889,9 @@ function updateSummary() {
   if (saved) {
     $("rememberSettings").checked = true;
     try { fillForm(saved); } catch (e) {}
+  } else if (DEN_GUEST === null && DEFAULT_SOURCES.length) {
+    // A suggestion only: it is the household's to keep or clear, and a guest's empty form means "use shared".
+    $("sources").value = DEFAULT_SOURCES.join("\n");
   }
   syncDefaults();
   updateSummary();

@@ -313,7 +313,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use crate::config::{decode_config, Config};
+use crate::config::{decode_config, Config, Indexer, IndexerSet};
 use crate::play::{decode_play_token, encode_play_token, PlayTarget};
 use crate::seal::{parse_seal_keyring, SealKeyring};
 use crate::ticket::{TicketError, TicketKeys};
@@ -425,10 +425,32 @@ pub(super) fn decoded_config_json(c: Option<Config>) -> Value {
     }
 }
 
+/// The indexers the vectors were recorded under, now given by the operator: three with an address, `torz` with
+/// none, and the two defaults a config naming none was given. A link from then opens to the same indexers when the
+/// environment provides them.
+pub(super) fn recorded_indexers() -> IndexerSet {
+    let id = |s: &str| Indexer(s.to_owned());
+    IndexerSet {
+        names: vec![id("torrentio"), id("comet"), id("mediafusion")],
+        urls: ["torrentio", "comet", "mediafusion"]
+            .into_iter()
+            .map(|n| (id(n), format!("https://{n}.indexer.example")))
+            .collect(),
+        defaults: vec![id("torrentio"), id("mediafusion")],
+        unconfigured: vec!["torz".to_owned()],
+        ..Default::default()
+    }
+}
+
+/// `decode_config` then `IndexerSet::resolve` against `recorded_indexers`, as `open_config` does.
+pub(super) fn open_recorded(kr: Option<&SealKeyring>, blob: &str) -> Option<Config> {
+    decode_config(kr, blob).map(|c| recorded_indexers().resolve(c))
+}
+
 fn check_configs(kind: &str, kr: Option<&SealKeyring>) -> usize {
     let vs = vectors(kind);
     for v in &vs {
-        let got = decoded_config_json(decode_config(kr, &v.value));
+        let got = decoded_config_json(open_recorded(kr, &v.value));
         assert_eq!(got, v.expect, "config vector {}/{}", v.kind, v.name);
     }
     vs.len()

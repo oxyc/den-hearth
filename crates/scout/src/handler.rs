@@ -1796,7 +1796,8 @@ impl Inner {
     }
 
     /// openConfig is decodeConfig plus admitInstall: every route that takes a config segment opens it here, so a
-    /// revoked install is refused exactly as an undecodable config is.
+    /// revoked install is refused exactly as an undecodable config is. The config is then read against the
+    /// operator's indexers (`IndexerSet::resolve`), so every route sees the same indexers and sources.
     ///
     /// A warm stream-list hit opens nothing (handleStream), so for a few minutes after a revocation the install
     /// can still read a list it had cached. Every play URL in that list is refused.
@@ -1806,7 +1807,7 @@ impl Inner {
             blob,
             self.deps.config_slice,
         )?;
-        self.admit_install(&config).then_some(config)
+        self.admit_install(&config).then(|| self.deps.indexers.resolve(config))
     }
 
     /// admitInstall applies REVOKED_INSTALLS and CONFIG_EPOCH to a config, whether it came from a config segment

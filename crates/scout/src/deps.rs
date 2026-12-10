@@ -2,7 +2,6 @@
 //! redirect policy every debrid-facing client carries, and `BuildDeps`. The handler, metrics and the startup
 //! line all read `Settings`.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,17 +12,18 @@ use den_upstream::ClientProfile;
 use crate::addbudget::{ADD_BUDGET_LIMIT, DEFAULT_PLAY_RESERVE};
 use crate::cache::Cache;
 use crate::cinemeta::{cinemeta_meta, Cinemeta, CINEMETA_BASE};
-use crate::config::{Config, Indexer, ALL_INDEXERS, DISABLED_INDEXERS, LEGACY_DEFAULT_INDEXERS};
+use crate::config::{is_indexer_name, Config, Indexer, IndexerSet};
 use crate::coverage::parse_time;
 use crate::decisionlog::{quote_go, set_log_identity};
 use crate::handler::{go_duration, DEFAULT_LIST_TTL, DEFAULT_TIMEOUT};
-use crate::indexerconfig::enable_indexer_config_minting;
+use crate::indexerconfig::{can_mint, enable_indexer_config_minting};
 use crate::loglimit::emit;
 use crate::managed_hls::{ManagedHlsResolver, TorBoxManagedHls};
 use crate::manifest::manifest_version;
 use crate::runtime::{shared_runtime, ScoutRuntime};
 use crate::scrape::{make_scrapers, new_source_doer, DoError, Doer, Scraper};
 use crate::seal::{parse_seal_keyring, SealKeyring};
+use crate::sources::{normalize_source, MAX_SOURCES};
 use crate::stores::pool::build_stores;
 use crate::stores::Store;
 use crate::ticket::DEFAULT_PLAY_TICKET_TTL;
@@ -37,7 +37,8 @@ pub struct Settings {
     pub scrape_timeout: Duration,
     pub list_ttl: Duration,
     pub public_url: String,
-    pub indexer_urls: HashMap<Indexer, String>,
+    /// INDEXERS, DEFAULT_INDEXERS, DEFAULT_SOURCES and each named indexer's `<NAME>_URL` / `<NAME>_MINT_URL`.
+    pub indexers: IndexerSet,
     /// Byte budget for the in-memory cache.
     pub cache_bytes: usize,
     /// Byte budget for the durable cache.
@@ -52,7 +53,7 @@ pub struct Settings {
     pub config_keys_prev: String,
     /// Bearer token for /metrics. Empty means the route 404s.
     pub metrics_token: String,
-    /// MINT_INDEXER_CONFIGS: send the debrid token to comet and mediafusion to mint their config segments.
+    /// MINT_INDEXER_CONFIGS: send the debrid token to an indexer with a `<NAME>_MINT_URL` to mint its config segment.
     pub mint_indexer_configs: bool,
     pub log_requests: bool,
     /// LOG_IDENTITY: off unless explicitly `1`/`true`/`on`/`yes`. A short-lived diagnostic that adds the IMDb id,
@@ -71,32 +72,24 @@ pub struct Settings {
 }
 
 /// Go `StartupSummary`: the one line an operator reads to confirm what this process is running with. Nothing
-/// secret goes in it: an indexer URL override can carry an encrypted config segment, so overrides are named
-/// by indexer, never by address, and keys and tokens appear only as on or off.
+/// secret goes in it: an indexer URL can carry an encrypted config segment and an addon link an account, so
+/// indexers are named, never addressed, default sources are counted, and keys and tokens appear only as on or off.
 pub fn startup_summary(s: &Settings, persistent: bool) -> String {
-    let names = |ids: &[&str]| -> String {
-        if ids.is_empty() {
+    let names = |ids: &mut dyn Iterator<Item = &str>| -> String {
+        let joined = ids.collect::<Vec<_>>().join(",");
+        if joined.is_empty() {
             "none".to_owned()
         } else {
-            ids.join(",")
+            joined
         }
     };
     let on_off = |b: bool| if b { "on" } else { "off" };
-    let overridden: Vec<&str> = ALL_INDEXERS
-        .iter()
-        .copied()
-        .filter(|id| s.indexer_urls.get(&Indexer((*id).to_owned())).is_some_and(|u| !u.is_empty()))
-        .collect();
-    let disabled: Vec<&str> = ALL_INDEXERS
-        .iter()
-        .copied()
-        .filter(|id| DISABLED_INDEXERS.iter().any(|(name, _)| name == id))
-        .collect();
+    let ix = &s.indexers;
     // The fleet's one startup shape: `den-<addon> <version> listening on :<port> — <shared k=v> <own k=v>`.
     format!(
         "den-scout {} listening on :{} — metrics={} log_requests={} log_identity={} sealed={} revoked={} epoch={} \
-         require_iid={} remux={} indexers={} overrides={} disabled={} minting={} play_reserve={} cache={} \
-         cache_persistent={}",
+         require_iid={} remux={} indexers={} default_indexers={} unconfigured={} default_sources={} minting={} \
+         play_reserve={} cache={} cache_persistent={}",
         manifest_version(),
         s.port,
         on_off(!s.metrics_token.is_empty()),
@@ -111,9 +104,10 @@ pub fn startup_summary(s: &Settings, persistent: bool) -> String {
         s.revocation.epoch(),
         on_off(s.revocation.requires_install_id()),
         on_off(!s.remux_key.is_empty()),
-        names(&LEGACY_DEFAULT_INDEXERS),
-        names(&overridden),
-        names(&disabled),
+        names(&mut ix.names.iter().map(|i| i.0.as_str())),
+        names(&mut ix.defaults.iter().map(|i| i.0.as_str())),
+        names(&mut ix.unconfigured.iter().map(String::as_str)),
+        ix.default_sources.len(),
         on_off(s.mint_indexer_configs),
         s.play_reserve_adds,
         s.cache_dir,
@@ -123,16 +117,8 @@ pub fn startup_summary(s: &Settings, persistent: bool) -> String {
 
 /// Go `SettingsFromEnv`. `get` returns "" for an unset variable, as Go's `os.Getenv` does.
 pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
-    let mut urls = HashMap::new();
-    for id in ALL_INDEXERS {
-        // The link an indexer's own configure page hands out is its manifest; the streams live beside it, so
-        // `…/manifest.json/stream/…` would 404 on every scrape.
-        let raw = get(&format!("{}_URL", id.to_ascii_uppercase()));
-        let v = raw.strip_suffix("/manifest.json").unwrap_or(&raw);
-        if !v.is_empty() {
-            urls.insert(Indexer(id.to_owned()), v.to_owned());
-        }
-    }
+    let mint_indexer_configs =
+        get("MINT_INDEXER_CONFIGS").eq_ignore_ascii_case("true") || get("MINT_INDEXER_CONFIGS") == "1";
     let flag = |name: &str| {
         let v = get(name);
         !v.is_empty() && v != "0"
@@ -142,7 +128,7 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
         scrape_timeout: dur_env(&get("SCRAPE_TIMEOUT_SECS"), DEFAULT_TIMEOUT),
         list_ttl: dur_env(&get("LIST_TTL_SECS"), DEFAULT_LIST_TTL),
         public_url: get("PUBLIC_BASE_URL"),
-        indexer_urls: urls,
+        indexers: indexer_set_from_env(&get, mint_indexer_configs),
         cache_bytes: int_env(&get("MEMORY_CACHE_BYTES"), 48 << 20), // 48 MiB
         disk_cache_bytes: int_env(&get("DISK_CACHE_BYTES"), 256 << 20), // 256 MiB
         cache_dir: or_default(
@@ -153,8 +139,7 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
         config_key: get("CONFIG_KEY"),
         config_keys_prev: get("CONFIG_KEYS_PREV"),
         metrics_token: get("METRICS_TOKEN"),
-        mint_indexer_configs: get("MINT_INDEXER_CONFIGS").eq_ignore_ascii_case("true")
-            || get("MINT_INDEXER_CONFIGS") == "1",
+        mint_indexer_configs,
         log_requests: flag("LOG_REQUESTS"),
         log_identity: opt_in_env(&get("LOG_IDENTITY")),
         revocation: Revocation::parse(&get("REVOKED_INSTALLS"), Some(&get("CONFIG_EPOCH")), &emit)
@@ -165,6 +150,76 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
         legacy_play_until: parse_legacy_play_until(&get("LEGACY_PLAY_UNTIL"), !get("CONFIG_KEY").is_empty()),
         play_reserve_adds: parse_play_reserve(&get("PLAY_RESERVE_ADDS")),
     }
+}
+
+/// The operator's indexers. `INDEXERS` and `DEFAULT_INDEXERS` list names (comma- or space-separated, any case);
+/// each is asked at its `<NAME>_URL`, or, with minting on and a segment shape scout knows, minted against its
+/// `<NAME>_MINT_URL`. A listed name with neither is never asked and is named in the startup line. `DEFAULT_SOURCES`
+/// lists addon links, read as a config's own `sources` are.
+fn indexer_set_from_env(get: &impl Fn(&str) -> String, minting: bool) -> IndexerSet {
+    let list = |v: String| -> Vec<String> {
+        v.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let listed = list(get("INDEXERS"));
+    let defaults = list(get("DEFAULT_INDEXERS"));
+    let mut set = IndexerSet::default();
+    let mut seen = Vec::new();
+    for raw in listed.iter().chain(&defaults) {
+        let name = raw.to_ascii_lowercase();
+        if !is_indexer_name(&name) {
+            // Not echoed: a pasted address in the wrong variable would put a config segment in the log.
+            set.unconfigured.push("<invalid name>".to_owned());
+            continue;
+        }
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name.clone());
+        let id = Indexer(name.clone());
+        let upper = name.to_ascii_uppercase();
+        // The link an indexer's own configure page hands out is its manifest; the streams live beside it, so
+        // `…/manifest.json/stream/…` would 404 on every scrape.
+        let raw_url = get(&format!("{upper}_URL"));
+        let url =
+            raw_url.trim().strip_suffix("/manifest.json").unwrap_or(raw_url.trim()).trim_end_matches('/');
+        let mint = get(&format!("{upper}_MINT_URL"));
+        let mint = mint.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            set.urls.insert(id.clone(), url.to_owned());
+        } else if minting && can_mint(&id) && !mint.is_empty() {
+            set.mint_urls.insert(id.clone(), mint.to_owned());
+        } else {
+            set.unconfigured.push(name);
+            continue;
+        }
+        set.names.push(id);
+    }
+    set.defaults = defaults.iter().map(|d| Indexer(d.to_ascii_lowercase())).filter(|id| set.serves(id)).fold(
+        Vec::new(),
+        |mut out, id| {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+            out
+        },
+    );
+    for (n, raw) in list(get("DEFAULT_SOURCES")).iter().enumerate() {
+        match normalize_source(raw) {
+            Some(base) if !set.default_sources.contains(&base) && set.default_sources.len() < MAX_SOURCES => {
+                set.default_sources.push(base)
+            }
+            Some(_) => {}
+            // Not echoed: an addon link can carry that addon's account settings.
+            None => emit(&format!(
+                "DEFAULT_SOURCES entry {} is not an https addon link to a public host — skipped",
+                n + 1
+            )),
+        }
+    }
+    set
 }
 
 /// Go `parsePlayReserve`. Zero is a real value (no reserve), so unlike `int_env` it is kept; anything that does not
@@ -356,6 +411,8 @@ pub struct Deps {
     pub public_url: String,
     pub make_scrapers: ScraperFactory,
     pub make_stores: StoreFactory,
+    /// The operator's indexers and default sources, which every opened config is read against (`open_config`).
+    pub indexers: Arc<IndexerSet>,
     /// Internal managed-HLS resolver. It is not reachable from Scout's HTTP routes; Hearth calls the Den
     /// handler's title-level API while its rollout switch is enabled.
     pub managed_hls: Option<Arc<dyn ManagedHlsResolver>>,
@@ -466,7 +523,9 @@ fn build_deps_with(
     }
     // Go's ProbeClient is that same client, so a probe, a link check and a token validation honour the pause too.
     let source_doer = new_source_doer();
-    let indexer_urls = settings.indexer_urls.clone();
+    let indexers = Arc::new(settings.indexers.clone());
+    runtime.metrics().register_indexers(&indexers.names);
+    let scraper_indexers = Arc::clone(&indexers);
     let scraper_doer = doer.clone();
     let (store_doer, store_cache) = (doer.clone(), cache.clone());
     let managed_hls = TorBoxManagedHls::new(doer.clone(), cache.clone())
@@ -483,9 +542,10 @@ fn build_deps_with(
         list_ttl: settings.list_ttl,
         public_url: settings.public_url.clone(),
         make_scrapers: Arc::new(move |c| {
-            make_scrapers(c, scraper_doer.clone(), source_doer.clone(), &indexer_urls)
+            make_scrapers(c, scraper_doer.clone(), source_doer.clone(), &scraper_indexers)
         }),
         make_stores: Arc::new(move |c| build_stores(c, store_doer.clone(), Some(store_cache.clone()))),
+        indexers,
         managed_hls,
         seal_keyring: seal_keyring.map(Arc::new),
         config_key_invalid,

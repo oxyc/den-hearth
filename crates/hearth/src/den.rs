@@ -188,9 +188,21 @@ pub struct Den {
     /// Public bodies whose bytes cannot change during this process. Their ETags and serialization are paid once.
     manifest: den_http::StaticBody,
     config_key: Option<den_http::StaticBody>,
+    /// The configure page with the operator's default sources in it; `None` is the page with none.
+    page: Option<ConfigurePage>,
 }
 
 impl Den {
+    /// Offers `sources` (Scout's DEFAULT_SOURCES, already normalised) in the configure page's addon box.
+    pub fn with_default_sources(mut self, sources: &[String]) -> Den {
+        self.page = (!sources.is_empty()).then(|| ConfigurePage::build(sources));
+        self
+    }
+
+    fn page(&self) -> &ConfigurePage {
+        self.page.as_ref().unwrap_or_else(|| configure_page())
+    }
+
     pub fn new(
         keyring: Option<Keyring>,
         key_invalid: bool,
@@ -216,6 +228,7 @@ impl Den {
                     &json!({"key": keyring.current_pub_base64(), "epoch": revocation.epoch()}),
                 )
             }),
+            page: None,
         }
     }
 
@@ -318,7 +331,7 @@ impl Den {
     fn read(&self, route: Route, headers: &HeaderMap) -> Response<Body> {
         let terms = &self.scout;
         match route {
-            Route::Configure => configure_page().response(headers),
+            Route::Configure => self.page().response(headers),
             Route::Manifest => self.manifest.response("application/json", STATIC_CACHE, &[]),
             Route::ConfigKey => {
                 if terms.key_invalid {
@@ -361,7 +374,7 @@ impl Den {
                     return key_invalid();
                 }
                 match self.open(&config) {
-                    Ok(_) => configure_page().response_cached(headers, INSTALLED_CACHE),
+                    Ok(_) => self.page().response_cached(headers, INSTALLED_CACHE),
                     Err(why) => bad_config(&why),
                 }
             }
@@ -690,21 +703,38 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
     gzip.or(wildcard).is_some_and(|quality| quality > 0.0)
 }
 
-fn configure_page() -> &'static ConfigurePage {
-    static PAGE: LazyLock<ConfigurePage> = LazyLock::new(|| {
+/// The expression in `den_configure.html` the operator's default sources replace, as a JSON array.
+const DEFAULT_SOURCES_MARKER: &str = "/*__DEN_DEFAULT_SOURCES__*/ []";
+
+impl ConfigurePage {
+    fn build(default_sources: &[String]) -> ConfigurePage {
         let template = include_str!("den_configure.html");
         assert_eq!(
             template.matches(GUEST_CONTEXT_MARKER).count(),
             1,
             "the guest bridge marker must occur exactly once"
         );
+        assert_eq!(
+            template.matches(DEFAULT_SOURCES_MARKER).count(),
+            1,
+            "the default sources marker is unique"
+        );
         let bundle = format!("<script>\n{SEAL_JS}</script>");
-        let identity = den_http::StaticBody::new(template.replace(SEAL_MARKER, &bundle));
+        // Inside a <script>: `<` is escaped so an address can never close the element.
+        let sources = serde_json::to_string(default_sources)
+            .expect("a list of strings serialises")
+            .replace('<', "\\u003c");
+        let page = template.replace(SEAL_MARKER, &bundle).replacen(DEFAULT_SOURCES_MARKER, &sources, 1);
+        let identity = den_http::StaticBody::new(page);
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(identity.bytes()).expect("writing gzip output to memory cannot fail");
         let gzip = den_http::StaticBody::new(encoder.finish().expect("finishing gzip output cannot fail"));
         ConfigurePage { identity, gzip }
-    });
+    }
+}
+
+fn configure_page() -> &'static ConfigurePage {
+    static PAGE: LazyLock<ConfigurePage> = LazyLock::new(|| ConfigurePage::build(&[]));
     &PAGE
 }
 
@@ -934,25 +964,97 @@ mod tests {
     }
 
     /// Sources are the household's own: the addon links come first, the debrid account is an optional section
-    /// after them, and no third-party indexer is ticked until the household ticks it.
+    /// after them, and the page names no indexer: which exist is the operator's.
     #[test]
     fn the_page_picks_no_source_for_the_household() {
         let page = include_str!("den_configure.html");
         let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("missing: {needle}"));
         assert!(at("<textarea id=\"sources\"") < at("<details class=\"tune\" id=\"debridOptions\">"));
-        assert!(at("id=\"debridOptions\"") < at("name=\"indexer\""));
-        let indexer_inputs: Vec<&str> =
-            page.split("<input").filter(|tag| tag.contains("name=\"indexer\"")).collect();
-        assert!(!indexer_inputs.is_empty());
-        for tag in indexer_inputs {
-            let tag = &tag[..tag.find('>').unwrap()];
-            assert!(!tag.contains("checked"), "an indexer is pre-ticked: {tag}");
+        assert!(page.contains("a debrid account lets torrent sources play"));
+        assert!(!page.contains("name=\"indexer\""), "the page offers indexers");
+        let lower = page.to_ascii_lowercase();
+        for name in ["torrentio", "comet", "mediafusion"] {
+            assert!(!lower.contains(name), "the page names {name}");
         }
-        assert!(
-            page.contains("setChecks(\"indexer\", s.indexers || [])"),
-            "a reopened link ticks only its own"
+    }
+
+    /// What the page's own script does, run in node against a minimal DOM (`tests/configure_page.js`).
+    fn run_page(page: &ConfigurePage, scenario: serde_json::Value) -> serde_json::Value {
+        use std::io::Write as _;
+        let harness = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/configure_page.js");
+        let mut child = std::process::Command::new("node")
+            .arg(harness)
+            .arg(scenario.to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .expect("these tests run the configure page's script in node, which must be on PATH");
+        child.stdin.take().unwrap().write_all(page.identity.bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "the page's script failed for {scenario}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// A reopened member is written back with the `indexers` it carried, an absent field staying absent (the
+    /// operator's defaults), though the page offers none to pick; a new one names none.
+    #[test]
+    fn the_page_writes_back_the_indexers_a_member_carried() {
+        let page = configure_page();
+        let account = json!([{"service": "torbox", "token": "t"}]);
+        for scout in [
+            json!({"debrid": account, "indexers": ["torrentio", "comet"]}),
+            json!({"debrid": account, "indexers": [], "sources": ["https://addon.example/x"]}),
+            json!({"debrid": account}),
+        ] {
+            // An absent field with no addon is still a member that searches: the operator's defaults.
+            let got = run_page(page, json!({"saved": {"scout": scout}}));
+            assert_eq!(got["scout"], scout, "{got}");
+        }
+        let got = run_page(page, json!({"token": "t", "sources": "https://addon.example/x/manifest.json"}));
+        assert_eq!(
+            got["scout"],
+            json!({"debrid": account, "indexers": [], "sources": ["https://addon.example/x"]}),
+            "a new member names no indexer"
         );
-        assert!(!page.contains("ALL_INDEXERS"));
+        let got = run_page(page, json!({"token": "t"}));
+        assert_eq!(
+            (got["scout"].clone(), got["error"].as_str()),
+            (Value::Null, Some("A debrid account needs something to search: add an addon link."))
+        );
+    }
+
+    /// The operator's default sources fill the addon box of a form that opens empty, and nothing else: not a
+    /// remembered form, and not a guest's, whose empty form means the shared settings.
+    #[test]
+    fn the_page_offers_the_operators_default_sources_to_an_empty_form() {
+        let sources = ["https://one.example/a".to_owned(), "https://two.example/</script>".to_owned()];
+        let page = ConfigurePage::build(&sources);
+        let html = std::str::from_utf8(page.identity.bytes()).unwrap();
+        assert!(!html.contains(DEFAULT_SOURCES_MARKER) && !html.contains("two.example/</script>"));
+        assert_eq!(run_page(&page, json!({}))["sources"], sources.join("\n"));
+        let remembered =
+            json!({"saved": {"scout": {"debrid": [{"service": "torbox", "token": "t"}], "indexers": []}}});
+        assert_eq!(run_page(&page, remembered)["sources"], "");
+        assert_eq!(run_page(configure_page(), json!({}))["sources"], "", "no default sources, no suggestion");
+
+        let guest = ConfigurePage::build(&sources);
+        let html = std::str::from_utf8(guest.identity.bytes()).unwrap().replacen(
+            GUEST_CONTEXT_MARKER,
+            r#"{"v":2,"base":"/den/~x","saveUrl":"/den/~x/config"}"#,
+            1,
+        );
+        let guest = ConfigurePage { identity: den_http::StaticBody::new(html), gzip: guest.gzip };
+        assert_eq!(run_page(&guest, json!({}))["sources"], "", "a guest's form is not filled in");
+
+        let den = Den::new(None, false, Default::default(), None, "none").with_default_sources(&sources);
+        let served = den.answer(Route::Configure, &Method::GET, &HeaderMap::new());
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(
+            served.headers()["content-length"].to_str().unwrap().parse::<usize>().unwrap(),
+            page.identity.bytes().len(),
+            "the Den addon serves the page with its default sources"
+        );
     }
 
     #[test]

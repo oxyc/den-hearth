@@ -145,12 +145,13 @@ fn a_config_with_sources_and_no_debrid_is_valid() {
 }
 
 // Indexers are the household's choice. A config that lists them, an empty list included, asks exactly those; only a
-// link built before that, which carries no `indexers` field at all, keeps the two it always asked, and the token is
+// link built before that, which carries no `indexers` field at all, asks the operator's defaults, and the token is
 // never minted into a config for an indexer it only defaulted to.
 #[test]
 fn a_config_asks_only_the_indexers_it_chose() {
-    use crate::config::{Indexer, LEGACY_DEFAULT_INDEXERS};
+    use crate::config::Indexer;
     use crate::scrape::mint_allowed;
+    use crate::tests::handler::test_indexers;
 
     let indexers = |c: &Config| c.indexers.iter().map(|i| i.0.clone()).collect::<Vec<_>>();
     let account = r#""debrid":[{"service":"torbox","token":"t"}]"#;
@@ -165,7 +166,13 @@ fn a_config_asks_only_the_indexers_it_chose() {
     assert!(!chosen.indexers_defaulted && mint_allowed(true, &chosen), "a named indexer may be minted for");
 
     let legacy = decode_config(None, &blob(&format!("{{{account}}}"))).expect("a pre-change link decodes");
-    assert_eq!(indexers(&legacy), LEGACY_DEFAULT_INDEXERS, "a link with no indexers field keeps working");
+    assert!(legacy.indexers.is_empty() && legacy.indexers_defaulted, "the defaults are the operator's");
+    let legacy = test_indexers().resolve(legacy);
+    assert_eq!(
+        indexers(&legacy),
+        ["torrentio", "mediafusion"],
+        "a link with no indexers field keeps working"
+    );
     assert!(legacy.indexers_defaulted);
     assert!(
         !mint_allowed(true, &legacy),

@@ -236,6 +236,8 @@ impl Node {
         let torbox = Upstream::spawn(torbox()).await;
         let cinemeta = Upstream::spawn(Arc::new(|_: &str| (StatusCode::NOT_FOUND, String::new()))).await;
         let env = |key: &str| match key {
+            // The install below names no indexer, so it asks the operator's defaults.
+            "DEFAULT_INDEXERS" => "torrentio,mediafusion".into(),
             "TORRENTIO_URL" => torrentio.base.clone(),
             "MEDIAFUSION_URL" => mediafusion.base.clone(),
             "CINEMETA_URL" => cinemeta.base.clone(),

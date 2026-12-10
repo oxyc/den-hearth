@@ -93,6 +93,7 @@ fn node(upstream: &str, server_key: Option<&str>) -> Arc<Hearth> {
 fn node_with_edge(upstream: &str, server_key: Option<&str>, edge: Option<String>) -> Arc<Hearth> {
     let settings = || {
         let mut s = den_scout::deps::settings_from_env(|name| match name {
+            "INDEXERS" => "torrentio".to_owned(),
             "TORRENTIO_URL" | "CINEMETA_URL" => upstream.to_owned(),
             _ => String::new(),
         });

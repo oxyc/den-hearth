@@ -198,9 +198,8 @@ async fn source_client_refuses_a_non_public_address() {
 // what it does: its id, the host that labels it, and which client it was asked through.
 #[tokio::test]
 async fn make_scrapers_asks_household_sources_through_the_guarded_client() {
-    use crate::config::{Config, Indexer};
+    use crate::config::{Config, Indexer, IndexerSet};
     use crate::scrape::{make_scrapers, Doer, SourceScraper};
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     let asked: Arc<Mutex<Vec<(&'static str, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -217,7 +216,11 @@ async fn make_scrapers_asks_household_sources_through_the_guarded_client() {
         sources: vec!["https://mf.example/cfg".into()],
         ..Default::default()
     };
-    let got = make_scrapers(&cfg, plain, Arc::clone(&guarded), &HashMap::new());
+    let indexers = IndexerSet {
+        urls: [(Indexer("torrentio".into()), "https://torrentio.example".to_owned())].into(),
+        ..Default::default()
+    };
+    let got = make_scrapers(&cfg, plain, Arc::clone(&guarded), &indexers);
     assert_eq!(got.len(), 2, "scrapers = {}", got.len());
     let q = crate::scrape::ScrapeQuery { kind: "movie".into(), imdb: "tt1".into(), ..Default::default() };
     assert!(

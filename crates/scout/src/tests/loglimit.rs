@@ -72,7 +72,11 @@ async fn health_flip_is_logged_once_each_way() {
 #[test]
 fn startup_summary() {
     let env = [
+        ("INDEXERS", "torrentio, mediafusion ghost"),
+        ("DEFAULT_INDEXERS", "torrentio,mediafusion"),
+        ("TORRENTIO_URL", "https://a.example"),
         ("MEDIAFUSION_URL", "https://mf.self/SECRET-CONFIG"),
+        ("DEFAULT_SOURCES", "https://addon.example/SECRET-SOURCE/manifest.json"),
         ("CONFIG_KEY", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
         ("METRICS_TOKEN", "metrics-secret"),
         ("CACHE_DIR", "/cache"),
@@ -85,8 +89,10 @@ fn startup_summary() {
     for want in [
         first.as_str(),
         "indexers=torrentio,mediafusion",
-        "overrides=mediafusion",
-        "disabled=torz",
+        "default_indexers=torrentio,mediafusion",
+        // Listed with no address: never asked, and said here once rather than on every request.
+        "unconfigured=ghost",
+        "default_sources=1",
         "minting=off",
         "cache=/cache cache_persistent=on",
         "sealed=on",
@@ -95,8 +101,14 @@ fn startup_summary() {
     ] {
         assert!(line.contains(want), "startup line lacks {want:?}: {line}");
     }
-    for leak in ["SECRET-CONFIG", "mf.self", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "metrics-secret"]
-    {
+    for leak in [
+        "SECRET-CONFIG",
+        "mf.self",
+        "a.example",
+        "SECRET-SOURCE",
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        "metrics-secret",
+    ] {
         assert!(!line.contains(leak), "startup line carries {leak:?}: {line}");
     }
     let unwritable = startup_line(&s, false);
