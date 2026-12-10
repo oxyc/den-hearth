@@ -527,15 +527,11 @@ async fn download_once(cfg: &Config, vid: &str, tmp: &Path) -> Result<Format, Pl
         // the first overflow to the waiter so a runaway printer is killed immediately rather than
         // being allowed to spend the remainder of the 240-second download timeout.
         let (oversize_tx, mut oversize_rx) = tokio::sync::mpsc::channel(2);
-        let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+        let stderr_pipe = child.stderr.take().expect("stderr piped");
         let stderr_tx = oversize_tx.clone();
-        let mut drain = tokio::spawn(async move {
-            capture_tail(&mut stderr_pipe, "stderr", CHILD_OUTPUT_MAX_BYTES, stderr_tx).await
-        });
-        let mut stdout_pipe = child.stdout.take().expect("stdout piped");
-        let mut drain_stdout = tokio::spawn(async move {
-            capture_tail(&mut stdout_pipe, "stdout", CHILD_OUTPUT_MAX_BYTES, oversize_tx).await
-        });
+        let mut drain = pipe_drain(Some(stderr_pipe), "stderr", CHILD_OUTPUT_MAX_BYTES, stderr_tx);
+        let stdout_pipe = child.stdout.take().expect("stdout piped");
+        let mut drain_stdout = pipe_drain(Some(stdout_pipe), "stdout", CHILD_OUTPUT_MAX_BYTES, oversize_tx);
         let (status, overflow_seen) = tokio::select! {
             status = child.wait() => (status.map_err(PlayError::spawn)?, None),
             stream = oversize_rx.recv() => {
@@ -552,7 +548,7 @@ async fn download_once(cfg: &Config, vid: &str, tmp: &Path) -> Result<Format, Pl
         let stderr = if forced {
             finish_after_kill(&mut drain).await
         } else {
-            match tokio::time::timeout(STDERR_DRAIN_GRACE, &mut drain).await {
+            match tokio::time::timeout(STDERR_DRAIN_GRACE, &mut drain.task).await {
                 Ok(r) => r.unwrap_or_default(),
                 Err(_) => {
                     eprintln!("yt-dlp {vid}: stderr still held after exit; killing the group");
@@ -564,7 +560,7 @@ async fn download_once(cfg: &Config, vid: &str, tmp: &Path) -> Result<Format, Pl
         let stdout = if forced {
             finish_after_kill(&mut drain_stdout).await
         } else {
-            match tokio::time::timeout(STDERR_DRAIN_GRACE, &mut drain_stdout).await {
+            match tokio::time::timeout(STDERR_DRAIN_GRACE, &mut drain_stdout.task).await {
                 Ok(r) => r.unwrap_or_default(),
                 Err(_) => {
                     group_for_work.kill();
@@ -622,18 +618,27 @@ struct TailCapture {
 /// Drain a child pipe to EOF while retaining at most [`CHILD_OUTPUT_MAX_BYTES`] of its suffix.
 /// The suffix is the useful part for diagnostics (yt-dlp writes its final ERROR last), while an
 /// in-limit stdout remains complete and can still be parsed for the selected format.
+///
+/// `stop` ends the drain early with what it has read so far. A drain whose EOF is late (a loaded
+/// box tearing the killed group down slowly, or an escaped process still holding the pipe) is
+/// stopped rather than aborted, because aborting the task discards the tail it already holds.
 async fn capture_tail<R: AsyncRead + Unpin>(
     reader: &mut R,
     stream: &'static str,
     max_bytes: usize,
     oversize: tokio::sync::mpsc::Sender<&'static str>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> TailCapture {
     let mut captured = TailCapture { tail: Vec::with_capacity(max_bytes), overflow: false };
     let mut chunk = [0u8; 8192];
     loop {
-        let read = match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
+        let read = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            read = reader.read(&mut chunk) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            },
         };
         if !captured.overflow && captured.tail.len().saturating_add(read) > max_bytes {
             captured.overflow = true;
@@ -737,29 +742,37 @@ impl From<std::io::Error> for BoundedOutputError {
     }
 }
 
+/// A spawned [`capture_tail`] and the signal that stops it. Dropping it stops the drain too.
+struct PipeDrain {
+    task: tokio::task::JoinHandle<TailCapture>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
 fn pipe_drain(
     mut pipe: Option<impl AsyncRead + Unpin + Send + 'static>,
     stream: &'static str,
     max_bytes: usize,
     oversize: tokio::sync::mpsc::Sender<&'static str>,
-) -> tokio::task::JoinHandle<TailCapture> {
-    tokio::spawn(async move {
+) -> PipeDrain {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
         match pipe.as_mut() {
-            Some(pipe) => capture_tail(pipe, stream, max_bytes, oversize).await,
+            Some(pipe) => capture_tail(pipe, stream, max_bytes, oversize, stopped).await,
             None => TailCapture::default(),
         }
-    })
+    });
+    PipeDrain { task, stop: Some(stop) }
 }
 
-async fn finish_after_kill(drain: &mut tokio::task::JoinHandle<TailCapture>) -> TailCapture {
-    match tokio::time::timeout(POST_KILL_DRAIN_GRACE, &mut *drain).await {
-        Ok(result) => result.unwrap_or_default(),
-        Err(_) => {
-            drain.abort();
-            let _ = drain.await;
-            TailCapture::default()
-        }
+/// Wait a bounded time for EOF, then stop the drain and keep whatever it had already captured.
+async fn finish_after_kill(drain: &mut PipeDrain) -> TailCapture {
+    if let Ok(result) = tokio::time::timeout(POST_KILL_DRAIN_GRACE, &mut drain.task).await {
+        return result.unwrap_or_default();
     }
+    if let Some(stop) = drain.stop.take() {
+        let _ = stop.send(());
+    }
+    (&mut drain.task).await.unwrap_or_default()
 }
 
 /// Run `cmd` in its own process group, concurrently draining both pipes with explicit byte ceilings.

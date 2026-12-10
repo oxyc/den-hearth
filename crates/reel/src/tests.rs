@@ -6578,7 +6578,12 @@ async fn a_daemonized_pipe_holder_cannot_pin_grouped_output_after_kill() {
     let pid: u32 = std::fs::read_to_string(&escaped_pid).unwrap().trim().parse().unwrap();
     assert!(pid_is_alive(pid), "the supposed escaped holder never survived its old group");
     let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-    assert!(matches!(result, Err(crate::ytdlp::BoundedOutputError::TooLarge { .. })));
+    match result {
+        Err(crate::ytdlp::BoundedOutputError::TooLarge { tail, .. }) => {
+            assert_eq!(tail.len(), limit, "the drain cut off at the grace dropped its captured tail");
+        }
+        other => panic!("wrong output result: {other:?}"),
+    }
     assert!(started.elapsed() < Duration::from_secs(3), "escaped pipe holder pinned the drain");
 }
 
@@ -6731,6 +6736,41 @@ async fn an_oversized_unterminated_ytdlp_stderr_is_bounded_with_a_tail() {
         .expect_err("oversized stderr was accepted");
 
     assert_eq!(err.reason, "extraction_failed", "{err:?}");
+    assert!(err.detail.contains("stderr exceeded"), "{err:?}");
+    assert!(err.detail.contains("TAIL-MARKER"), "the bounded diagnostic tail was lost: {err:?}");
+}
+
+/// After an overflow kill the stderr drain waits only a short grace for EOF. When EOF is late (a
+/// daemonised descendant still holds the pipe, or a loaded box tears the killed group down slowly)
+/// the drain is cut off, and the tail it had already captured must survive that.
+#[tokio::test]
+async fn an_oversized_stderr_keeps_its_tail_when_eof_never_arrives() {
+    let dir = temp_dir();
+    let fake = dir.join("ytdlp-huge-stderr-escaped-holder");
+    let escaped_pid = dir.join("escaped.pid");
+    let before_marker = crate::ytdlp::CHILD_OUTPUT_MAX_BYTES - 32;
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\npython3 -c 'import os,time; os.setsid(); time.sleep(30)' &\necho $! > '{}'\nsleep 0.2\n\
+             (head -c {before_marker} /dev/zero | tr '\\000' x; printf 'TAIL-MARKER'; head -c 64 /dev/zero | tr '\\000' y) >&2\nsleep 30\n",
+            escaped_pid.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = test_cfg(dir.clone());
+    cfg.ytdlp = fake.to_string_lossy().into_owned();
+    let started = std::time::Instant::now();
+    let result = crate::ytdlp::download_to(&cfg, "abcdefghij1", &dir.join("o.mp4")).await;
+    let pid: u32 = std::fs::read_to_string(&escaped_pid).unwrap().trim().parse().unwrap();
+    assert!(pid_is_alive(pid), "the supposed escaped holder never survived its old group");
+    let _ = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+
+    let err = result.expect_err("oversized stderr was accepted");
+    assert!(started.elapsed() < Duration::from_secs(5), "escaped pipe holder pinned the drain");
     assert!(err.detail.contains("stderr exceeded"), "{err:?}");
     assert!(err.detail.contains("TAIL-MARKER"), "the bounded diagnostic tail was lost: {err:?}");
 }
