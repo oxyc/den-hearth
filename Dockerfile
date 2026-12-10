@@ -56,9 +56,8 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# JS runtime for yt-dlp. Recent yt-dlp REQUIRES one to solve YouTube's signature/nsig challenge —
-# without it extraction is deprecated, formats go missing, and playback fails intermittently. deno
-# is the one yt-dlp enables by default.
+# JS runtime for yt-dlp. Recent yt-dlp requires one to run the player JavaScript it extracts formats
+# from; deno is the one yt-dlp enables by default.
 ARG DENO_VERSION=2.9.8
 # Checksummed like yt-dlp below: this binary executes YouTube's JS in our container, so it is the
 # last thing that should arrive unverified.
@@ -285,6 +284,8 @@ COPY --from=alass /alass/bin/alass-cli /usr/local/bin/alass
 COPY --from=ffmpeg-general /opt/ffmpeg-general/bin/ffmpeg /opt/ffmpeg-general/bin/ffprobe /usr/local/bin/
 COPY --from=ffmpeg /opt/ffmpeg/bin/ffmpeg /usr/local/bin/ffmpeg-remux
 COPY --from=build /src/target/release/den-hearth /usr/local/bin/den-hearth
+# Licence texts and the written source offer for the GPL/LGPL programs above (ffmpeg, alass, GPAC).
+COPY THIRD-PARTY-NOTICES /usr/share/doc/den-hearth/THIRD-PARTY-NOTICES
 
 # The release, last: everything above is keyed on content, so this only changes the image configuration.
 # All three services report DEN_VERSION (startup line, manifests, /metrics).

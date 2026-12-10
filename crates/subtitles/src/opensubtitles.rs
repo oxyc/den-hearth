@@ -1,7 +1,8 @@
 //! OpenSubtitles REST client (api.opensubtitles.com). The API-consumer key is the user's own BYOK key
 //! (`UserConfig::opensubtitles_key`, entered at /den/configure and carried — sealed — in the install URL);
 //! no OpenSubtitles credential lives in the addon environment. We cache the fetched SRT under our own
-//! stable URL so a given file resolves fast and dodges the per-IP anonymous download cap.
+//! stable URL, so the same file always resolves to the same address and a repeat resolve is served from the
+//! cache without another OpenSubtitles request.
 //!
 //! The one thing that makes subtitles well-synced is passing the file's `moviehash`: OpenSubtitles
 //! flags results authored against that exact encode with `moviehash_match`, and those are correct by

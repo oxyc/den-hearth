@@ -3,8 +3,8 @@
 A self-hosted **Stremio subtitles addon** for [Den](https://github.com/oxyc/den), in one small Rust
 binary + the subtitle-sync toolchain. It does three things the public OpenSubtitles addon can't:
 
-1. **Fetch** — OpenSubtitles, **hash-matched** and served from our own cache (dodges the per-IP
-   download quota).
+1. **Fetch** — OpenSubtitles, **hash-matched** and served from our own cache under a stable
+   URL.
 2. **Translate** — **BYOK** AI translation (default `gpt-4o-mini`) through a harness that survives a
    full film without losing cue↔timing sync.
 3. **Sync** — an auto-sync ladder (hash → reference-align → `alass` audio VAD) so subtitles line up.
