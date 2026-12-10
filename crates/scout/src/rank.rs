@@ -742,6 +742,8 @@ pub(crate) fn rank_order(
     // The sort key of each survivor, (score, seeders, input index): the index makes every key distinct, so an
     // unstable sort orders them exactly as a stable one would.
     let mut out: Vec<(i64, i64, usize)> = Vec::new();
+    // Direct links whose name gives no evidence they are this title, ordered after everything in `out`.
+    let mut demoted: Vec<(i64, i64, usize)> = Vec::new();
     for (i, s) in streams.iter().enumerate() {
         let t = s.traits();
         let junk = t.junk_class();
@@ -769,15 +771,14 @@ pub(crate) fn rank_order(
             continue;
         }
         // A direct link has no info hash to say what it is, and is ready by definition, so its name is the only
-        // evidence it is this title. One that shares no word with the known title (an indexer's "debrid unavailable"
-        // notice served as a stream) is not a release of it, whatever year it names.
-        if s.locator.direct().is_some() {
+        // evidence it is this title. One that shares no word with the known title may be an indexer's "debrid
+        // unavailable" notice served as a stream, or a real source that names the title in another language or not
+        // at all. It is kept, so a viewer can still choose it, but never leads: it sorts after every other release.
+        // `directTitleMismatch` counts these demotions.
+        let unnamed_direct = s.locator.direct().is_some() && {
             let known = if f.show_tokens.is_empty() { &f.expected_title_tokens } else { &f.show_tokens };
-            if !known.is_empty() && !title_overlap(&s.title, known) {
-                drop_n(&mut debug, "directTitleMismatch", 1);
-                continue;
-            }
-        }
+            !known.is_empty() && !title_overlap(&s.title, known)
+        };
         // Computed once for both the hard filter and the soft preference, and only when one is set.
         let mut res = "";
         if !allowed.is_empty() || !f.prefer_resolution.is_empty() {
@@ -826,7 +827,12 @@ pub(crate) fn rank_order(
                 score -= WRONG_SHOW_SINK;
             }
         }
-        out.push((score, s.seeders.unwrap_or(0), i));
+        if unnamed_direct {
+            drop_n(&mut debug, "directTitleMismatch", 1);
+            demoted.push((score, s.seeders.unwrap_or(0), i));
+        } else {
+            out.push((score, s.seeders.unwrap_or(0), i));
+        }
     }
 
     out.sort_unstable_by_key(|&(score, seeders, idx)| (Reverse(score), Reverse(seeders), idx));
@@ -836,6 +842,9 @@ pub(crate) fn rank_order(
         drop_n(&mut debug, "resultCap", (out.len() - cap) as i64);
         out.truncate(cap);
     }
+    // Past the cap, so a demoted direct link is still listed however many releases outrank it.
+    demoted.sort_unstable_by_key(|&(score, seeders, idx)| (Reverse(score), Reverse(seeders), idx));
+    out.extend(demoted);
     // After the cap, so the recorded scores are the ones that actually ordered what the viewer sees.
     if let Some(d) = debug {
         d.ranked = out.len() as i64;
