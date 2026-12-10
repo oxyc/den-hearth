@@ -537,6 +537,12 @@ fn offers(slice: &str) -> &'static str {
     }
 }
 
+/// What the combined addon offers (den-spec capabilities-v1 §5): the names clients used to infer from the
+/// `com.den.hearth` id. Declared the same on every manifest, whatever the members, so a client reading the list
+/// decides exactly as one reading the id; `resources` still says which members an install configured.
+const CAPABILITIES: [&str; 7] =
+    ["playbackSessions", "readResources", "jobs", "activity", "trailers", "wakeController", "segmentScan"];
+
 /// The manifest: every resource before configuring (`install` None), else only the configured members'. Each
 /// resource is taken from its service's own manifest — its name, types and id prefixes, and its credits — so
 /// the two cannot drift apart.
@@ -591,6 +597,7 @@ pub fn manifest(install: Option<&Install>) -> Value {
         "idPrefixes": prefixes,
         "catalogs": [],
         "behaviorHints": { "configurable": true, "configurationRequired": install.is_none() },
+        "denCapabilities": CAPABILITIES,
     });
     if !credits.is_empty() {
         manifest["denAttribution"] = Value::Array(credits);
