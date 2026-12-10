@@ -1424,18 +1424,27 @@ struct ProbeCapture {
     overflow: bool,
 }
 
+/// Read a probe pipe to EOF, keeping at most [`PROBE_OUTPUT_MAX`] bytes. `stop` ends the read early
+/// with what it has so far: a late EOF (a loaded box tearing the group down slowly, or an escaped
+/// process still holding the pipe) is stopped rather than aborted, because aborting the task
+/// discards output that was already read.
 async fn capture_probe<R: tokio::io::AsyncRead + Unpin>(
     mut pipe: R,
     stream: &'static str,
     overflow: tokio::sync::mpsc::Sender<&'static str>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> ProbeCapture {
     use tokio::io::AsyncReadExt;
     let mut captured = ProbeCapture { bytes: Vec::with_capacity(PROBE_OUTPUT_MAX), overflow: false };
     let mut chunk = [0u8; 4096];
     loop {
-        let n = match pipe.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
+        let n = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            read = pipe.read(&mut chunk) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            },
         };
         if captured.bytes.len().saturating_add(n) > PROBE_OUTPUT_MAX {
             captured.overflow = true;
@@ -1484,15 +1493,30 @@ impl Drop for ProbeGroup {
     }
 }
 
-async fn finish_probe_capture(task: &mut tokio::task::JoinHandle<ProbeCapture>) -> ProbeCapture {
-    match tokio::time::timeout(PROBE_POST_KILL_DRAIN, &mut *task).await {
-        Ok(result) => result.unwrap_or_default(),
-        Err(_) => {
-            task.abort();
-            let _ = task.await;
-            ProbeCapture::default()
-        }
+/// A spawned [`capture_probe`] and the signal that stops it. Dropping it stops the read too.
+struct ProbeDrain {
+    task: tokio::task::JoinHandle<ProbeCapture>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+fn spawn_probe_capture<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    pipe: R,
+    stream: &'static str,
+    overflow: tokio::sync::mpsc::Sender<&'static str>,
+) -> ProbeDrain {
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    ProbeDrain { task: tokio::spawn(capture_probe(pipe, stream, overflow, stopped)), stop: Some(stop) }
+}
+
+/// Wait a bounded time for EOF, then stop the read and keep whatever it had already captured.
+async fn finish_probe_capture(drain: &mut ProbeDrain) -> ProbeCapture {
+    if let Ok(result) = tokio::time::timeout(PROBE_POST_KILL_DRAIN, &mut drain.task).await {
+        return result.unwrap_or_default();
     }
+    if let Some(stop) = drain.stop.take() {
+        let _ = stop.send(());
+    }
+    (&mut drain.task).await.unwrap_or_default()
 }
 
 /// Small startup commands get the same ownership rule as session ffmpeg: one process group,
@@ -1513,13 +1537,10 @@ async fn grouped_probe(
     let pid = child.id().unwrap_or(0);
     crate::job::register_group(pid);
     let (overflow_tx, mut overflow_rx) = tokio::sync::mpsc::channel(2);
-    let mut stdout = tokio::spawn(capture_probe(
-        child.stdout.take().expect("stdout was piped"),
-        "stdout",
-        overflow_tx.clone(),
-    ));
+    let mut stdout =
+        spawn_probe_capture(child.stdout.take().expect("stdout was piped"), "stdout", overflow_tx.clone());
     let mut stderr =
-        tokio::spawn(capture_probe(child.stderr.take().expect("stderr was piped"), "stderr", overflow_tx));
+        spawn_probe_capture(child.stderr.take().expect("stderr was piped"), "stderr", overflow_tx);
     let mut writer = input.map(|input| {
         let mut stdin = child.stdin.take().expect("stdin was piped");
         tokio::spawn(async move {
@@ -1530,8 +1551,8 @@ async fn grouped_probe(
         pid: Some(pid),
         signalled: false,
         tasks: [
-            Some(stdout.abort_handle()),
-            Some(stderr.abort_handle()),
+            Some(stdout.task.abort_handle()),
+            Some(stderr.task.abort_handle()),
             writer.as_ref().map(|w| w.abort_handle()),
         ]
         .into_iter()
@@ -1672,6 +1693,37 @@ mod tests {
         task.abort();
         let _ = task.await;
         crate::job::wait_gone(descendant, "a cancelled startup probe left its descendant alive").await;
+    }
+
+    /// The post-kill drain waits only a short grace for EOF. When EOF is late (an escaped process still
+    /// holds the pipes, or a loaded box tears the group down slowly) the output already read must survive
+    /// the drain being cut off: `reports_all` reads stdout and `probe_encode` reports stderr.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_startup_probe_keeps_its_output_when_eof_never_arrives() {
+        let pid_file = std::env::temp_dir().join(format!("den-remux-escaped-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        // The holder reports its pid only after it has left the group, and the probe waits for that, so
+        // the group kill on exit can never take the holder with it.
+        let script = executable_script(&format!(
+            "#!/bin/sh\npid='{}'\n\
+             python3 -c 'import os,sys,time; os.setsid(); f=open(sys.argv[1],\"w\"); f.write(str(os.getpid())); f.close(); time.sleep(30)' \"$pid\" &\n\
+             while [ ! -s \"$pid\" ]; do sleep 0.05; done\n\
+             printf 'h264_vaapi'\nprintf 'said on stderr' >&2\n",
+            pid_file.display()
+        ));
+        let began = Instant::now();
+        let out = grouped_probe(tokio::process::Command::new(&script), None, Duration::from_secs(10)).await;
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let held = unsafe { libc::kill(pid, 0) } == 0;
+        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(held, "the supposed escaped holder never survived its old group");
+
+        let out = out.expect("the probe exited 0");
+        // Far short of the holder's 30 s, with room for interpreter start-up on a loaded runner.
+        assert!(began.elapsed() < Duration::from_secs(8), "the escaped pipe holder pinned the drain");
+        assert_eq!(out.stdout, b"h264_vaapi", "output read before the drain was cut off was lost");
+        assert_eq!(out.stderr, b"said on stderr", "output read before the drain was cut off was lost");
     }
 
     fn persistence_state() -> Arc<AppState> {
