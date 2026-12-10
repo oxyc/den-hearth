@@ -282,13 +282,7 @@ impl Den {
                 }
             }
         };
-        let flag = |name: &str| {
-            let v = get(name);
-            !v.is_empty() && v != "0"
-        };
-        let revocation =
-            Revocation::from_env(&get("HEARTH_REVOKED_INSTALLS"), Some(&get("HEARTH_CONFIG_EPOCH")))
-                .requiring_install_id(flag("HEARTH_REQUIRE_INSTALL_ID"));
+        let revocation = Revocation::from_vars("HEARTH_", |name| Some(get(name)), &den_seal::warn_on_stderr);
         let public_base = Some(get("HEARTH_PUBLIC_BASE_URL"))
             .filter(|base| !base.is_empty())
             .map(|base| format!("{}{MOUNT}", base.trim_end_matches('/')));

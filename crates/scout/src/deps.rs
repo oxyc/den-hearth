@@ -22,7 +22,7 @@ use crate::managed_hls::{ManagedHlsResolver, TorBoxManagedHls};
 use crate::manifest::manifest_version;
 use crate::runtime::{shared_runtime, ScoutRuntime};
 use crate::scrape::{make_scrapers, new_source_doer, DoError, Doer, Scraper};
-use crate::seal::{parse_seal_keyring, SealKeyring};
+use crate::seal::SealKeyring;
 use crate::sources::{normalize_source, MAX_SOURCES};
 use crate::stores::pool::build_stores;
 use crate::stores::Store;
@@ -142,8 +142,7 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
         mint_indexer_configs,
         log_requests: flag("LOG_REQUESTS"),
         log_identity: opt_in_env(&get("LOG_IDENTITY")),
-        revocation: Revocation::parse(&get("REVOKED_INSTALLS"), Some(&get("CONFIG_EPOCH")), &emit)
-            .requiring_install_id(flag("REQUIRE_INSTALL_ID")),
+        revocation: Revocation::from_vars("", |name| Some(get(name)), &emit),
         remux_key: get("REMUX_KEY"),
         play_ticket_ttl: dur_env(&get("PLAY_TICKET_TTL_SECS"), DEFAULT_PLAY_TICKET_TTL),
         // Only read with a key set: without one there are no tickets, and the legacy route is the only one.
@@ -565,16 +564,12 @@ fn build_deps_with(
 /// no keyring and `true`, which makes every request carrying an install config a 503 `config_key_invalid` and
 /// /health degraded. Sealing off would accept plaintext configs anyone can mint.
 pub(crate) fn build_keyring(current: &str, prev: &str) -> (Option<SealKeyring>, bool) {
-    match parse_seal_keyring(current, prev) {
-        Ok(kr) => (kr, false),
-        Err(e) => {
-            emit(&format!(
-                "CONFIG_KEY (SCOUT_CONFIG_KEY under hearth) is set but invalid — refusing every install config \
-                 until it is fixed: {e}"
-            ));
-            (None, true)
-        }
-    }
+    SealKeyring::load(current, prev, &emit, |e| {
+        emit(&format!(
+            "CONFIG_KEY (SCOUT_CONFIG_KEY under hearth) is set but invalid — refusing every install config \
+             until it is fixed: {e}"
+        ))
+    })
 }
 
 fn or_default(v: String, d: &str) -> String {

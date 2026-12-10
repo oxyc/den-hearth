@@ -5,7 +5,7 @@
 //!
 //! The segment's seal and the revocation policy are `den_seal`'s, shared with Scout and Reel.
 
-use den_seal::{open_segment, InstallId, Keyring, MAX_EPOCH};
+use den_seal::{install_identity, open_segment, Keyring};
 pub use den_seal::{Rejected, Revocation};
 use serde::Deserialize;
 
@@ -153,15 +153,7 @@ pub fn decode(keyring: Option<&Keyring>, blob: &str) -> Option<UserConfig> {
 }
 
 fn validate(raw: RawConfig) -> Option<UserConfig> {
-    // A malformed install id is a malformed config: admitting it would leave an install that no
-    // `REVOKED_INSTALLS` entry can ever name.
-    if raw.iid.as_deref().is_some_and(|iid| InstallId::parse(iid).is_none()) {
-        return None;
-    }
-    let ep = raw.ep.unwrap_or(0);
-    if ep > MAX_EPOCH {
-        return None;
-    }
+    let (iid, ep) = install_identity(raw.iid, raw.ep)?;
     // The OpenSubtitles key is the subtitle source — required, bounded.
     if raw.opensubtitles_key.is_empty() || raw.opensubtitles_key.len() > 128 {
         return None;
@@ -193,7 +185,7 @@ fn validate(raw: RawConfig) -> Option<UserConfig> {
         opensubtitles_token,
         llm,
         auto_sync: raw.auto_sync.unwrap_or(true),
-        iid: raw.iid,
+        iid,
         ep,
     })
 }

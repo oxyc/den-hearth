@@ -54,6 +54,25 @@ impl Keyring {
         Ok(Some(Keyring { keys }))
     }
 
+    /// `parse` for a service's startup, failing CLOSED. Unset is sealing off, `(None, false)`. A malformed
+    /// current key is no keyring and `true`, told to `invalid`: the service then refuses every install config
+    /// (503 `config_key_invalid`, /health degraded) instead of falling back to sealing off, which would accept
+    /// plaintext configs anyone can mint, or crashing a process that serves other services too.
+    pub fn load(
+        current: &str,
+        prev: &str,
+        warn: &dyn Fn(&str),
+        invalid: impl FnOnce(&str),
+    ) -> (Option<Keyring>, bool) {
+        match Keyring::parse(current, prev, warn) {
+            Ok(keyring) => (keyring, false),
+            Err(e) => {
+                invalid(&e);
+                (None, true)
+            }
+        }
+    }
+
     /// Open a `crypto_box_seal` ciphertext (current key first, then prior keys). `None` on any failure: the
     /// caller then refuses, never serves a partial or empty config.
     pub fn open(&self, sealed: &[u8]) -> Option<Vec<u8>> {

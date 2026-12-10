@@ -219,21 +219,14 @@ impl AppState {
         let upstream = Box::new(HttpUpstream::new(cfg.clone(), http.clone()));
         let probe_sem = Arc::new(Semaphore::new(crate::PROBE_CONCURRENCY));
         let prewarm_sem = Arc::new(Semaphore::new(crate::PREWARM_MAX));
-        // Unset = sealing off. Set but malformed = fail CLOSED: no keyring, and every request that carries
-        // an install config is refused (503 `config_key_invalid`) with /health degraded. Falling back to
-        // "sealing off" would accept plaintext configs anyone can mint. The process keeps running, since
-        // hearth serves other services from it.
+        // Unset = sealing off; set but malformed = fail CLOSED (`Keyring::load`).
         let (config_keyring, config_key_invalid) =
-            match Keyring::from_env(&cfg.config_key, &cfg.config_keys_prev) {
-                Ok(kr) => (kr, false),
-                Err(e) => {
-                    eprintln!(
-                        "error: CONFIG_KEY (REEL_CONFIG_KEY under hearth) is set but invalid ({e}) — \
-                         refusing every install config until it is fixed"
-                    );
-                    (None, true)
-                }
-            };
+            Keyring::load(&cfg.config_key, &cfg.config_keys_prev, &|m| eprintln!("{m}"), |e| {
+                eprintln!(
+                    "error: CONFIG_KEY (REEL_CONFIG_KEY under hearth) is set but invalid ({e}) — \
+                     refusing every install config until it is fixed"
+                )
+            });
         let media_gate = Arc::new(crate::media_gate::MediaGate::new(
             cfg.direct_media_concurrency,
             cfg.direct_media_idle,

@@ -6,7 +6,7 @@
 //!
 //! The segment's seal and the revocation policy are `den_seal`'s, shared with Scout and Subtitles.
 
-use den_seal::{open_segment, InstallId, Keyring, MAX_EPOCH};
+use den_seal::{install_identity, open_segment, Keyring};
 pub use den_seal::{Rejected, Revocation};
 use serde::Deserialize;
 
@@ -111,22 +111,14 @@ impl<'a> Terms<'a> {
 }
 
 fn validate(raw: RawConfig) -> Option<UserConfig> {
-    // A malformed install id is a malformed config: admitting it would leave an install that no
-    // `REVOKED_INSTALLS` entry can ever name.
-    if raw.iid.as_deref().is_some_and(|iid| InstallId::parse(iid).is_none()) {
-        return None;
-    }
-    let ep = raw.ep.unwrap_or(0);
-    if ep > MAX_EPOCH {
-        return None;
-    }
+    let (iid, ep) = install_identity(raw.iid, raw.ep)?;
     // The TMDB key is the discovery credential — required, bounded. (TMDB v3 keys are 32 hex chars;
     // v4 read tokens are longer JWTs. Accept a generous range so either works without pinning a format.)
     if raw.tmdb_key.is_empty() || raw.tmdb_key.len() > 512 {
         return None;
     }
     let kinocheck_key = raw.kinocheck_key.filter(|k| !k.is_empty() && k.len() <= 256);
-    Some(UserConfig { tmdb_key: raw.tmdb_key, kinocheck_key, iid: raw.iid, ep })
+    Some(UserConfig { tmdb_key: raw.tmdb_key, kinocheck_key, iid, ep })
 }
 
 #[cfg(test)]
