@@ -69,8 +69,8 @@ use crate::probe_fanout::{
     PROBE_BUDGET, PROBE_TOP_N, PROBE_TTL, SIZE_ONLY_PROBE_TTL,
 };
 use crate::rank::{
-    cap_seeds, rank_streams_debug, real_debrid_blocked, seed_cap_order, title_tokens, RankDebug, RankFilters,
-    RawStream, GIB,
+    cap_seeds, rank_streams_debug, real_debrid_blocked, releases_agreed_year, seed_cap_order, title_tokens,
+    RankDebug, RankFilters, RawStream, GIB,
 };
 use crate::releaselog::ReleaseAnswer;
 use crate::reqlog::redact_path;

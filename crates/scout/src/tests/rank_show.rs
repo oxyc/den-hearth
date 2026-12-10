@@ -40,6 +40,44 @@ fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
     );
 }
 
+// A 1990–2000 series' S1E1 auto-played its 2019 reboot's S01E01: the reboot shares every word of the show's name and
+// its releases are better encoded. The names follow a real list of that shape; which ones are cached is invented. A
+// release naming its show with a year outside the series' run sinks, with an episode marker or without one; one
+// naming no year, a year inside the run, or a year only in its group tag is judged as before.
+#[test]
+fn rank_streams_a_reboot_named_for_another_year_sinks_below_the_show() {
+    let cached = |s: &mut RawStream| {
+        s.cached = true;
+        s.cache_known = true;
+    };
+    let streams = [
+        rs("The Show 2019 S01E01 720p HDTV x264-GRPA", cached),
+        rs("The.Show.2019.S01E01.Part.One.The.Pilot.1080p.WEB-DL.DDP2.0.H.264-GRPB.mkv", cached),
+        rs("the.show.2019.part.1.the.pilot.720p.hdtv.x264-grpa.mkv", |_| {}),
+        rs("The Show (1991) - S01E01 - The Tale of the Pilot (480p DVD x265 GRPC).mkv", |_| {}),
+        rs("The Show - S01E01 - The Tale of the Pilot (480p x265 GRPD2020).mkv", |_| {}),
+    ];
+    let filters = |show_run| RankFilters {
+        result_cap: 10,
+        show_tokens: title_tokens("The Show?"),
+        episode: Some([1, 1]),
+        show_run,
+        ..Default::default()
+    };
+    let got = titles(&rank_streams(&streams, filters(Some((1990, Some(2000))))));
+    assert_eq!(got.len(), streams.len(), "sinking never drops; got {got:?}");
+    let mut top = got[..2].to_vec();
+    top.sort();
+    let mut want = vec![streams[3].title.clone(), streams[4].title.clone()];
+    want.sort();
+    assert_eq!(top, want, "the 1990s series' own S01E01 must lead, uncached or not; got {got:?}");
+
+    // A series still running has no last year: a later year is the run's, an earlier one another series'.
+    let running = titles(&rank_streams(&streams, filters(Some((2019, None)))));
+    assert!(running[0].contains("2019"), "asked for the 2019 series, its release leads; got {running:?}");
+    assert_eq!(running.last(), Some(&streams[3].title), "the 1991 release sinks; got {running:?}");
+}
+
 // An indexer's notice ("the debrid is unavailable") arrives as a stream with an https link and no info hash. Claimed,
 // it is a direct link, ready by definition, and outranked every uncached release of the episode: with nothing cached
 // the viewer was played the notice. A direct link has no hash to say what it is, so one whose name shares no word with

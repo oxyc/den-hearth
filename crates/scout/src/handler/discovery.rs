@@ -901,11 +901,12 @@ impl Inner {
         }
 
         // Expected title, plus a release year for movies → drop torrents mistagged with another title's id.
-        // A series' title only sinks a release naming another show (cinemeta.go says why it never drops).
+        // A series' title and run only sink a release naming another show (cinemeta.go says why it never drops).
         // Best-effort: a lookup failure just means no year/title filter.
         let mut expected_year: Option<i64> = None;
         let mut expected_title_tokens = HashSet::new();
         let mut show_tokens = HashSet::new();
+        let mut show_run = None;
         let mut languages = HashSet::new();
         if let Some(meta) = &self.deps.meta {
             if let Ok((m, true)) = timeout_at(deadline, meta.lookup(&sid.kind, &sid.imdb)).await {
@@ -913,6 +914,9 @@ impl Inner {
                 if sid.kind == "series" {
                     if !m.title.is_empty() {
                         show_tokens = title_tokens(&m.title);
+                    }
+                    if m.year != 0 {
+                        show_run = Some((m.year, (m.end_year != 0).then_some(m.end_year)));
                     }
                 } else {
                     if m.year != 0 {
@@ -943,6 +947,8 @@ impl Inner {
         // it as this episode's; otherwise it becomes a labelled pack rather than a wrong plain size.
         hydrate_pack_only_sizes(&mut seeds, Some(sid), &known_sizes);
         let episode = sid.has_ep.then_some([sid.season, sid.episode]);
+        // Cinemeta can give a foreign film its US release year; the releases' own year then corrects it.
+        let agreed_year = expected_year.and_then(|y| releases_agreed_year(&seeds, y, &expected_title_tokens));
         let candidates = seeds.len() as i64;
         let rank_start = Instant::now();
         let filters = RankFilters {
@@ -957,9 +963,11 @@ impl Inner {
             cached_only: eff_cached_only,
             result_cap: config.result_cap,
             expected_year,
+            agreed_year,
             expected_title_tokens,
             episode,
             show_tokens,
+            show_run,
             client: client.cloned(),
             languages,
         };
