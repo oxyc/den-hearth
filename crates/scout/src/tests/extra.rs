@@ -674,6 +674,70 @@ async fn stream_list_leads_with_the_film_year_and_the_series_run_the_releases_na
     assert_eq!(show, [SHOW[1], SHOW[0]], "the series' own episode leads the reboot's");
 }
 
+// The title lookup depends only on the id, so it runs while the indexers answer: with both taking 50 ms the list
+// is built in about 50 ms, where asking one after the other took 100.
+#[tokio::test(start_paused = true)]
+async fn the_title_lookup_runs_while_the_indexers_answer() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::cache::MemoryCache;
+    use crate::cinemeta::cinemeta_meta;
+    use crate::config::DebridService;
+    use crate::handler::new_handler;
+    use crate::scrape::{DoError, Doer};
+    use crate::tests::handler::{blob, fake_scraper, get, test_deps, FakeStore};
+
+    struct SlowCinemeta;
+    #[async_trait::async_trait]
+    impl Doer for SlowCinemeta {
+        async fn do_request(&self, _req: reqwest::Request) -> Result<reqwest::Response, DoError> {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok(crate::tests::mock::resp(
+                200,
+                r#"{"meta":{"id":"tt9900030","name":"Slow Film","year":"2001"}}"#,
+            ))
+        }
+    }
+
+    let h = new_handler(test_deps(|d| {
+        d.meta = Some(Arc::new(cinemeta_meta(
+            Arc::new(SlowCinemeta),
+            "https://cinemeta.example",
+            Arc::new(MemoryCache::new(1 << 20)),
+        )));
+        d.make_scrapers = Arc::new(|_| {
+            vec![fake_scraper("torrentio", || {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(vec![RawStream {
+                        locator: crate::locator::SourceLocator::torrent(format!("{:040x}", 1), None),
+                        title: "Slow Film 2001 1080p".into(),
+                        size_bytes: Some(2 << 30),
+                        ..Default::default()
+                    }])
+                })
+            })]
+        });
+        d.make_stores = Arc::new(|_| {
+            vec![Box::new(FakeStore {
+                svc: DebridService::TorBox,
+                check: std::collections::HashMap::from([(format!("{:040x}", 1), true)]),
+                check_err: None,
+                resolve: Arc::new(|| Ok(String::new())),
+                status: None,
+                status_blocks: false,
+            })]
+        });
+    }));
+    let config = blob(r#"{"debrid":[{"service":"torbox","token":"tb-secret"}],"indexers":["torrentio"]}"#);
+    let started = tokio::time::Instant::now();
+    let rr = get(&h, &format!("/{config}/stream/movie/tt9900030.json"), &[]).await;
+    let took = started.elapsed();
+    assert_eq!(rr.status(), 200);
+    assert!(took < Duration::from_millis(100), "the lookup waited for the indexers: built in {took:?}");
+}
+
 #[tokio::test]
 async fn series_stream_and_forwarded_origin() {
     use std::collections::HashMap;
