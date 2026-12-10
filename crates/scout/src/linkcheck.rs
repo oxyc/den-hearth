@@ -26,6 +26,10 @@ pub enum LinkVerdict {
     /// The check could not reach a verdict — a timeout, a transport error, a throttled CDN. Says nothing
     /// about the link, so the link is served.
     Unverified,
+    /// The link's host refused the connection: nothing listens where the link points. Unlike a timeout this is
+    /// an answer — the player's open is refused the same way — but it is about the CDN node the store picked,
+    /// not the release, so /play asks the store for another link once before calling it dead.
+    Refused,
     /// The link answered like a file: 200 or 206, not a web page, the right size where that is known.
     Playable,
     /// The link answered, and the answer was not the file.
@@ -48,10 +52,13 @@ pub enum LinkVerdict {
 /// One ranged byte finds out before the 302 goes out, and a link that fails gets the same 404 dead_link a
 /// release that could not be resolved gets.
 ///
-/// It must never condemn a link for its OWN failure. A timeout or a refused connection is the check not
+/// It must never condemn a link for its OWN failure. A timeout or any other transport error is the check not
 /// getting an answer, and treating that as a dead link would turn a slow CDN into a blacklisted release —
 /// the exact confusion StoreUnavailableError exists to keep out of this route. The same goes for 429 and
-/// 5xx: the CDN declining to answer right now, not saying the link is wrong.
+/// 5xx: the CDN declining to answer right now, not saying the link is wrong. A refused connection is the one
+/// transport error that is an answer: the host is up and nothing serves the link there, which the player then
+/// meets too (seen on an Apple TV: the link was served "unchecked" and the open failed on the refused connect).
+/// It is `Refused`, which /play answers with a fresh link rather than a verdict on the release.
 ///
 /// `want_size` is the file's size as a store listed it. `release_size` is the indexer's size for the whole
 /// release, consulted only when `want_size` is unknown, and only as a floor: a served total under half of it is
@@ -84,6 +91,9 @@ pub async fn check_link(
     let mut resp = match timeout_at(deadline, doer.do_request(req)).await {
         // transport_kind, never the error itself: its message carries the URL, and a playback link is a
         // credential.
+        Ok(Err(e)) if connection_refused(&*e) => {
+            return (LinkVerdict::Refused, "connection refused".to_owned())
+        }
         Ok(Err(e)) => return (LinkVerdict::Unverified, transport_kind(Some(&*e))),
         Err(_) => return (LinkVerdict::Unverified, "timeout".to_owned()),
         Ok(Ok(resp)) => resp,
@@ -101,6 +111,22 @@ pub async fn check_link(
     })
     .await;
     verdict
+}
+
+/// Whether a transport error is the link's host refusing the connection (`ECONNREFUSED`), read off the whole error
+/// chain: an `io::Error` of that kind, or the text a `Doer` that only has a message carries.
+fn connection_refused(err: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    let mut link: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = link {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+            || e.to_string().to_lowercase().contains("connection refused")
+        {
+            return true;
+        }
+        link = e.source();
+    }
+    false
 }
 
 /// The part of `checkLink` that reads the answer.
@@ -170,6 +196,10 @@ pub async fn verify_link(
         LinkVerdict::WrongFile => log_limited(
             "play-link-wrong-file",
             &format!("play: the minted link names another file in the release ({reason})"),
+        ),
+        LinkVerdict::Refused => log_limited(
+            "play-link-refused",
+            &format!("play: the minted link's host refused the connection ({reason})"),
         ),
         LinkVerdict::Unverified => log_limited(
             "play-link-unverified",

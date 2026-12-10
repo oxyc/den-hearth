@@ -976,12 +976,76 @@ impl Inner {
                 verdict = v;
             }
         }
+        if verdict == LinkVerdict::Refused {
+            self.links.forget(memo_key);
+            let relink_start = Instant::now();
+            let (fresh, v) = self.relink(pool, rt).await;
+            push_phase(phases, &den_http::timing("relink", relink_start.elapsed()));
+            verdict = if v == LinkVerdict::Playable || v == LinkVerdict::Unverified {
+                link = fresh;
+                v
+            } else {
+                LinkVerdict::Broken
+            };
+        }
         if verdict == LinkVerdict::Broken {
             self.links.forget(memo_key);
             return error(StatusCode::NOT_FOUND, "dead_link");
         }
         self.links.put(memo_key, &link, verdict == LinkVerdict::Playable, SystemTime::now());
         write_play_redirect(&link)
+    }
+
+    /// relink asks the stores that hold the release for a fresh link after the host of the first one refused the
+    /// connection, and checks what that mints.
+    ///
+    /// A refused connection is the CDN node the store picked, not the release: the player's own open is refused the
+    /// same way, so serving that link only moves the failure to the client (seen on an Apple TV, where it cost the
+    /// open its retries before the next source). The store may pick another node for a new link, so it is asked
+    /// once. A link that is refused again, fails its check, or cannot be minted is a dead link, as a link that
+    /// fails its check always was: this source will not play now, try the next one.
+    ///
+    /// Read-only (NoAdd), only against the stores that hold the torrent, and on its own slice of the clock, like
+    /// relistMovie: nothing about a refused node is a reason to add the torrent again, and the resolve clock may be
+    /// spent by now.
+    pub(super) async fn relink(&self, pool: &StorePool, rt: &ResolveTarget) -> (String, LinkVerdict) {
+        let start = Instant::now();
+        let read_only = ResolveTarget { no_add: true, ..rt.clone() };
+        let resolved = match timeout(
+            self.status_budget(),
+            pool.resolve_cached_only(&read_only, &pool.holding_services(rt)),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(StoreError::Cancelled),
+        };
+        let link = match resolved {
+            Ok(link) => link,
+            Err(e) => {
+                log_limited(
+                    "play-relink-failed",
+                    &play_decision(
+                        "play",
+                        "skipped",
+                        &format!("the link's host refused the connection and a fresh link failed: {e}"),
+                        "",
+                        start.elapsed(),
+                        "",
+                        rt,
+                    ),
+                );
+                return (String::new(), LinkVerdict::Broken);
+            }
+        };
+        let verdict = self.verify_link(pool, rt, &link).await;
+        let (outcome, reason) = if verdict == LinkVerdict::Playable || verdict == LinkVerdict::Unverified {
+            ("served", "the link's host refused the connection; a fresh link was served")
+        } else {
+            ("skipped", "the link's host refused the connection, and the fresh link's did too")
+        };
+        log_limited("play-relink", &play_decision("play", outcome, reason, "", start.elapsed(), "", rt));
+        (link, verdict)
     }
 
     /// relistMovie re-resolves a movie whose link served another file in the release, this time with the
