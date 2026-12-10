@@ -9,6 +9,7 @@ use super::{
     lock, metrics, TorBoxStore, TorboxCheckResult, CACHE_BATCH, DEMAND_WINDOW, MAX_BATCHERS, MAX_DEMANDS,
     SHARED_DEADLINE,
 };
+use crate::stores::join_all;
 use crate::util::{key_hash, scoped};
 
 pub(super) struct Demand {
@@ -108,13 +109,15 @@ impl Batcher {
         }
         let deadline = tokio::time::Instant::now() + SHARED_DEADLINE;
         let mut answers: HashMap<String, bool> = HashMap::with_capacity(all.len());
-        for batch in all.chunks(CACHE_BATCH) {
-            let Ok(answer) = tokio::time::timeout_at(deadline, self.store.fetch_cached(batch)).await else {
-                continue;
-            };
-            if !answer.ok {
-                continue;
-            }
+        // The chunks go out together, each still bounded by the outbound limiter and the one shared deadline, so a
+        // title with several hundred releases costs one round trip rather than one per hundred hashes.
+        let rounds = join_all(
+            all.chunks(CACHE_BATCH)
+                .map(|batch| tokio::time::timeout_at(deadline, self.store.fetch_cached(batch)))
+                .collect(),
+        )
+        .await;
+        for answer in rounds.into_iter().flatten().filter(|a| a.ok) {
             answers.extend(answer.cached);
         }
         for demand in demands {
