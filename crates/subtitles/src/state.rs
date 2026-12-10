@@ -102,21 +102,14 @@ impl AppState {
         };
         // Disk tier under CACHE_DIR/store so a restart/redeploy doesn't cold-start the cache.
         let cache = Cache::new(cfg.cache_max_bytes as usize, Some(cfg.cache_dir.join("store")));
-        // Unset = sealing off. Set but malformed = fail CLOSED: no keyring, and every request that carries
-        // an install config is refused (503 `config_key_invalid`) with /health degraded. Falling back to
-        // "sealing off" would accept plaintext configs anyone can mint. The process keeps running, since
-        // hearth serves other services from it.
+        // Unset = sealing off; set but malformed = fail CLOSED (`Keyring::load`).
         let (config_keyring, config_key_invalid) =
-            match Keyring::from_env(&cfg.config_key, &cfg.config_keys_prev) {
-                Ok(kr) => (kr, false),
-                Err(e) => {
-                    eprintln!(
-                        "error: CONFIG_KEY (SUBS_CONFIG_KEY under hearth) is set but invalid ({e}) — \
-                         refusing every install config until it is fixed"
-                    );
-                    (None, true)
-                }
-            };
+            Keyring::load(&cfg.config_key, &cfg.config_keys_prev, &|m| eprintln!("{m}"), |e| {
+                eprintln!(
+                    "error: CONFIG_KEY (SUBS_CONFIG_KEY under hearth) is set but invalid ({e}) — \
+                     refusing every install config until it is fixed"
+                )
+            });
         Arc::new(AppState {
             cfg,
             config_keyring,

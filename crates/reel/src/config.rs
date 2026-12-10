@@ -448,11 +448,7 @@ impl Config {
                 .map(|url| url.trim_end_matches('/').to_owned()),
             config_key: env_opt("CONFIG_KEY").unwrap_or_default(),
             config_keys_prev: env_opt("CONFIG_KEYS_PREV").unwrap_or_default(),
-            revocation: crate::userconfig::Revocation::from_env(
-                &env_opt("REVOKED_INSTALLS").unwrap_or_default(),
-                env_opt("CONFIG_EPOCH").as_deref(),
-            )
-            .requiring_install_id(env_opt("REQUIRE_INSTALL_ID").is_some_and(|v| v != "0")),
+            revocation: crate::userconfig::Revocation::from_vars("", env_opt, &den_seal::warn_on_stderr),
             play_secret,
             play_secrets_prev: env_opt("PLAY_SECRETS_PREV")
                 .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())

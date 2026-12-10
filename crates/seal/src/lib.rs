@@ -11,7 +11,7 @@ mod install;
 mod keyring;
 
 pub use addon::Addon;
-pub use install::{InstallId, Rejected, Revocation, MAX_EPOCH};
+pub use install::{install_identity, warn_on_stderr, InstallId, Rejected, Revocation, MAX_EPOCH};
 pub use keyring::{decode_key, seal, KeyPair, Keyring, SEALED_VERSION};
 
 /// A config segment read as far as its JSON.
