@@ -7,12 +7,11 @@ holds the baseline tables. The raw results are JSONL under `bench/results/`, one
 | Harness | What it answers | Run |
 |---|---|---|
 | Microbenchmarks (divan, with allocation counts) | CPU and allocations per operation of the hot paths in scout, subtitles, remux and reel | `bench/micro.sh` |
-| Rust vs Go | the same inputs through den-scout's Go code | `bench/go/run.sh` |
 | HTTP load and soak, **enforcing** | req/s, latency, memory, descriptors and sockets of the release binary in a memory-capped container; fails on OOM, a hit limit, leaks or a missing health recovery | `bench/http/run.py` |
 | Native HTTP | the same cases without a container or emulation, for the CPU path | `bench/http/native.py` |
 | Test-suite timing | clean and incremental build, per-crate test time, slowest tests | `bench/suite-timing.sh` |
 
-Everything is stdlib Python, shell and the Rust/Go benchmarks themselves. Nothing reads a credential, and no case can
+Everything is stdlib Python, shell and the Rust benchmarks themselves. Nothing reads a credential, and no case can
 reach a real service (see [The HTTP harness](#the-http-harness)).
 
 ## Baseline
@@ -29,8 +28,9 @@ medians of the larger rank benchmarks move by 2x between runs. Allocation counts
 
 ### Rust vs Go (den-scout)
 
+A one-time record from before the Go service was retired; its harness (`bench/go/`) went with den-scout's Go code.
 Go is `origin/main` of den-scout (`07bb96c`, 0.36.1, Go 1.26.8) in a throwaway `git worktree`, with den-scout's own
-`BenchmarkPickEpisode_*` and `BenchmarkTieredCache_500DiskMisses` plus `bench/go/hearth_bench_test.go`, five runs each.
+`BenchmarkPickEpisode_*` and `BenchmarkTieredCache_500DiskMisses` plus a hearth-side Go benchmark file, five runs each.
 Both sides read the inputs `bench/gen_fixtures.py` writes (a 2,000-release list, a Stremio body of 500 streams, a 10 MiB
 TorBox listing, an install config) and `crates/scout/testdata`. Go's allocs/op come from `-benchmem`; Rust's from divan's
 allocator, which counts the same thing (calls to the allocator per iteration).
@@ -546,7 +546,6 @@ what an insert costs. Scout's memory tier is the same code as before, and `cache
 bench/micro.sh                  # all four crates -> bench/results/micro-<stamp>.jsonl; ~2 min
 bench/micro.sh scout rank       # one crate, benchmarks whose name contains "rank"
 bench/micro.sh --test           # each benchmark once: the quick "do they still run" check
-bench/go/run.sh                 # den-scout's Go side, ~4 min; needs nix (or a Go on PATH) and a den-scout checkout
 bench/http/run.py               # the enforced container run, ~10 min; needs Docker or Podman
 bench/http/run.py --list        # the case names; --only a,b runs a subset (and is never published as complete)
 bench/http/native.py            # after: cargo build --release -p den-hearth --features stub-upstreams
@@ -555,10 +554,8 @@ python3 bench/http/test.py      # the gate's and driver's own tests (no containe
 python3 bench/summarize.py micro|compare|http|suite <file.jsonl>     # the tables above
 ```
 
-`bench/micro.sh` and `bench/go/run.sh` write the fixtures with `bench/gen_fixtures.py` first (seeded; same bytes on every
-machine, in `bench/fixtures/`, git-ignored). The Go run reads `DEN_SCOUT=<checkout>` (default
-`~/Projects/Personal/den-scout`) only through a throwaway `git worktree` of its `origin/main`, removed afterwards, and
-takes `COUNT` runs per benchmark.
+`bench/micro.sh` writes the fixtures with `bench/gen_fixtures.py` first (seeded; same bytes on every
+machine, in `bench/fixtures/`, git-ignored).
 
 Environment for the HTTP run: `MEMORY=512m` (the limit; swap is set to the same), `DURATION=10`, `SOAK_DURATION=60`,
 `CONCURRENCY=16`, `HEARTH_WORKER_THREADS=2`, `PROCS=4` (driver processes), `RECOVERY_TIMEOUT=20`, `DRAIN_TIMEOUT=150`,
