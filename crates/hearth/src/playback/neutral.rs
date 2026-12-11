@@ -77,6 +77,32 @@ impl LanguagePreferences {
     }
 }
 
+/// A remote receiver that fetches and decodes the session's delivery itself (playback-sessions-v1 `player`), so the
+/// delivery must suit that device rather than the client that asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Receiver {
+    AirPlay,
+    Cast,
+}
+
+impl Receiver {
+    /// Unknown values are ignored like unknown members: they name no receiver.
+    fn from_member(value: Option<&Value>) -> Option<Self> {
+        match value?.as_str()? {
+            "airplay" => Some(Self::AirPlay),
+            "cast" => Some(Self::Cast),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AirPlay => "airplay",
+            Self::Cast => "cast",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Content {
     imdb: Option<String>,
@@ -85,6 +111,7 @@ struct Content {
     managed_ref: Option<String>,
     addon: Option<AddonContent>,
     languages: LanguagePreferences,
+    receiver: Option<Receiver>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -150,6 +177,8 @@ struct Session {
     delivery: String,
     requested_audio: String,
     requested_subtitle: String,
+    /// Session intent: kept through renew, retry, track changes and replacements that do not name another.
+    receiver: Option<Receiver>,
     closed: bool,
 }
 
@@ -241,6 +270,8 @@ struct StartRequest {
     subtitle_languages: Option<Vec<String>>,
     #[serde(default)]
     original_language: Option<String>,
+    #[serde(default)]
+    player: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +292,8 @@ struct ReplaceRequest {
     subtitle_languages: Option<Vec<String>>,
     #[serde(default)]
     original_language: Option<String>,
+    #[serde(default)]
+    player: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -629,6 +662,7 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
             managed_ref: None,
             addon: None,
             languages: LanguagePreferences::default(),
+            receiver: None,
         });
     }
     let addon = open_addon_content_ref(&hearth.playback, owner, sources.scope_config, value)?;
@@ -639,6 +673,7 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
         managed_ref: None,
         addon: Some(addon),
         languages: LanguagePreferences::default(),
+        receiver: None,
     })
 }
 
@@ -653,6 +688,7 @@ async fn retain_managed_identity(
     }
     let Some(addon) = content.addon.clone() else { return content };
     let languages = content.languages.clone();
+    let receiver = content.receiver;
     let unresolved = || Content {
         imdb: None,
         season: None,
@@ -660,6 +696,7 @@ async fn retain_managed_identity(
         managed_ref: None,
         addon: Some(addon.clone()),
         languages: languages.clone(),
+        receiver,
     };
     let Some(source) = crate::read::resolve_playback_source(
         hearth,
@@ -686,6 +723,7 @@ async fn retain_managed_identity(
         managed_ref: Some(reference.to_owned()),
         addon: Some(addon),
         languages,
+        receiver,
     }
 }
 
@@ -961,6 +999,7 @@ async fn start(
     if !valid_language_preferences(&languages) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
+    let receiver = Receiver::from_member(input.player.as_ref());
     if input.continuity_id.as_deref().is_some_and(|id| !valid_id(id))
         || (input.preparation_handle.is_some() && (input.content_ref.is_some() || input.selection.is_some()))
         || (input.preparation_handle.is_none() && (input.content_ref.is_none() || input.selection.is_none()))
@@ -1001,6 +1040,7 @@ async fn start(
             return unavailable("not_found", "source");
         };
         content.languages = languages;
+        content.receiver = receiver;
         let context = RunContext::new(parts);
         let content = retain_managed_identity(hearth, content, selection, &context).await;
         let job_id =
@@ -1056,6 +1096,7 @@ async fn start(
         delivery: input.delivery,
         requested_audio: "automatic".into(),
         requested_subtitle: "off".into(),
+        receiver,
         closed: false,
     };
     let mut state = hearth.playback.neutral.lock().await;
@@ -1173,7 +1214,8 @@ async fn retry_session(
         return error(StatusCode::CONFLICT, "retry_not_available");
     }
     let context = RunContext::new(parts);
-    let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+    let content =
+        retain_managed_identity(hearth, session_content(&prep, &session), &prep.selection, &context).await;
     let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
         .await
         .unwrap_or_else(|| prep.job_id.clone());
@@ -1226,7 +1268,8 @@ async fn renew(
         return error(StatusCode::CONFLICT, "renew_not_available");
     }
     let context = RunContext::new(parts);
-    let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+    let content =
+        retain_managed_identity(hearth, session_content(&prep, &session), &prep.selection, &context).await;
     let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
         .await
         .unwrap_or_else(|| prep.job_id.clone());
@@ -1293,8 +1336,10 @@ async fn replace(
         return error(StatusCode::CONFLICT, "replace_not_available");
     }
     let context = RunContext::new(parts);
+    let receiver = Receiver::from_member(input.player.as_ref()).or(session.receiver);
     let mut base_content = old.content.clone();
     base_content.languages.merge_from(languages);
+    base_content.receiver = receiver;
     let content = retain_managed_identity(hearth, base_content, &input.selection, &context).await;
     let claimed = content
         .managed_ref
@@ -1352,6 +1397,7 @@ async fn replace(
     let current = state.sessions.get_mut(session_id).expect("session retained while replacement runs");
     current.preparation = new_handle;
     current.delivery = input.delivery;
+    current.receiver = receiver;
     complete(&mut state, auth, "replace", &input.request_id, Outcome::Session(session_id.into()));
     let response = session_response(&state, auth, session_id);
     drop(state);
@@ -1401,7 +1447,9 @@ async fn tracks(
     let managed = underlying_sid(&prep.result).is_none();
     if audio_changed || (subtitle_changed && managed) {
         let context = RunContext::new(parts);
-        let content = retain_managed_identity(hearth, prep.content.clone(), &prep.selection, &context).await;
+        let content =
+            retain_managed_identity(hearth, session_content(&prep, &session), &prep.selection, &context)
+                .await;
         let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
             .await
             .unwrap_or_else(|| prep.job_id.clone());
@@ -1691,6 +1739,7 @@ async fn run_inner(
                 managed_ref: None,
                 addon: None,
                 languages: content.languages.clone(),
+                receiver: content.receiver,
             };
             &resolved
         } else {
@@ -1783,11 +1832,19 @@ fn legacy_playback_body(
     if !subtitle_languages.is_empty() {
         body["subtitleLanguages"] = json!(subtitle_languages);
     }
-    if matches!(
+    let native = matches!(
         headers.get("x-den-client").and_then(|value| value.to_str().ok()),
         Some("apple-tv" | "apple-mobile")
-    ) {
+    );
+    // A receiver fetches the delivery itself: naming it lets the managed path keep to what that device plays (Scout's
+    // receiver-safe selection), or leave the release to Remux. `playable` still describes the client, as the legacy
+    // route's own receiver requests do.
+    if let Some(receiver) = content.receiver {
+        body["player"] = json!(receiver.as_str());
+    } else if native {
         body["player"] = json!("native");
+    }
+    if native {
         body["playable"] = json!({
             "h264": 51,
             "hevcMain": 153,
@@ -2040,6 +2097,12 @@ async fn owned_session_and_preparation(
     Ok((session.clone(), prep.clone()))
 }
 
+/// What a session operation prepares: its preparation's content under the session's own receiver intent. A session
+/// that adopted a durable preparation may name a receiver the preparation was made without.
+fn session_content(prep: &Preparation, session: &Session) -> Content {
+    Content { receiver: session.receiver, ..prep.content.clone() }
+}
+
 fn preparation_response(state: &State, auth: &Auth, handle: &str) -> Response<Body> {
     let Some(prep) = state.preparations.get(handle) else { return error(StatusCode::NOT_FOUND, "not_found") };
     if prep.owner != auth.owner {
@@ -2224,6 +2287,7 @@ fn track_exists(result: &Prepared, kind: &str, handle: &str) -> bool {
         delivery: "lan".into(),
         requested_audio: "automatic".into(),
         requested_subtitle: "off".into(),
+        receiver: None,
         closed: false,
     };
     let tracks = tracks_of(result, &dummy);
@@ -2468,6 +2532,7 @@ mod tests {
                 managed_ref: None,
                 addon: None,
                 languages: LanguagePreferences::default(),
+                receiver: None,
             },
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
@@ -2491,6 +2556,7 @@ mod tests {
             delivery: "lan".into(),
             requested_audio: "automatic".into(),
             requested_subtitle: "off".into(),
+            receiver: None,
             closed: false,
         }
     }
@@ -2735,6 +2801,7 @@ mod tests {
             managed_ref: None,
             addon: None,
             languages: LanguagePreferences::default(),
+            receiver: None,
         };
         let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
 
@@ -2768,6 +2835,46 @@ mod tests {
     }
 
     #[test]
+    fn a_receiver_intent_marks_the_managed_request_for_every_client_kind() {
+        let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
+        for (member, player) in [(json!("airplay"), "airplay"), (json!("cast"), "cast")] {
+            let content = Content {
+                imdb: Some("tt13875494".into()),
+                season: None,
+                episode: None,
+                managed_ref: None,
+                addon: None,
+                languages: LanguagePreferences::default(),
+                receiver: Receiver::from_member(Some(&member)),
+            };
+            for product in ["web", "apple-tv", "apple-mobile"] {
+                let mut headers = hyper::HeaderMap::new();
+                headers.insert("x-den-client", HeaderValue::from_str(product).unwrap());
+                let body = legacy_playback_body(
+                    &headers,
+                    "tt13875494",
+                    &content,
+                    &selection,
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                assert_eq!(body["player"], player, "{product}");
+                assert_eq!(body.get("playable").is_some(), product != "web", "{product}");
+                let (validated, _, _, _, _) =
+                    crate::playback::validate_request(body).expect("receiver body passes Remux validation");
+                let managed = crate::playback::managed_request(&validated, None)
+                    .expect("receiver body is a managed request");
+                assert!(managed.receiver, "{product} {player}");
+            }
+        }
+        for unknown in [json!("native"), json!("hls.js"), json!(7), Value::Null] {
+            assert_eq!(Receiver::from_member(Some(&unknown)), None, "{unknown}");
+        }
+    }
+
+    #[test]
     fn language_preferences_forward_to_legacy_body_and_fallback_to_locale() {
         let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
         let mut headers = hyper::HeaderMap::new();
@@ -2782,6 +2889,7 @@ mod tests {
             managed_ref: None,
             addon: None,
             languages: LanguagePreferences::default(),
+            receiver: None,
         };
         let body = legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, true);
         assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));

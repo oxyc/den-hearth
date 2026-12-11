@@ -1391,6 +1391,8 @@ pub(crate) struct FacadeScoutCalls {
     plays: std::sync::Mutex<Vec<String>>,
     cancelled_list_started: tokio::sync::Semaphore,
     cancelled_list_release: tokio::sync::Semaphore,
+    /// The `denSource.sourceOptionId` the fake list gives its one release.
+    source_option: std::sync::Mutex<String>,
 }
 
 impl Default for FacadeScoutCalls {
@@ -1400,6 +1402,7 @@ impl Default for FacadeScoutCalls {
             plays: std::sync::Mutex::new(Vec::new()),
             cancelled_list_started: tokio::sync::Semaphore::new(0),
             cancelled_list_release: tokio::sync::Semaphore::new(0),
+            source_option: std::sync::Mutex::new("src_exact".into()),
         }
     }
 }
@@ -1454,11 +1457,12 @@ pub(crate) async fn facade_early_answer_hearth(
                                         calls.cancelled_list_started.add_permits(1);
                                         calls.cancelled_list_release.acquire().await.unwrap().forget();
                                     }
+                                    let option = calls.source_option.lock().unwrap().clone();
                                     let body = serde_json::json!({"streams": [{
                                         "url": format!("{}/{segment}/p/{imdb}", crate::playback::DEN_ADDON_BASE),
                                         "attributes": {"cached": true, "codec": "h264", "label": "facade early success"},
                                         "behaviorHints": {"filename": format!("facade-{imdb}.mkv")},
-                                        "denSource": {"sourceOptionId":"src_exact"}
+                                        "denSource": {"sourceOptionId":option}
                                     }]});
                                     return Ok::<_, std::convert::Infallible>(
                                         Response::builder()
@@ -1767,6 +1771,380 @@ async fn neutral_explicit_source_miss_is_not_replaced_by_automatic_ranking() {
     let response = json_of(response).await;
     assert_ne!(response["availability"], "ready", "{response}");
     assert_eq!(response["failure"]["scope"], "source", "{response}");
+}
+
+/// The legacy facade's answer for one neutral operation, under the key the neutral layer derives from its request id.
+/// It replays only for exactly `request`: a neutral body that drops or adds a member is an idempotency conflict, so
+/// a ready answer proves what the neutral layer asked the facade for.
+async fn seed_legacy(
+    hearth: &Arc<Hearth>,
+    segment: &str,
+    request_id: &str,
+    request: Value,
+    answer: (StatusCode, Value),
+) {
+    let key = format!("n-{:016x}", den_http::stable_hash(request_id.as_bytes()));
+    hearth.playback.seed_playback_response_for_test("local", segment, &key, request, answer).await;
+}
+
+// playback-sessions-v1 `player`: a start that names a receiver asks the facade as a receiver, and the session keeps
+// that intent through retry, renew, a track change and a replacement that does not name another.
+#[tokio::test]
+async fn neutral_receiver_intent_reaches_the_facade_and_stays_with_the_session() {
+    let hearth = playback_hearth();
+    let segment = plain(&config(0, &[SCOUT]));
+    let airplay = |extra: Value| {
+        let mut request =
+            serde_json::json!({"imdb":"tt0000081","sourceOptionId":"src_exact","player":"airplay"});
+        request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        request
+    };
+    let ready = serde_json::json!({
+        "url":"https://media.invalid/receiver.m3u8",
+        "audioTracks":[{"language":"en","name":"English"},{"language":"es","name":"Spanish"}]
+    });
+    let empty = serde_json::json!({});
+    seed_legacy(
+        &hearth,
+        &segment,
+        "receiver-start",
+        airplay(empty.clone()),
+        (StatusCode::NOT_FOUND, serde_json::json!({"error":"no_release"})),
+    )
+    .await;
+    seed_legacy(&hearth, &segment, "receiver-retry", airplay(empty.clone()), (StatusCode::OK, ready.clone()))
+        .await;
+    seed_legacy(&hearth, &segment, "receiver-renew", airplay(empty.clone()), (StatusCode::OK, ready.clone()))
+        .await;
+    seed_legacy(
+        &hearth,
+        &segment,
+        "receiver-tracks",
+        airplay(serde_json::json!({"audioTrack":1})),
+        (StatusCode::OK, ready.clone()),
+    )
+    .await;
+    seed_legacy(
+        &hearth,
+        &segment,
+        "receiver-replace",
+        airplay(serde_json::json!({"sourceOptionId":"src_other"})),
+        (StatusCode::OK, ready.clone()),
+    )
+    .await;
+
+    let started = json_of(
+        neutral_request(
+            &hearth,
+            Method::POST,
+            &segment,
+            "/sessions",
+            411,
+            Some(serde_json::json!({
+                "contentRef":neutral_content_ref(&segment, "tt0000081"),"delivery":"lan","player":"airplay",
+                "requestId":"receiver-start","selection":{"mode":"explicit","sourceOptionId":"src_exact"},"v":1
+            })),
+        )
+        .await,
+    )
+    .await;
+    // The seeded no_release, not an idempotency conflict: the facade was asked as a receiver.
+    assert_eq!(started["availability"], "unavailable", "{started}");
+    assert_eq!(started["failure"]["code"], "not_found", "{started}");
+    let session = started["sessionId"].as_str().unwrap().to_string();
+    let control = |path: &str, body: Value| {
+        let hearth = hearth.clone();
+        let segment = segment.clone();
+        let path = format!("/sessions/{session}/{path}");
+        async move {
+            json_of(neutral_request(&hearth, Method::POST, &segment, &path, 411, Some(body)).await).await
+        }
+    };
+
+    let retried = control("retry", serde_json::json!({"requestId":"receiver-retry","v":1})).await;
+    assert_eq!(retried["availability"], "ready", "{retried}");
+    let renewed = control("renew", serde_json::json!({"requestId":"receiver-renew","v":1})).await;
+    assert_eq!(renewed["availability"], "ready", "{renewed}");
+
+    let spanish = renewed["tracks"]["audio"][1]["handle"].as_str().unwrap().to_string();
+    let tracks = json_of(
+        neutral_request(
+            &hearth,
+            Method::PUT,
+            &segment,
+            &format!("/sessions/{session}/tracks"),
+            411,
+            Some(serde_json::json!({"audio":spanish,"requestId":"receiver-tracks","v":1})),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tracks["tracks"]["selection"]["audio"]["requested"], spanish, "{tracks}");
+
+    let replaced = control(
+        "replace",
+        serde_json::json!({
+            "delivery":"lan","requestId":"receiver-replace",
+            "selection":{"mode":"explicit","sourceOptionId":"src_other"},"v":1
+        }),
+    )
+    .await;
+    assert_eq!(replaced["availability"], "ready", "{replaced}");
+    assert_eq!(replaced["selection"]["sourceOptionId"], "src_other", "{replaced}");
+    assert_eq!(replaced["sessionId"], started["sessionId"]);
+
+    // A web start that names no receiver asks the facade exactly as before.
+    seed_legacy(
+        &hearth,
+        &segment,
+        "page-start",
+        serde_json::json!({"imdb":"tt0000082","sourceOptionId":"src_exact"}),
+        (StatusCode::OK, ready),
+    )
+    .await;
+    let page = json_of(
+        neutral_request(
+            &hearth,
+            Method::POST,
+            &segment,
+            "/sessions",
+            411,
+            Some(serde_json::json!({
+                "contentRef":neutral_content_ref(&segment, "tt0000082"),"delivery":"lan",
+                "requestId":"page-start","selection":{"mode":"explicit","sourceOptionId":"src_exact"},"v":1
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(page["availability"], "ready", "{page}");
+}
+
+/// A neutral request as Den Edge relays a household member's: the trusted relay, its issued grants, and the managed
+/// (TorBox-first) path.
+async fn edge_neutral(hearth: &Arc<Hearth>, segment: &str, path: &str, body: Value) -> Value {
+    let request = Request::post(format!("/den/{segment}/playback{path}"))
+        .header("content-type", "application/json")
+        .header("x-den-playback-sessions", "1")
+        .header("x-den-client", "web")
+        .header("x-den-client-version", "411")
+        .header("x-den-interface-locale", "en-US")
+        .header("x-den-edge-secret", "edge-secret")
+        .header("x-den-owner", "member-receiver")
+        .header("x-den-playback-grants", "close,deliver_lan,renew,replace,retry,select_tracks,start")
+        .header("x-den-managed-playback", "1")
+        .extension(den_remux::Peer("10.0.0.2".parse().unwrap()))
+        .body(http_body_util::Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+        .unwrap();
+    json_of(handle(hearth.clone(), None, false, request).await).await
+}
+
+/// A fake upstream's answer to the path with its query and the request body.
+type FakeReply = Arc<dyn Fn(&str, &[u8]) -> (StatusCode, String) + Send + Sync>;
+
+/// One local HTTP fake answering every request with `reply`.
+async fn fake_upstream(reply: FakeReply) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let reply = reply.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let reply = reply.clone();
+                    async move {
+                        let target = req.uri().path_and_query().map(ToString::to_string).unwrap_or_default();
+                        let body =
+                            req.into_body().collect().await.map(|body| body.to_bytes()).unwrap_or_default();
+                        let (status, text) = (*reply)(&target, &body);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json")
+                                .body(http_body_util::Full::new(Bytes::from(text)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    base
+}
+
+/// The infohash of the fixture's HEVC (`a…`) or H.264 (`b…`) release of `imdb`.
+fn receiver_release_hash(imdb: &str, hevc: bool) -> String {
+    format!("{}{:0>39}", if hevc { 'a' } else { 'b' }, &imdb[2..])
+}
+
+/// `facade_early_answer_hearth` (Remux lists and plays from its local fake) whose managed path is real Scout over
+/// local fakes: one indexer listing an HEVC 2160p and an H.264 1080p release of every title, and a TorBox that holds
+/// both cached but makes no stream. Returns the createtorrent bodies TorBox received, in order: the release the
+/// managed path chose to prepare first.
+async fn receiver_hearth(
+    segment: &str,
+    calls: Arc<FacadeScoutCalls>,
+) -> (Arc<Hearth>, tempfile::TempDir, Arc<std::sync::Mutex<Vec<String>>>) {
+    use den_scout::deps::{settings_from_env, shared_profile, GuardedClient};
+
+    let (mut hearth, scratch) = facade_early_answer_hearth(segment, calls).await;
+    let indexer = fake_upstream(Arc::new(|path: &str, _: &[u8]| {
+        let Some(imdb) = path.rsplit('/').next().and_then(|file| file.strip_suffix(".json")) else {
+            return (StatusCode::NOT_FOUND, String::new());
+        };
+        let streams = serde_json::json!({"streams": [
+            {"name":"Torrentio\n4k","title":"Receiver Film 2024 2160p WEB-DL HDR10 HEVC x265\n💾 12 GB 👤 90",
+             "infoHash":receiver_release_hash(imdb, true),"fileIdx":0},
+            {"name":"Torrentio\n1080p","title":"Receiver Film 2024 1080p WEB-DL x264\n💾 4 GB 👤 40",
+             "infoHash":receiver_release_hash(imdb, false),"fileIdx":0},
+        ]});
+        (StatusCode::OK, streams.to_string())
+    }))
+    .await;
+    let created = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = created.clone();
+    let torbox = fake_upstream(Arc::new(move |path: &str, body: &[u8]| {
+        if path.contains("/torrents/checkcached") {
+            let hashes = path.split("hash=").nth(1).unwrap_or_default().split('&').next().unwrap_or_default();
+            let data: serde_json::Map<String, Value> = hashes
+                .split(',')
+                .map(|hash| (hash.to_string(), serde_json::json!({"name":"Receiver Film","size":1})))
+                .collect();
+            return (StatusCode::OK, serde_json::json!({"success":true,"data":data}).to_string());
+        }
+        if path.contains("/torrents/mylist") {
+            return (StatusCode::OK, r#"{"success":true,"data":[]}"#.to_string());
+        }
+        if path.contains("/torrents/createtorrent") {
+            log.lock().unwrap().push(String::from_utf8_lossy(body).into_owned());
+        }
+        (StatusCode::NOT_FOUND, r#"{"success":false,"error":"DOWNLOAD_NOT_FOUND"}"#.to_string())
+    }))
+    .await;
+    let settings = || {
+        let mut settings = settings_from_env(|name| match name {
+            "DEFAULT_INDEXERS" => "torrentio".to_string(),
+            "TORRENTIO_URL" => indexer.clone(),
+            name if name.ends_with("_URL") && name != "PUBLIC_BASE_URL" => "http://127.0.0.1:9".to_string(),
+            _ => String::new(),
+        });
+        settings.cache_dir = String::new();
+        settings
+    };
+    let client = crate::stub::ToFakeTorbox {
+        inner: Arc::new(GuardedClient::from_profile(&shared_profile()).unwrap()),
+        base: torbox,
+    };
+    let scout = crate::scout::Scout::with_client(
+        settings(),
+        settings(),
+        &hearth.den.scout,
+        Arc::new(den_scout::upstreampause::pause_on_refusal(client)),
+    );
+    Arc::get_mut(&mut hearth).unwrap().scout = Some(scout);
+    (hearth, scratch, created)
+}
+
+/// The `denSource.sourceOptionId` Scout's own list gives the fixture's HEVC release of `imdb`.
+async fn hevc_source_option(hearth: &Arc<Hearth>, segment: &str, imdb: &str) -> String {
+    let path = format!(
+        "/den/{segment}/stream/movie/{imdb}.json?denInterfaceLocale=en&denSourcePresentationClient=1"
+    );
+    let (status, list) = get_from(hearth, &path).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    list["streams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stream| stream.to_string().contains("2160p"))
+        .and_then(|stream| stream["denSource"]["sourceOptionId"].as_str())
+        .unwrap_or_else(|| panic!("no HEVC option in {list}"))
+        .to_string()
+}
+
+// An AirPlay 2 TV takes no HEVC from TorBox's MPEG-TS. With `player: "airplay"` the managed path refuses the explicitly
+// chosen HEVC release before TorBox is asked, and the same release is played through a Remux session instead. Without
+// it, the managed path asks TorBox for that release.
+#[tokio::test]
+async fn an_airplay_session_leaves_an_explicit_hevc_release_to_remux() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch, created) = receiver_hearth(&segment, calls.clone()).await;
+    let imdb = "tt0000091";
+    let option = hevc_source_option(&hearth, &segment, imdb).await;
+    *calls.source_option.lock().unwrap() = option.clone();
+    let start = |request_id: &str, player: Option<&str>| {
+        let mut body = serde_json::json!({
+            "contentRef":neutral_content_ref(&segment, imdb),"delivery":"lan","requestId":request_id,
+            "selection":{"mode":"explicit","sourceOptionId":option},"v":1
+        });
+        if let Some(player) = player {
+            body["player"] = serde_json::json!(player);
+        }
+        edge_neutral(&hearth, &segment, "/sessions", body)
+    };
+
+    let airplay = start("airplay-explicit-hevc", Some("airplay")).await;
+    assert_eq!(airplay["availability"], "ready", "{airplay}");
+    assert_eq!(managed_attempts(&hearth), 1, "the managed path was tried first");
+    assert!(created.lock().unwrap().is_empty(), "TorBox was asked to prepare HEVC for a receiver");
+    assert_eq!(hearth.remux.as_ref().unwrap().sessions().len(), 1, "the release plays through Remux");
+    assert_eq!(airplay["selection"]["sourceOptionId"], option.as_str(), "the explicit choice is kept");
+
+    let page = start("page-explicit-hevc", None).await;
+    assert_eq!(managed_attempts(&hearth), 2, "{page}");
+    let hevc = receiver_release_hash(imdb, true);
+    assert!(
+        created.lock().unwrap().first().is_some_and(|body| body.contains(&hevc)),
+        "the page's own player is offered the HEVC release from TorBox: {:?}",
+        created.lock().unwrap()
+    );
+}
+
+// An automatic AirPlay session prefers a release the TV plays from TorBox as it is: the managed path prepares the
+// H.264 release, not the higher-ranked HEVC one it prepares for the page's own player.
+#[tokio::test]
+async fn an_automatic_airplay_session_prefers_a_non_hevc_torbox_release() {
+    let segment = plain(&config(0, &[SCOUT]));
+    let calls = Arc::new(FacadeScoutCalls::default());
+    let (hearth, _scratch, created) = receiver_hearth(&segment, calls).await;
+    let start = |imdb: &'static str, request_id: &'static str, player: Option<&str>| {
+        let mut body = serde_json::json!({
+            "contentRef":neutral_content_ref(&segment, imdb),"delivery":"lan","requestId":request_id,
+            "selection":{"mode":"automatic"},"v":1
+        });
+        if let Some(player) = player {
+            body["player"] = serde_json::json!(player);
+        }
+        edge_neutral(&hearth, &segment, "/sessions", body)
+    };
+    let prepared = |imdb: &str| -> Vec<bool> {
+        created
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|body| {
+                if body.contains(&receiver_release_hash(imdb, true)) {
+                    Some(true)
+                } else if body.contains(&receiver_release_hash(imdb, false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let page = start("tt0000093", "page-automatic", None).await;
+    assert_eq!(prepared("tt0000093").first(), Some(&true), "the page is offered HEVC first: {page}");
+
+    let airplay = start("tt0000094", "airplay-automatic", Some("airplay")).await;
+    let airplay_prepared = prepared("tt0000094");
+    assert_eq!(airplay_prepared.first(), Some(&false), "AirPlay is offered H.264 first: {airplay}");
+    assert!(!airplay_prepared.contains(&true), "TorBox was asked to prepare HEVC for a receiver");
 }
 
 #[tokio::test]
