@@ -258,6 +258,49 @@ fn rank_streams_an_italian_titles_own_ita_release_is_not_a_dub() {
     );
 }
 
+fn language_sink(title: &str, wanted: &[&str]) -> i64 {
+    let filters =
+        RankFilters { languages: wanted.iter().map(|l| (*l).to_owned()).collect(), ..Default::default() };
+    crate::rank::foreign_language_sink(&crate::traits::ReleaseTraits::parse(title), &filters)
+}
+
+const FOREIGN_AUDIO_SINK: i64 = 15_000;
+
+// Cormoran Strike S01E02 as an indexer answered it: "Napisy" is Polish for "subtitles", so ENG-PL are subtitle
+// languages and the only audio evidence is "Lektor" (a Polish voice-over).
+#[test]
+fn a_language_listed_after_napisy_is_a_subtitle_language_not_audio() {
+    let polish_dub =
+        "Cormoran Strike_S01E02 [1080p.WEB-DL.H265.AC3-FT] [Napisy ENG-PL] [Lektor PL] [Alusia].mkv";
+    assert_eq!(language_sink(polish_dub, &["en"]), FOREIGN_AUDIO_SINK);
+    assert_eq!(language_sink(polish_dub, &["pl"]), 0);
+    // The same release with an unbracketed subtitle list.
+    assert_eq!(language_sink("Strike.S01E02.Napisy.ENG.PL.Lektor.PL.1080p.mkv", &["en"]), FOREIGN_AUDIO_SINK);
+}
+
+#[test]
+fn an_audio_language_outside_a_napisy_list_still_counts() {
+    // English audio with a Polish voice-over: ENG is not under "Napisy".
+    assert_eq!(
+        language_sink("Strike.S01E02 [10Bit] [1080p.WEB-DL.H265-FT] [ENG-Lektor PL] [Alusia].mkv", &["en"]),
+        0
+    );
+    assert_eq!(language_sink("Strike.S01E02.1080p.WEB-DL.ENG.mkv", &["en"]), 0);
+    assert_eq!(language_sink("Strike.S01E02.1080p.WEB-DL.ENG.mkv", &["it"]), FOREIGN_AUDIO_SINK);
+    // ENG both as audio and listed under "Napisy" is still audio.
+    assert_eq!(language_sink("Strike.S01E02 [ENG] [Napisy ENG].mkv", &["en"]), 0);
+    // A bracket ends the list: the ENG after it is audio again.
+    assert_eq!(language_sink("Strike.S01E02 [Napisy PL] [ENG].mkv", &["en"]), 0);
+}
+
+#[test]
+fn napisy_alone_is_subtitles_only() {
+    // "PL" is no language tag, so there is no audio evidence and nothing to sink.
+    assert_eq!(language_sink("Strike.S01E02 [Napisy PL].mkv", &["en"]), 0);
+    // English subtitles never sink, and are not audio for an Italian series either.
+    assert_eq!(language_sink("Strike.S01E02.Napisy.ENG.mkv", &["it"]), 0);
+}
+
 #[test]
 fn other_show_reads_season_words_in_the_languages_releases_use() {
     let expected = title_tokens("Jordskott");

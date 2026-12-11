@@ -428,16 +428,16 @@ pub(crate) fn foreign_language_sink(t: &ReleaseTraits, f: &RankFilters) -> i64 {
     }
     let (mut audio, mut audio_wanted, mut foreign_subs) = (false, false, false);
     for (tok, kind, lang) in t.language_tags() {
-        if f.show_tokens.contains(*tok) || f.expected_title_tokens.contains(*tok) {
+        if f.show_tokens.contains(tok) || f.expected_title_tokens.contains(tok) {
             continue;
         }
         match kind {
             TagKind::Multi => return 0,
             TagKind::Audio => {
                 audio = true;
-                audio_wanted |= f.languages.contains(*lang);
+                audio_wanted |= f.languages.contains(lang);
             }
-            TagKind::Subs => foreign_subs |= *lang != "en" && !f.languages.contains(*lang),
+            TagKind::Subs => foreign_subs |= lang != "en" && !f.languages.contains(lang),
         }
     }
     // A release named in Cyrillic is a release made for that market, almost always dubbed.
