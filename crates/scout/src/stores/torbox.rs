@@ -2277,7 +2277,7 @@ impl ResolveEntry {
 
 /// How long the file list of a cached hash is remembered. A torrent's files never change for its hash, so this
 /// only bounds how long the entry occupies the cache.
-const CACHED_FILES_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const CACHED_FILES_TTL: Duration = Duration::from_secs(183 * 24 * 60 * 60);
 /// How long "TorBox lists no files for this hash" is remembered before it is asked again.
 const CACHED_FILES_EMPTY_TTL: Duration = Duration::from_secs(60 * 60);
 
