@@ -563,10 +563,10 @@ audio and subtitles are unchanged.
 
 - **Image**: `--enable-vaapi`, the h264/hevc VAAPI hwaccels, the `h264_vaapi` encoder and the
   `scale_vaapi`/`tonemap_vaapi` filters, with libva and Intel's `iHD` driver (amd64 only).
-- **Deploy**: `/dev/dri/renderD128` is passed into the den container, and `provision-podman.sh` passes it
-  on to this one with the node's group (a drop-in written only where the device exists).
-- **A cap of its own.** The iGPU is shared with the camera stack (Frigate/Scrypted), and Incus has no GPU
-  priority — `/dev/dri` is first come, first served. So transcodes are capped inside den-remux:
+- **Deploy**: `/dev/dri/renderD128` is passed into the container and the node's render group is added to it
+  (`selfhost/compose.vaapi.yaml`).
+- **A cap of its own.** The iGPU may be shared with other workloads on the host, and `/dev/dri` has no
+  priority — it is first come, first served. So transcodes are capped inside den-remux:
   `MAX_TRANSCODES` (default 1), separate from `MAX_ACTIVE_REMUXES`; copies do not count against it, and a stopped
   producer gives the GPU back at once while its logical session remains resumable.
 - **Tested** by the flags (`job.rs`) and the slot (`tests.rs`) here, and on the box's GPU by hand: CI has no
@@ -613,4 +613,4 @@ the image's segment timing exact. The root `docker-bake.hcl`'s `e2e` target runs
 
 ## Deploy
 
-Released, signed and deployed as part of den-hearth (the repository README and the den repo's `deploy/`).
+Released, signed and deployed as part of den-hearth (the repository README and `selfhost/`).
