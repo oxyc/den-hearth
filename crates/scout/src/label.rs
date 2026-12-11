@@ -135,7 +135,10 @@ pub(crate) fn release_group(title: &str) -> String {
     }
     let tail = base[dash + 1..].trim();
     let lower = str::to_lowercase(tail);
-    if tail.is_empty() || tail.len() > 14 || tail.contains(' ') || lower.contains("www") {
+    // A group is one token: a '.' in the tail means the last dash sat inside the metadata or the title
+    // ("…WEB-DL.H.264.mp4" would otherwise name the group "dl.h.264").
+    if tail.is_empty() || tail.len() > 14 || tail.contains(' ') || tail.contains('.') || lower.contains("www")
+    {
         return String::new();
     }
     let lower_base = str::to_lowercase(&base);
