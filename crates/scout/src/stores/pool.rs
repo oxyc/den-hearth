@@ -165,6 +165,13 @@ impl StorePool {
         }
     }
 
+    /// Each store's `learn_cached_files`.
+    pub async fn learn_cached_files(&self, hashes: &[String]) {
+        for st in &self.stores {
+            st.learn_cached_files(hashes).await;
+        }
+    }
+
     /// Go `StorePool.KnownFileSize` (linkcheck.go:118) is the first size any store knows for this file. Stores
     /// that hold the same torrent describe the same file, so which one answers does not matter.
     pub fn known_file_size(&self, t: &ResolveTarget) -> Option<i64> {

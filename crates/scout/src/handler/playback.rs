@@ -86,6 +86,41 @@ impl Inner {
         known
     }
 
+    /// Asks TorBox which files the top unconfirmed releases hold, so `hydrate_known_sizes` can read an episode's
+    /// own size for a pack that is cached but not held by the account (see `cached_file_candidates`). Nothing is
+    /// added and no link is requested; the answer comes from the cache check, in one call, and is remembered per
+    /// hash, so a build whose candidates were all learned before makes no call.
+    pub(crate) async fn learn_cached_pack_files(
+        &self,
+        config: &Config,
+        streams: &[RawStream],
+        sid: Option<&StreamId>,
+        filters: &RankFilters,
+    ) {
+        let Some(sid) = sid.filter(|sid| sid.has_ep) else { return };
+        if !streams.iter().any(|s| s.cached && !s.held && s.locator.info_hash().is_some()) {
+            return;
+        }
+        let pool = StorePool { stores: (self.deps.make_stores)(config) };
+        let confirmed = |s: &RawStream| {
+            s.locator.info_hash().is_some_and(|info_hash| {
+                let target = ResolveTarget {
+                    info_hash: info_hash.to_owned(),
+                    file_idx: s.locator.file_idx(),
+                    season: Some(sid.season),
+                    episode: Some(sid.episode),
+                    ..Default::default()
+                };
+                known_file_size(&pool, &target).is_some_and(|n| n > 0)
+            })
+        };
+        let hashes = cached_file_candidates(streams, filters, &confirmed);
+        if hashes.is_empty() {
+            return;
+        }
+        let _ = timeout(CACHED_FILES_BUDGET, pool.learn_cached_files(&hashes)).await;
+    }
+
     /// probeTopForClient: the half of probing that decides what to probe, and starts it behind the reply. It reports
     /// whether probing is on at all, so Server-Timing names the phase only when there was one. `recovery` names the
     /// releases the size budget dropped (`size_recovery_candidates`) and what to judge them against; they are probed

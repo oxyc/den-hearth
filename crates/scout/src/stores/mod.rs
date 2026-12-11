@@ -336,6 +336,11 @@ pub trait Store: Send + Sync {
         None
     }
 
+    /// Learns the file lists of releases the service holds cached, from the cache check alone: nothing is added
+    /// to the account and no link is requested. What it learns is remembered, and `known_file_size` reads it back.
+    /// A store with no such listing does nothing.
+    async fn learn_cached_files(&self, _hashes: &[String]) {}
+
     /// Starts, in the background, whatever this store reads on a first play and can read ahead of it: the stream
     /// list calls it so a play chosen from the list does not wait for that read. Returns at once; a store with
     /// nothing worth reading ahead does nothing.

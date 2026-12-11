@@ -949,17 +949,10 @@ impl Inner {
         // client compatibility cost is computed; the old order ranked first and discovered the fact only
         // afterward, so a warm probe could not affect the list it was attached to.
         self.hydrate_probe_facts(&mut seeds, Some(sid));
-        // A store's own file list, cached from an earlier resolve attempt, corrects a pack-sized episode for
-        // free — and does not depend on the probe fan-out's own resolve succeeding (see hydrateKnownSizes).
-        let known_sizes = self.hydrate_known_sizes(config, &mut seeds, Some(sid));
-        // Whatever neither pass above corrected keeps the indexer's number only where the title itself backs
-        // it as this episode's; otherwise it becomes a labelled pack rather than a wrong plain size.
-        hydrate_pack_only_sizes(&mut seeds, Some(sid), &known_sizes);
         let episode = sid.has_ep.then_some([sid.season, sid.episode]);
         // Cinemeta can give a foreign film its US release year; the releases' own year then corrects it.
         let agreed_year = expected_year.and_then(|y| releases_agreed_year(&seeds, y, &expected_title_tokens));
         let candidates = seeds.len() as i64;
-        let rank_start = Instant::now();
         let filters = RankFilters {
             exclude_cam: config.filters.exclude_cam,
             allow_cinema_recordings: false,
@@ -980,6 +973,18 @@ impl Inner {
             client: client.cloned(),
             languages,
         };
+        // A release TorBox holds cached but this account does not is never probed or resolved, so the only way to
+        // learn an episode's own size from a pack is to ask the cache check for the pack's files. Only the top
+        // releases still on an unconfirmed size are asked, in one call, and every answer is remembered.
+        self.learn_cached_pack_files(config, &seeds, Some(sid), &filters).await;
+        // A store's own file list, cached from an earlier resolve attempt or just learned above, corrects a
+        // pack-sized episode for free — and does not depend on the probe fan-out's own resolve succeeding (see
+        // hydrateKnownSizes).
+        let known_sizes = self.hydrate_known_sizes(config, &mut seeds, Some(sid));
+        // Whatever neither pass above corrected keeps the indexer's number only where the title itself backs
+        // it as this episode's; otherwise it becomes a labelled pack rather than a wrong plain size.
+        hydrate_pack_only_sizes(&mut seeds, Some(sid), &known_sizes);
+        let rank_start = Instant::now();
         let seed_count = seeds.len();
         let size_recovery = size_recovery_candidates(&seeds, &known_sizes, &filters);
         let late_check = late.map(|late| (late, filters.clone()));
