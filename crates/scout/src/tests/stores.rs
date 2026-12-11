@@ -2251,3 +2251,79 @@ fn decode_listing_drops_unusable_hashes_functional_half() {
         "a hash judged on its raw byte length was dropped though it lowers into range"
     );
 }
+
+// --- the file list of a release TorBox holds cached (checkcached?list_files=true) ---
+
+/// The answer to a `list_files=true` check for `H`: its files as `(name, size)`.
+fn cached_listing(files: &[(&str, i64)]) -> String {
+    let files: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, size))| serde_json::json!({"id": i, "name": name, "short_name": name, "size": size}))
+        .collect();
+    serde_json::json!({"success": true, "data": {H: {"name": "pack", "size": 100, "hash": H, "files": files}}})
+        .to_string()
+}
+
+/// A store over a recording client that answers `body`, and the URLs it was asked.
+fn listing_store(body: String) -> (TorBoxStore, Arc<Mutex<Vec<String>>>) {
+    let urls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = urls.clone();
+    let d = mock(move |req| {
+        log.lock().expect("the lock").push(req.url().to_string());
+        Ok(resp(200, &body))
+    });
+    (tb("t", TORBOX_API, Some(Arc::new(MemoryCache::new(1 << 20))), d), urls)
+}
+
+#[tokio::test]
+async fn torbox_learn_cached_files_gives_the_episodes_own_size_and_asks_once() {
+    let (s, urls) = listing_store(cached_listing(&[
+        ("Show/Show.S01E01.1080p.mkv", 2_000_000_000),
+        ("Show/Show.S01E02.1080p.mkv", 2_200_000_000),
+        ("Show/Show.S01E02.1080p.en.srt", 40_000),
+    ]));
+    s.learn_cached_files(&[H.to_owned()]).await;
+    s.learn_cached_files(&[H.to_uppercase()]).await;
+
+    let urls = urls.lock().expect("the lock");
+    assert_eq!(urls.len(), 1, "a list already remembered was asked for again: {urls:?}");
+    assert!(urls[0].contains("list_files=true") && urls[0].contains(H), "{}", urls[0]);
+    assert_eq!(s.known_file_size(&target_episode(H, 1, 2)), Some(2_200_000_000));
+    assert_eq!(s.known_file_size(&target_episode(H, 1, 1)), Some(2_000_000_000));
+    assert_eq!(s.known_file_size(&target_episode(H, 1, 9)), None, "an episode the pack lacks has no size");
+}
+
+#[tokio::test]
+async fn torbox_cached_listing_gives_a_single_file_release_its_size_and_a_labelless_pack_none() {
+    let (one, _) = listing_store(cached_listing(&[("Some.Show.1080p.mkv", 3_000_000_000)]));
+    one.learn_cached_files(&[H.to_owned()]).await;
+    assert_eq!(one.known_file_size(&target_episode(H, 1, 1)), Some(3_000_000_000));
+
+    let (many, _) = listing_store(cached_listing(&[("a.mkv", 3_000_000_000), ("b.mkv", 4_000_000_000)]));
+    many.learn_cached_files(&[H.to_owned()]).await;
+    assert_eq!(
+        many.known_file_size(&target_episode(H, 1, 1)),
+        None,
+        "the largest file is not a guess to show"
+    );
+}
+
+#[tokio::test]
+async fn torbox_learn_cached_files_remembers_nothing_from_a_failed_answer() {
+    let urls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = urls.clone();
+    let s = tb(
+        "t",
+        TORBOX_API,
+        Some(Arc::new(MemoryCache::new(1 << 20))),
+        mock(move |req| {
+            log.lock().expect("the lock").push(req.url().to_string());
+            Ok(resp(503, "down"))
+        }),
+    );
+    s.learn_cached_files(&[H.to_owned()]).await;
+    s.learn_cached_files(&[H.to_owned()]).await;
+    assert_eq!(urls.lock().expect("the lock").len(), 2, "a failure was remembered as an answer");
+    assert_eq!(s.known_file_size(&target_episode(H, 1, 1)), None);
+}

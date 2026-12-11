@@ -64,9 +64,9 @@ use crate::play::{decode_play_token, encode_play_token, PlayTarget};
 use crate::playwarm::play_pending_key;
 use crate::probe::ProbeFact;
 use crate::probe_fanout::{
-    browser_probe_candidates, held_probe_job, hydrate_pack_only_sizes, hydrate_probe_facts,
-    select_probe_jobs, select_size_recovery_jobs, size_recovery_candidates, ProbeJob, SizeRecovery,
-    PROBE_BUDGET, PROBE_TOP_N, PROBE_TTL, SIZE_ONLY_PROBE_TTL,
+    browser_probe_candidates, cached_file_candidates, held_probe_job, hydrate_pack_only_sizes,
+    hydrate_probe_facts, select_probe_jobs, select_size_recovery_jobs, size_recovery_candidates, ProbeJob,
+    SizeRecovery, CACHED_FILES_BUDGET, PROBE_BUDGET, PROBE_TOP_N, PROBE_TTL, SIZE_ONLY_PROBE_TTL,
 };
 use crate::rank::{
     cap_seeds, rank_streams_debug, real_debrid_blocked, releases_agreed_year, seed_cap_order, title_tokens,

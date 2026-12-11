@@ -402,6 +402,61 @@ impl TorBoxStore {
         TorboxCheckResult { cached: answer, ok: true }
     }
 
+    /// Learns the file list of releases TorBox holds cached, in ONE checkcached call with `list_files=true`, and
+    /// remembers each list under the hash (`known_file_size` reads it). Nothing is added to the account and no
+    /// link is requested: checkcached only describes what TorBox already has.
+    ///
+    /// A hash whose list is already remembered is not asked again, so a repeat build makes no call at all, and
+    /// the call is bounded to one batch. A hash TorBox does not answer for is left alone and asked again next
+    /// time; one it answers for with no files is remembered briefly, so a pack that lists nothing is not asked
+    /// about on every build. A failed or unreadable answer remembers nothing.
+    pub(crate) async fn learn_cached_files(&self, hashes: &[String]) {
+        let Some(cache) = self.cache.as_ref() else { return };
+        let mut wanted: Vec<String> = Vec::new();
+        for hash in hashes.iter().map(|h| str::to_lowercase(h)) {
+            if !wanted.contains(&hash) && cache.get(&cached_files_key(&hash)).is_none() {
+                wanted.push(hash);
+            }
+        }
+        wanted.truncate(CACHE_BATCH);
+        if wanted.is_empty() {
+            return;
+        }
+        let u = format!(
+            "{}/torrents/checkcached?hash={}&format=object&list_files=true",
+            self.api,
+            wanted.join(",")
+        );
+        let Ok(mut reply) = self.get(&u).await else { return };
+        if reply.status() != 200 {
+            return;
+        }
+        static SHAPE: Shape = Shape::Object(&[("data", &LEAF)]);
+        let Some(body) = reply.json(&SHAPE).await.and_then(envelope) else { return };
+        let Some(Value::Object(data)) = body.get("data") else { return };
+        for hash in &wanted {
+            let Some(entry) = data.get(hash).or_else(|| data.get(&str::to_uppercase(hash))) else { continue };
+            let files = cached_listing_files(entry);
+            let ttl = if files.is_empty() { CACHED_FILES_EMPTY_TTL } else { CACHED_FILES_TTL };
+            let raw = serde_json::to_string(&files.iter().map(ResolveFile::from).collect::<Vec<_>>())
+                .unwrap_or_default();
+            cache.put_class(&cached_files_key(hash), &raw, ttl, CacheClass::Durable);
+        }
+    }
+
+    /// The file list `learn_cached_files` remembered for a hash. Empty when none is remembered, or TorBox listed
+    /// no files for it.
+    fn remembered_cached_files(&self, info_hash: &str) -> Vec<TorrentFile> {
+        let Some(raw) =
+            self.cache.as_ref().and_then(|c| c.get(&cached_files_key(&str::to_lowercase(info_hash))))
+        else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<ResolveFile>>(&raw)
+            .map(|files| files.into_iter().map(ResolveFile::into_file).collect())
+            .unwrap_or_default()
+    }
+
     /// What `CacheCheck` makes of the batches that came back. Only a batch that came back describes its hashes. One
     /// that failed leaves them ABSENT from the map, which the pool reads as "we do not know" — writing false there
     /// states that TorBox does not hold them, which is a different and costly claim: it drops a genuinely cached
@@ -2200,23 +2255,56 @@ struct ResolveFile {
     size_bytes: Option<i64>,
 }
 
+impl ResolveFile {
+    fn from(f: &TorrentFile) -> ResolveFile {
+        ResolveFile { index: f.index, name: f.name.clone(), size_bytes: f.size_bytes }
+    }
+
+    fn into_file(self) -> TorrentFile {
+        TorrentFile { index: self.index, name: self.name, size_bytes: self.size_bytes }
+    }
+}
+
 impl ResolveEntry {
     fn new(torrent_id: i64, files: &[TorrentFile]) -> ResolveEntry {
-        ResolveEntry {
-            torrent_id,
-            files: files
-                .iter()
-                .map(|f| ResolveFile { index: f.index, name: f.name.clone(), size_bytes: f.size_bytes })
-                .collect(),
-        }
+        ResolveEntry { torrent_id, files: files.iter().map(ResolveFile::from).collect() }
     }
 
     fn files(self) -> Vec<TorrentFile> {
-        self.files
-            .into_iter()
-            .map(|f| TorrentFile { index: f.index, name: f.name, size_bytes: f.size_bytes })
-            .collect()
+        self.files.into_iter().map(ResolveFile::into_file).collect()
     }
+}
+
+/// How long the file list of a cached hash is remembered. A torrent's files never change for its hash, so this
+/// only bounds how long the entry occupies the cache.
+const CACHED_FILES_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How long "TorBox lists no files for this hash" is remembered before it is asked again.
+const CACHED_FILES_EMPTY_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Where `learn_cached_files` remembers a hash's file list. Not scoped by account: it describes the torrent, which
+/// is the same for every account, and holds nothing of the account's.
+fn cached_files_key(info_hash: &str) -> String {
+    format!("torbox:cachedfiles:v1:{info_hash}")
+}
+
+/// The files of one `checkcached?list_files=true` entry (`files: [{id, name, short_name, size, ...}]`), numbered by
+/// position because that is the only index the answer is certain to give distinctly. A file with no usable name or
+/// size is kept, as its place in the list is part of what the list says; `size_of` never reads a size below one.
+fn cached_listing_files(entry: &Value) -> Vec<TorrentFile> {
+    let Some(Value::Array(items)) = entry.get("files") else { return Vec::new() };
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let text = |key: &str| f.get(key).and_then(Value::as_str).unwrap_or_default();
+            let name = if text("name").is_empty() { text("short_name") } else { text("name") };
+            TorrentFile {
+                index: i as i64,
+                name: name.to_owned(),
+                size_bytes: f.get("size").and_then(Value::as_i64),
+            }
+        })
+        .collect()
 }
 
 // --- the account summary ---
@@ -2742,15 +2830,35 @@ impl Store for TorBoxStore {
     /// carries the pack's file list whenever an episode had to be picked from one. A movie resolves without
     /// listing files, so its size is simply not known. Cache-only: a size is only worth having if finding it
     /// costs nothing.
+    ///
+    /// When the account has no resolve entry (the release is cached at TorBox but not held), the list
+    /// `learn_cached_files` remembered answers instead, under a stricter rule: the file must be one whose name
+    /// declares this episode, or the torrent's only file. A pack that lists other episodes and not this one, or
+    /// names its files with no episode label, gives no size rather than a guessed one.
     fn known_file_size(&self, t: &ResolveTarget) -> Option<i64> {
-        let raw = self.cache.as_ref()?.get(&resolve_key(&self.account_identity(), &t.info_hash))?;
-        let entry = serde_json::from_str::<ResolveEntry>(&raw).ok()?;
-        if entry.files.is_empty() {
-            return None;
+        let held = self
+            .cache
+            .as_ref()?
+            .get(&resolve_key(&self.account_identity(), &t.info_hash))
+            .and_then(|raw| serde_json::from_str::<ResolveEntry>(&raw).ok())
+            .filter(|entry| !entry.files.is_empty());
+        if let Some(entry) = held {
+            let files = entry.files();
+            let id = select_file_id(&files, t).ok()??;
+            return size_of(&files, id);
         }
-        let files = entry.files();
+        let files = self.remembered_cached_files(&t.info_hash);
         let id = select_file_id(&files, t).ok()??;
-        size_of(&files, id)
+        let file = files.iter().find(|f| f.index == id)?;
+        let names_it = match (t.season, t.episode) {
+            (Some(season), Some(episode)) => crate::season::names_episode(&file.name, season, episode),
+            _ => false,
+        };
+        (names_it || files.len() == 1).then(|| size_of(&files, id)).flatten()
+    }
+
+    async fn learn_cached_files(&self, hashes: &[String]) {
+        TorBoxStore::learn_cached_files(self, hashes).await
     }
 
     /// The account listing, which a first play's status read needs to tell a held pack from one to add.

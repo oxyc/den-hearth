@@ -141,6 +141,62 @@ pub(crate) fn hydrate_pack_only_sizes(
     }
 }
 
+/// How many releases one list build may ask TorBox's cache check to list the files of: the ones a viewer is
+/// shown first. They go out in a single call.
+pub(crate) const CACHED_FILES_TOP_N: usize = PROBE_TOP_N;
+
+/// The size below which a listed number is not worth a file listing: one episode of a 1080p release rarely
+/// weighs more, while a pack of two or more episodes almost always does. A release under it keeps the
+/// indexer's number as it always did.
+pub(crate) const CACHED_FILES_MIN_BYTES: i64 = 4 * GIB;
+
+/// How long a list build waits for that one call. The list does not depend on it: what is not learned in time is
+/// asked again by the next build.
+pub(crate) const CACHED_FILES_BUDGET: Duration = Duration::from_millis(1500);
+
+/// The info hashes of the episode releases whose listed size nothing has confirmed and whose file list is worth
+/// asking TorBox for, best first, at most `CACHED_FILES_TOP_N`.
+///
+/// A release is one when TorBox holds it cached but this account does not (so no resolve entry, and no probe
+/// that is allowed to add it), its size is big enough to be a pack's (`CACHED_FILES_MIN_BYTES`), and nothing
+/// has confirmed it: no probe, no pack already named, and no store knowing the file's own size
+/// (`confirmed`). They are ranked with the list's own filters, so a release another filter drops is not asked
+/// about. A movie has no pack for its size to be confused with and gets none.
+pub(crate) fn cached_file_candidates(
+    seeds: &[RawStream],
+    filters: &RankFilters,
+    confirmed: &dyn Fn(&RawStream) -> bool,
+) -> Vec<String> {
+    if filters.episode.is_none() {
+        return Vec::new();
+    }
+    let eligible: Vec<RawStream> = seeds
+        .iter()
+        .filter(|s| {
+            s.cached
+                && !s.held
+                && s.locator.info_hash().is_some()
+                && s.size_bytes.is_some_and(|n| n >= CACHED_FILES_MIN_BYTES)
+                && s.pack_size_bytes.is_none()
+                && !s.probe_settled()
+                && !confirmed(s)
+        })
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+    let mut filters = filters.clone();
+    filters.result_cap = CACHED_FILES_TOP_N as i64;
+    let mut hashes: Vec<String> = Vec::new();
+    for s in rank_streams_debug(&eligible, filters, None) {
+        if let Some(hash) = s.locator.info_hash().map(str::to_owned).filter(|h| !hashes.contains(h)) {
+            hashes.push(hash);
+        }
+    }
+    hashes
+}
+
 /// How many releases one list build may probe because MaxSizeGB dropped them on a size nothing has confirmed.
 /// They join the same fan-out as the frontier's probes (its three slots and its deadline), after them.
 pub(crate) const SIZE_RECOVERY_PROBES: usize = 2;

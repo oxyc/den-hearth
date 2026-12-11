@@ -1488,4 +1488,199 @@ mod size_recovery {
         assert_eq!(account.resolved(PACKED), 0, "a movie over the budget was resolved");
         assert_eq!(count(&runtime, "queued"), 0);
     }
+
+    // --- an episode's own size for a pack TorBox holds cached but the account does not ---------------------------
+    //
+    // Through /stream with a real TorBox store over a recording client: the cache check, the one file-listing call,
+    // the corrected sizes in the list, and the calls later builds do not make.
+
+    const EP1: &str = "Strike.S01E01 [10Bit] [1080p.WEB-DL.H265-FT] [ENG-Lektor PL] [Alusia].mkv";
+    const EP2: &str = "Strike.S01E02 [10Bit] [1080p.WEB-DL.H265-FT] [ENG-Lektor PL] [Alusia].mkv";
+    const EP_BYTES: i64 = 2_100_000_000;
+    const PACK_BYTES: i64 = 17_825_000_000; // 16.6 GiB, what the indexer lists for every file of the pack
+
+    /// Everything the TorBox client was asked, as URLs.
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    /// A TorBox that holds every hash cached, lists `pack`'s files for `list_files=true`, and has an account that
+    /// holds nothing.
+    fn torbox(files: serde_json::Value) -> (Arc<dyn crate::scrape::Doer>, Calls) {
+        let calls: Calls = Arc::default();
+        let log = calls.clone();
+        let doer = Arc::new(MockDoer(move |req: reqwest::Request| {
+            log.lock().expect("the lock").push(req.url().to_string());
+            let hashes = req
+                .url()
+                .query_pairs()
+                .find(|(k, _)| k == "hash")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let with_files = req.url().query().is_some_and(|q| q.contains("list_files=true"));
+            let data: serde_json::Map<String, serde_json::Value> = hashes
+                .split(',')
+                .filter(|h| !h.is_empty())
+                .map(|h| {
+                    let entry = if with_files {
+                        serde_json::json!({"name": "pack", "size": PACK_BYTES, "hash": h, "files": files})
+                    } else {
+                        serde_json::json!({"name": "pack", "size": PACK_BYTES, "hash": h})
+                    };
+                    (h.to_owned(), entry)
+                })
+                .collect();
+            Ok(resp(200, &serde_json::json!({"success": true, "data": data}).to_string()))
+        }));
+        (doer, calls)
+    }
+
+    fn listing_calls(calls: &Calls) -> usize {
+        calls.lock().expect("the lock").iter().filter(|u| u.contains("list_files=true")).count()
+    }
+
+    fn pack_files(names: &[&str]) -> serde_json::Value {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| serde_json::json!({"id": i, "name": n, "short_name": n, "size": EP_BYTES}))
+            .collect()
+    }
+
+    fn torbox_handler(client: Arc<dyn crate::scrape::Doer>, seeds: fn() -> Vec<RawStream>) -> Handler {
+        let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(1 << 22));
+        new_handler(test_deps(move |d| {
+            d.cache = cache.clone();
+            d.make_scrapers = Arc::new(move |_| {
+                vec![fake_scraper("torrentio", move || Box::pin(async move { Ok(seeds()) }))]
+            });
+            let (cache, client) = (cache.clone(), client.clone());
+            d.make_stores = Arc::new(move |_| {
+                vec![Box::new(TorBoxStore {
+                    token: "tb-secret".into(),
+                    cache: Some(cache.clone()),
+                    api: TORBOX_API.into(),
+                    client: client.clone(),
+                }) as Box<dyn Store>]
+            });
+        }))
+    }
+
+    fn torbox_config() -> String {
+        blob(
+            r#"{"debrid":[{"service":"torbox","token":"tb-secret"}],"indexers":["torrentio"],"resultCap":20}"#,
+        )
+    }
+
+    fn strike_seeds() -> Vec<RawStream> {
+        vec![
+            // Cached but not held, and listing the whole pack's weight for this one file.
+            release(PACKED, EP1, Some(PACK_BYTES)),
+            // A single episode of its own: far too small to be a pack's total.
+            release(SMALL, "Strike.S01E01.720p.WEB.x264", Some(2 * GIB)),
+        ]
+    }
+
+    // The pack is cached at TorBox, not held, never probed and never resolved, and its title names the episode, so
+    // nothing used to correct its size. The cache check's file list names the episode's own file.
+    #[tokio::test]
+    async fn an_unheld_cached_pack_gets_the_episodes_own_size_from_one_file_listing() {
+        let (client, calls) = torbox(pack_files(&[EP1, EP2]));
+        let h = torbox_handler(client, strike_seeds);
+        let list = path(&torbox_config(), "series", "tt99:1:1");
+
+        let first = listed(&get(&h, &list, &[]).await);
+        let packed = &first[EP1];
+        assert!(
+            packed["sizeBytes"] == EP_BYTES && packed["packSizeBytes"] == PACK_BYTES,
+            "want the episode file's size and the pack's as context: {packed}"
+        );
+        let single = &first["Strike.S01E01.720p.WEB.x264"];
+        assert!(
+            single["sizeBytes"] == 2 * GIB && single["packSizeBytes"].is_null(),
+            "a release of one episode keeps its own number and names no pack: {single}"
+        );
+        assert_eq!(listing_calls(&calls), 1, "the file listing is one call");
+        let asked = calls.lock().expect("the lock").iter().find(|u| u.contains("list_files=true")).cloned();
+        let asked = asked.expect("a listing call");
+        assert!(asked.contains(PACKED) && !asked.contains(SMALL), "only the pack is asked about: {asked}");
+
+        let again = listed(&get(&h, &format!("{list}?fresh=1"), &[]).await);
+        assert_eq!(again[EP1]["sizeBytes"], EP_BYTES, "what was learned is kept: {}", again[EP1]);
+        assert_eq!(listing_calls(&calls), 1, "a later build asked again for a list it already holds");
+    }
+
+    // A pack whose listing holds other episodes and not this one is not made up a size: the title's number stands
+    // as it did, and the listing is not asked for again.
+    #[tokio::test]
+    async fn a_listing_without_the_episode_invents_no_size() {
+        let (client, calls) = torbox(pack_files(&[EP2, "Strike.S01E03 [10Bit].mkv"]));
+        let h = torbox_handler(client, strike_seeds);
+        let list = path(&torbox_config(), "series", "tt99:1:1");
+
+        let first = listed(&get(&h, &list, &[]).await);
+        let packed = &first[EP1];
+        assert!(
+            packed["sizeBytes"] == PACK_BYTES && packed["packSizeBytes"].is_null(),
+            "no file for the episode, so the listed size is left as it was: {packed}"
+        );
+        get(&h, &format!("{list}?fresh=1"), &[]).await;
+        assert_eq!(listing_calls(&calls), 1, "a listing that lacks the episode was asked for again");
+    }
+
+    // A pack whose files carry no episode label cannot say which file is this episode, so the largest is not
+    // guessed.
+    #[tokio::test]
+    async fn an_unlabelled_pack_listing_invents_no_size() {
+        let (client, _) = torbox(pack_files(&["a.mkv", "b.mkv", "c.mkv"]));
+        let h = torbox_handler(client, strike_seeds);
+        let list = path(&torbox_config(), "series", "tt99:1:1");
+
+        let packed = &listed(&get(&h, &list, &[]).await)[EP1];
+        assert!(
+            packed["sizeBytes"] == PACK_BYTES && packed["packSizeBytes"].is_null(),
+            "an unlabelled listing named no episode: {packed}"
+        );
+    }
+
+    // Nothing to ask about: every size is a single episode's, so the list costs no call beyond the cache check.
+    // A movie has no pack to correct and asks nothing either.
+    #[tokio::test]
+    async fn no_listing_is_asked_when_no_size_is_in_doubt() {
+        fn small() -> Vec<RawStream> {
+            vec![release(SMALL, "Strike.S01E01.720p.WEB.x264", Some(2 * GIB))]
+        }
+        fn film() -> Vec<RawStream> {
+            vec![release(PACKED, "Film.2019.2160p.REMUX", Some(40 * GIB))]
+        }
+        let (client, calls) = torbox(pack_files(&[EP1]));
+        let h = torbox_handler(client, small);
+        listed(&get(&h, &path(&torbox_config(), "series", "tt99:1:1"), &[]).await);
+        let (client_film, calls_film) = torbox(pack_files(&[EP1]));
+        let h = torbox_handler(client_film, film);
+        listed(&get(&h, &path(&torbox_config(), "movie", "tt98"), &[]).await);
+        assert_eq!((listing_calls(&calls), listing_calls(&calls_film)), (0, 0));
+    }
+
+    // One call however many releases are in doubt: only the top few are asked about, all in the same request.
+    #[tokio::test]
+    async fn the_listing_is_one_call_for_the_top_releases_only() {
+        fn many() -> Vec<RawStream> {
+            (0..12)
+                .map(|i| {
+                    release(
+                        &format!("{i:040x}"),
+                        &format!("Strike.S01E01.{i}.1080p.WEB-DL"),
+                        Some(PACK_BYTES),
+                    )
+                })
+                .collect()
+        }
+        let (client, calls) = torbox(pack_files(&[EP1]));
+        let h = torbox_handler(client, many);
+        listed(&get(&h, &path(&torbox_config(), "series", "tt99:1:1"), &[]).await);
+        assert_eq!(listing_calls(&calls), 1);
+        let asked = calls.lock().expect("the lock").iter().find(|u| u.contains("list_files=true")).cloned();
+        let asked = asked.expect("a listing call");
+        let hashes = asked.split("hash=").nth(1).and_then(|r| r.split('&').next()).unwrap_or_default();
+        assert_eq!(hashes.split(',').count(), crate::probe_fanout::CACHED_FILES_TOP_N, "{asked}");
+    }
 }
