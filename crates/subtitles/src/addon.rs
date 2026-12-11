@@ -2336,7 +2336,10 @@ mod translate_retry_tests {
             fresh_until: unix_seconds() + 3600,
             subs: vec![
                 opensubtitles::Subtitle { foreign_parts_only: true, ..listed_sub(5001) },
-                opensubtitles::Subtitle { release: "Outpost.S01E01.DUBBED.WEB-DL".into(), ..listed_sub(5002) },
+                opensubtitles::Subtitle {
+                    release: "Outpost.S01E01.DUBBED.WEB-DL".into(),
+                    ..listed_sub(5002)
+                },
             ],
         };
         state.cache.put(

@@ -742,11 +742,7 @@ mod tests {
             ok("http://192.0.2.20:8080/eyJ2IjoxfQ-_x"),
             Ok("http://192.0.2.20:8080/eyJ2IjoxfQ-_x".into())
         );
-        assert_eq!(
-            ok("HTTP://192.0.2.20:8080/abc"),
-            Ok("http://192.0.2.20:8080/abc".into()),
-            "normalised"
-        );
+        assert_eq!(ok("HTTP://192.0.2.20:8080/abc"), Ok("http://192.0.2.20:8080/abc".into()), "normalised");
         assert_eq!(
             ok("http://192.0.2.20:8080/den/eyJ2IjoxfQ-_x"),
             Ok("http://192.0.2.20:8080/den/eyJ2IjoxfQ-_x".into()),
@@ -755,7 +751,7 @@ mod tests {
         for refused in [
             "http://192.0.2.20:8081/abc",          // another port
             "https://192.0.2.20:8080/abc",         // another scheme
-            "http://169.254.169.254/abc",            // anywhere else
+            "http://169.254.169.254/abc",          // anywhere else
             "http://x@192.0.2.20:8080/abc",        // credentials
             "http://192.0.2.20:8080@evil.lan/abc", // credentials disguising the host
             "http://192.0.2.20:8080/abc?x=1",      // query

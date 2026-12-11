@@ -1131,8 +1131,11 @@ mod size_recovery {
         }
     }
 
-    const EPISODE_TITLES: [&str; 3] =
-        ["Outpost.S01E03.720p.WEB.x264", "Outpost.S01.1080p.WEB-DL.x264", "Outpost.S01E01-E06.1080p.WEB-DL.x264"];
+    const EPISODE_TITLES: [&str; 3] = [
+        "Outpost.S01E03.720p.WEB.x264",
+        "Outpost.S01.1080p.WEB-DL.x264",
+        "Outpost.S01E01-E06.1080p.WEB-DL.x264",
+    ];
 
     // The Outpost S1E3 shape with a 20 GB budget. The cold list leaves the pack-sized exact-episode release out — its
     // only size is an unconfirmed number over the budget — and probes it behind the reply with the frontier, without

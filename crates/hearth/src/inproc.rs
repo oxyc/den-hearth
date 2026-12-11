@@ -701,8 +701,7 @@ mod tests {
 
     #[test]
     fn the_bases_are_what_hearth_knows_to_be_itself() {
-        let bases =
-            scout_bases(8090, Some(8080), Some("http://192.0.2.20:8090/"), "https://d-play.example");
+        let bases = scout_bases(8090, Some(8080), Some("http://192.0.2.20:8090/"), "https://d-play.example");
         assert_eq!(
             urls(&bases),
             [
