@@ -268,7 +268,7 @@ pub(crate) fn source_presentation_fields(
             source_option_id,
             content_ref,
             readiness,
-            actions: actions(readiness),
+            actions: actions(readiness, stream),
             media: source_media(stream, attributes),
         },
     }
@@ -279,16 +279,19 @@ pub(crate) fn source_presentation_fields(
 /// in Scout's own lists, and the caller's list names its own.
 pub(crate) fn den_source_facts(stream: &RawStream) -> serde_json::Value {
     let readiness = readiness(stream);
-    let mut facts = json!({"readiness": readiness, "actions": actions(readiness)});
+    let mut facts = json!({"readiness": readiness, "actions": actions(readiness, stream)});
     if let Some(media) = source_media(stream, &crate::attributes::stream_attributes_ref(stream)) {
         facts["media"] = json!(media);
     }
     facts
 }
 
-fn actions(readiness: Readiness) -> Vec<Action> {
+/// A release the upstream reports with zero seeders stays `unavailable` but is not offered `prepare`: nothing can
+/// download it, so the preparation could never finish. Unreported seeders keep `prepare`.
+fn actions(readiness: Readiness, stream: &RawStream) -> Vec<Action> {
     match readiness {
         Readiness::Ready => vec![Action::Play],
+        Readiness::Unavailable if stream.seeders == Some(0) => Vec::new(),
         Readiness::Unavailable => vec![Action::Prepare],
         Readiness::Preparing | Readiness::Unknown => Vec::new(),
     }

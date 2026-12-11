@@ -44,6 +44,17 @@
       }
     },
     {
+      "name": "unavailable with no seeders cannot be prepared",
+      "locale": "en-US",
+      "stream": {"cached": false, "held": false, "cacheKnown": true, "seeders": 0},
+      "expected": {
+        "name": "4K • WEB-DL • HDR • 12 GB",
+        "description": "0 seeders · Not available yet",
+        "readiness": "unavailable",
+        "actions": []
+      }
+    },
+    {
       "name": "unknown in Swedish",
       "locale": "sv-SE",
       "stream": {"cached": false, "held": false, "cacheKnown": false},
