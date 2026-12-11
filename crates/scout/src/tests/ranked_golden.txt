@@ -70,7 +70,7 @@
 #2 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.mp4
    name: "1080p • WEB-DL • 1.4 GB"
    description: "Ready"
-   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   bingeGroup: "den-scout|1080p|webdl||"
    ticket: dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f file=None s=Some(1) e=Some(2) size=1503238553 accounts=["torbox"]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 #3 Synthetic.Show.S01.1080p.WEB-DL.x265-GRP
@@ -106,7 +106,7 @@
 #8 Synthetic.Show.S01E03.1080p.WEB-DL.H.264.mp4
    name: "1080p • WEB-DL"
    description: "Ready"
-   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   bingeGroup: "den-scout|1080p|webdl||"
    ticket: dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 file=None s=Some(1) e=Some(2) size=0 accounts=["torbox"]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 
@@ -208,19 +208,19 @@
 #1 Synthetic.Show.S01E02.2160p.WEB-DL.HDR10.HEVC
    name: "4K • WEB-DL • HDR"
    description: "Ready"
-   bingeGroup: "den-scout|2160p|webdl|hdr|dl.hdr10"
+   bingeGroup: "den-scout|2160p|webdl|hdr|"
    ticket: dedupe=https://addon.example/resolve/torbox/key/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/s01e02.mkv cache=url:3ddadf76f60b76bf22a249c61a338036 file=None s=Some(1) e=Some(2) size=0 accounts=[]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 #2 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.mp4
    name: "1080p • WEB-DL • 1.4 GB"
    description: "Ready"
-   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   bingeGroup: "den-scout|1080p|webdl||"
    ticket: dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f file=None s=Some(1) e=Some(2) size=1503238553 accounts=[]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 #3 Synthetic.Show.S01E03.1080p.WEB-DL.H.264.mp4
    name: "1080p • WEB-DL"
    description: "Ready"
-   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   bingeGroup: "den-scout|1080p|webdl||"
    ticket: dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 file=None s=Some(1) e=Some(2) size=0 accounts=[]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 
@@ -319,7 +319,7 @@
 #2 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.mp4
    name: "1080p • WEB-DL • 1.4 GB"
    description: "Ready"
-   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   bingeGroup: "den-scout|1080p|webdl||"
    ticket: dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f file=None s=Some(1) e=Some(2) size=1503238553 accounts=["torbox"]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 #3 Synthetic.Show.S01.1080p.WEB-DL.x265-GRP
@@ -349,7 +349,7 @@
 #7 Synthetic.Show.S01E03.1080p.WEB-DL.H.264.mp4
    name: "1080p • WEB-DL"
    description: "Ready"
-   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   bingeGroup: "den-scout|1080p|webdl||"
    ticket: dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 file=None s=Some(1) e=Some(2) size=0 accounts=["torbox"]
    denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
 
