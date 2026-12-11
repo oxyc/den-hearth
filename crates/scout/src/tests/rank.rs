@@ -181,6 +181,8 @@ fn release_group() {
         ("Movie.2024.WEB-DL-1080p.x265", ""),
         ("Movie 2024 1080p", ""),
         ("Show 1080p WEB-DL", ""),
+        ("Show.S01E02.1080p.WEB-DL.H.264.mp4", ""),
+        ("Show.S01E02.2160p.WEB-DL.HDR10.HEVC", ""),
     ];
     for (input, want) in cases {
         let got = crate::label::release_group(input);
