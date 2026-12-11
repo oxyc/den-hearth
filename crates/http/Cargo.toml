@@ -18,6 +18,8 @@ serde_json.workspace = true
 httpdate.workspace = true
 # Constant-time comparison of the /metrics bearer token.
 subtle.workspace = true
+# Origin allowlists (`origins`): the same URL parser reqwest uses, so an origin is read as a request to it would be.
+url.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }

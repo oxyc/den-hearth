@@ -147,24 +147,12 @@ pub(crate) fn parse_key_hashes(raw: &str) -> Vec<[u8; 32]> {
         .collect()
 }
 
-/// `SCOUT_ORIGINS`: comma-separated `scheme://host[:port]`, normalised to lower case without a trailing
-/// slash. An entry with a path, query or credentials is said once and skipped: an origin list that
-/// quietly admitted more than it names would not be a guard.
-pub(crate) fn parse_origins(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| {
-            let o = s.trim_end_matches('/').to_ascii_lowercase();
-            let ok = o.split_once("://").is_some_and(|(scheme, host)| {
-                matches!(scheme, "http" | "https") && !host.is_empty() && !host.contains(['/', '?', '#', '@'])
-            });
-            if !ok {
-                eprintln!("warning: SCOUT_ORIGINS entry {s:?} is not scheme://host[:port]; skipping it");
-            }
-            ok.then_some(o)
-        })
-        .collect()
+/// An origin list such as `SCOUT_ORIGINS` (the value of `var`): comma-separated `scheme://host[:port]`, normalised to
+/// lower case without a trailing slash, and compared as written (`den_http::origins::parse_exact_list`). An entry with
+/// a path, query or credentials is said once and skipped: an origin list that quietly admitted more than it names
+/// would not be a guard.
+pub(crate) fn parse_origins(var: &str, raw: &str) -> Vec<String> {
+    den_http::origins::parse_exact_list(var, raw)
 }
 
 /// `TRUSTED_PROXIES`: comma-separated IP addresses. A malformed entry is said once and skipped.
@@ -190,7 +178,7 @@ pub(crate) fn parse_aliases(raw: &str) -> Vec<(String, String)> {
         .filter(|s| !s.is_empty())
         .filter_map(|pair| {
             let parsed = pair.split_once('=').and_then(|(public, lan)| {
-                let one = |o: &str| parse_origins(o).into_iter().next();
+                let one = |o: &str| parse_origins("ORIGIN_ALIASES", o).into_iter().next();
                 Some((one(public)?, one(lan)?))
             });
             if parsed.is_none() {
@@ -264,10 +252,13 @@ impl Config {
         };
         Config {
             port: env_opt("PORT").and_then(|v| v.parse().ok()).unwrap_or(8095),
-            scout_origins: parse_origins(&env_opt("SCOUT_ORIGINS").unwrap_or_default()),
+            scout_origins: parse_origins("SCOUT_ORIGINS", &env_opt("SCOUT_ORIGINS").unwrap_or_default()),
             scout_key: env_opt("REMUX_SCOUT_KEY"),
             scout_install_url: env_opt("SCOUT_INSTALL_URL").map(|u| u.trim_end_matches('/').to_string()),
-            subtitle_origins: parse_origins(&env_opt("SUBTITLE_ORIGINS").unwrap_or_default()),
+            subtitle_origins: parse_origins(
+                "SUBTITLE_ORIGINS",
+                &env_opt("SUBTITLE_ORIGINS").unwrap_or_default(),
+            ),
             origin_aliases: parse_aliases(&env_opt("ORIGIN_ALIASES").unwrap_or_default()),
             browser_key_hashes: parse_key_hashes(&env_opt("BROWSER_KEY_HASHES").unwrap_or_default()),
             url_key,
@@ -315,7 +306,7 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("/dev/dri/renderD128")),
             trusted_proxies: parse_proxies(&env_opt("TRUSTED_PROXIES").unwrap_or_default()),
             public_session_proxy: env_opt("PUBLIC_SESSION_PROXY").and_then(|value| value.parse().ok()),
-            web_origins: parse_origins(&env_opt("WEB_ORIGINS").unwrap_or_default()),
+            web_origins: parse_origins("WEB_ORIGINS", &env_opt("WEB_ORIGINS").unwrap_or_default()),
             metrics_token: env_opt("METRICS_TOKEN"),
             log_requests: log_requests_on(get("LOG_REQUESTS").as_deref()),
             log_identity: log_identity_on(get("LOG_IDENTITY").as_deref()),
@@ -382,8 +373,10 @@ mod tests {
 
     #[test]
     fn scout_origins_admit_only_bare_origins() {
-        let o =
-            parse_origins("http://192.0.2.20:8080/, HTTPS://Scout.lan ,http://x/path,ftp://y,http://u@z,");
+        let o = parse_origins(
+            "SCOUT_ORIGINS",
+            "http://192.0.2.20:8080/, HTTPS://Scout.lan ,http://x/path,ftp://y,http://u@z,",
+        );
         assert_eq!(o, ["http://192.0.2.20:8080", "https://scout.lan"]);
     }
 

@@ -4,30 +4,10 @@
 
 use std::borrow::Cow;
 
-/// `text` with every configured secret and every URL replaced. Secrets first, so a secret that
-/// appears without its scheme (a host and path quoted by some error message) goes too.
+/// `text` with every configured secret written as `<scout>` and every URL as `<url>`
+/// (`den_http::log::scrub`).
 pub fn scrub(text: &str, secrets: &[&str]) -> String {
-    let mut s = text.to_string();
-    for secret in secrets.iter().filter(|x| !x.is_empty()) {
-        s = s.replace(secret, "<scout>");
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some(i) = [rest.find("http://"), rest.find("https://")].into_iter().flatten().min() {
-        out.push_str(&rest[..i]);
-        out.push_str("<url>");
-        let tail = &rest[i..];
-        let mut end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')' | ','))
-            .unwrap_or(tail.len());
-        // ffmpeg writes `<url>: Server returned 403`; the colon is the message's, not the URL's.
-        while end > 0 && tail[..end].ends_with([':', '.', ';']) {
-            end -= 1;
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    out
+    den_http::log::scrub(text, secrets, "<scout>")
 }
 
 /// The request path as the request log may show it: our own routes verbatim, a session path with the
