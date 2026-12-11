@@ -18,6 +18,7 @@ mod text;
 
 pub mod local;
 pub mod log;
+pub mod origins;
 pub mod prom;
 
 pub use auth::{bearer_matches, metrics_authorized};

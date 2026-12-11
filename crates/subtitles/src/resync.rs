@@ -64,41 +64,14 @@ const MAX_RELAY_BYTES: u64 = 8 << 30;
 
 /// An origin allowed to be a resync target: scheme, lower-cased host, and explicit port (the
 /// scheme's default filled in, so `http://h` and `http://h:80` are the same origin).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Origin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-impl std::fmt::Display for Origin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}://{}:{}", self.scheme, self.host, self.port)
-    }
-}
+pub use den_http::origins::Origin;
+use den_http::origins::{of as origin_of, parse as parse_origin};
 
 /// `SCOUT_ORIGINS`: comma-separated origins such as `http://192.0.2.20:8080`. An entry that is not
 /// a bare http(s) origin — a path, a query, credentials — is ignored with a warning rather than
 /// widened into one that would match more than the operator wrote.
 pub fn parse_origins(raw: &str) -> Vec<Origin> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| {
-            let origin = parse_origin(s);
-            if origin.is_none() {
-                eprintln!("warning: SCOUT_ORIGINS entry {s:?} is not an http(s) origin — ignored");
-            }
-            origin
-        })
-        .collect()
-}
-
-fn parse_origin(s: &str) -> Option<Origin> {
-    Url::parse(s)
-        .ok()
-        .filter(|u| u.path() == "/" && u.query().is_none() && u.fragment().is_none())
-        .and_then(|u| origin_of(&u))
+    den_http::origins::parse_list("SCOUT_ORIGINS", raw)
 }
 
 /// `SCOUT_ALIASES`: comma-separated `<public origin>=<LAN origin>` pairs, such as
@@ -134,19 +107,6 @@ pub fn local(mut url: Url, aliases: &[(Origin, Origin)]) -> Url {
         let _ = url.set_port(Some(lan.port));
     }
     url
-}
-
-/// The origin of a plain http(s) URL. A URL carrying credentials has none: `http://ok-host@evil/` is
-/// a request to `evil`, and nothing here should ever read it otherwise.
-fn origin_of(url: &Url) -> Option<Origin> {
-    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
-        return None;
-    }
-    Some(Origin {
-        scheme: url.scheme().to_string(),
-        host: url.host_str()?.to_ascii_lowercase(),
-        port: url.port_or_known_default()?,
-    })
 }
 
 /// The longest `/p/<ticket>` segment accepted. A ticket seals every debrid account on the install
