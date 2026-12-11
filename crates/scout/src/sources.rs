@@ -4,9 +4,9 @@
 //! Torrentio with its debrid account — named in the install config and scraped beside the indexers.
 //!
 //! They exist because the shared indexer instances increasingly answer only with a debrid account attached,
-//! and minting one server-side (MINT_INDEXER_CONFIGS) sends every household's token to a third party. A
-//! household that pastes its own addon link sends its token only where it chose to, and the link stays
-//! sealed inside the install config like the token does.
+//! and scout does not send a household's token to a third party to get one. A household that pastes its own
+//! addon link sends its token only where it chose to, and the link stays sealed inside the install config like
+//! the token does.
 //!
 //! The URL is the caller's, so the fetch is guarded where it can't be talked around: at dial time, every
 //! address a connection is about to reach must be public. A hostname that resolves to the LAN, loopback or
@@ -35,8 +35,10 @@ use crate::scrape::{parse_stremio_element, DoError, Doer};
 /// chosen by whoever built the config, so a map keyed by them would grow with traffic. (Go types it `Indexer`.)
 pub(crate) const OWN_SOURCES: &str = "own";
 
-/// Go `maxSources`: how many household sources one config may name.
-pub(crate) const MAX_SOURCES: usize = 3;
+/// Go `maxSources`: how many household sources one config may name. Four is the most that keeps the largest config
+/// the field caps admit (each source at `MAX_SOURCE_URL`) inside `MAX_CONFIG_BLOB` once sealed; `tests/core.rs`
+/// checks that, and five would not fit. The sources are fetched concurrently, so the count does not lengthen a scrape.
+pub(crate) const MAX_SOURCES: usize = 4;
 /// Go `maxSourceURL`: the longest source URL kept.
 pub(crate) const MAX_SOURCE_URL: usize = 2048;
 /// Go `errNotPublic`: the refusal a source connection gets for a non-public address. A reason constant.

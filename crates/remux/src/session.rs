@@ -1187,7 +1187,7 @@ impl Session {
                 Ok(r) => return Ok((r, None)),
                 Err(e) => e,
             };
-        let list = scout::list(st.scout_via(), &self.source, &self.imdb, None, false, false, false)
+        let list = scout::list(st.scout_via(), &self.source, &self.imdb, None, false, false)
             .await
             .map_err(|e| format!("{first}; listing the title again: {}", e.detail))?;
         let again = list
@@ -1980,7 +1980,7 @@ async fn scout_list(
 ) -> Result<Vec<scout::Stream>, ApiError> {
     let ScoutListOptions { playable, early_answer, allow_cinema, source_option_id } = options;
     let secrets = [source.base.as_str()];
-    scout::list(st.scout_via(), source, id, playable, early_answer, allow_cinema, source_option_id.is_some())
+    scout::list(st.scout_via(), source, id, playable, early_answer, allow_cinema)
         .await
         .map(|mut streams| {
             if let Some(source_option_id) = source_option_id {

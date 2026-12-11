@@ -16,7 +16,6 @@ use crate::config::{is_indexer_name, Config, Indexer, IndexerSet};
 use crate::coverage::parse_time;
 use crate::decisionlog::{quote_go, set_log_identity};
 use crate::handler::{go_duration, DEFAULT_LIST_TTL, DEFAULT_TIMEOUT};
-use crate::indexerconfig::{can_mint, enable_indexer_config_minting};
 use crate::loglimit::emit;
 use crate::managed_hls::{ManagedHlsResolver, TorBoxManagedHls};
 use crate::manifest::manifest_version;
@@ -37,7 +36,7 @@ pub struct Settings {
     pub scrape_timeout: Duration,
     pub list_ttl: Duration,
     pub public_url: String,
-    /// INDEXERS, DEFAULT_INDEXERS, DEFAULT_SOURCES and each named indexer's `<NAME>_URL` / `<NAME>_MINT_URL`.
+    /// INDEXERS, DEFAULT_INDEXERS, DEFAULT_SOURCES and each named indexer's `<NAME>_URL`.
     pub indexers: IndexerSet,
     /// Byte budget for the in-memory cache.
     pub cache_bytes: usize,
@@ -53,8 +52,6 @@ pub struct Settings {
     pub config_keys_prev: String,
     /// Bearer token for /metrics. Empty means the route 404s.
     pub metrics_token: String,
-    /// MINT_INDEXER_CONFIGS: send the debrid token to an indexer with a `<NAME>_MINT_URL` to mint its config segment.
-    pub mint_indexer_configs: bool,
     pub log_requests: bool,
     /// LOG_IDENTITY: off unless explicitly `1`/`true`/`on`/`yes`. A short-lived diagnostic that adds the IMDb id,
     /// season/episode and release names to the decision lines; the info hash is never logged either way.
@@ -88,7 +85,7 @@ pub fn startup_summary(s: &Settings, persistent: bool) -> String {
     // The fleet's one startup shape: `den-<addon> <version> listening on :<port> — <shared k=v> <own k=v>`.
     format!(
         "den-scout {} listening on :{} — metrics={} log_requests={} log_identity={} sealed={} revoked={} epoch={} \
-         require_iid={} remux={} indexers={} default_indexers={} unconfigured={} default_sources={} minting={} \
+         require_iid={} remux={} indexers={} default_indexers={} unconfigured={} default_sources={} \
          play_reserve={} cache={} cache_persistent={}",
         manifest_version(),
         s.port,
@@ -108,7 +105,6 @@ pub fn startup_summary(s: &Settings, persistent: bool) -> String {
         names(&mut ix.defaults.iter().map(|i| i.0.as_str())),
         names(&mut ix.unconfigured.iter().map(String::as_str)),
         ix.default_sources.len(),
-        on_off(s.mint_indexer_configs),
         s.play_reserve_adds,
         s.cache_dir,
         on_off(persistent),
@@ -117,8 +113,6 @@ pub fn startup_summary(s: &Settings, persistent: bool) -> String {
 
 /// Go `SettingsFromEnv`. `get` returns "" for an unset variable, as Go's `os.Getenv` does.
 pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
-    let mint_indexer_configs =
-        get("MINT_INDEXER_CONFIGS").eq_ignore_ascii_case("true") || get("MINT_INDEXER_CONFIGS") == "1";
     let flag = |name: &str| {
         let v = get(name);
         !v.is_empty() && v != "0"
@@ -128,7 +122,7 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
         scrape_timeout: dur_env(&get("SCRAPE_TIMEOUT_SECS"), DEFAULT_TIMEOUT),
         list_ttl: dur_env(&get("LIST_TTL_SECS"), DEFAULT_LIST_TTL),
         public_url: get("PUBLIC_BASE_URL"),
-        indexers: indexer_set_from_env(&get, mint_indexer_configs),
+        indexers: indexer_set_from_env(&get),
         cache_bytes: int_env(&get("MEMORY_CACHE_BYTES"), 48 << 20), // 48 MiB
         disk_cache_bytes: int_env(&get("DISK_CACHE_BYTES"), 256 << 20), // 256 MiB
         cache_dir: or_default(
@@ -139,7 +133,6 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
         config_key: get("CONFIG_KEY"),
         config_keys_prev: get("CONFIG_KEYS_PREV"),
         metrics_token: get("METRICS_TOKEN"),
-        mint_indexer_configs,
         log_requests: flag("LOG_REQUESTS"),
         log_identity: opt_in_env(&get("LOG_IDENTITY")),
         revocation: Revocation::from_vars("", |name| Some(get(name)), &emit),
@@ -152,10 +145,9 @@ pub fn settings_from_env(get: impl Fn(&str) -> String) -> Settings {
 }
 
 /// The operator's indexers. `INDEXERS` and `DEFAULT_INDEXERS` list names (comma- or space-separated, any case);
-/// each is asked at its `<NAME>_URL`, or, with minting on and a segment shape scout knows, minted against its
-/// `<NAME>_MINT_URL`. A listed name with neither is never asked and is named in the startup line. `DEFAULT_SOURCES`
-/// lists addon links, read as a config's own `sources` are.
-fn indexer_set_from_env(get: &impl Fn(&str) -> String, minting: bool) -> IndexerSet {
+/// each is asked at its `<NAME>_URL`. A listed name without one is never asked and is named in the startup line.
+/// `DEFAULT_SOURCES` lists addon links, read as a config's own `sources` are.
+fn indexer_set_from_env(get: &impl Fn(&str) -> String) -> IndexerSet {
     let list = |v: String| -> Vec<String> {
         v.split(|c: char| c == ',' || c.is_whitespace())
             .filter(|s| !s.is_empty())
@@ -184,12 +176,8 @@ fn indexer_set_from_env(get: &impl Fn(&str) -> String, minting: bool) -> Indexer
         let raw_url = get(&format!("{upper}_URL"));
         let url =
             raw_url.trim().strip_suffix("/manifest.json").unwrap_or(raw_url.trim()).trim_end_matches('/');
-        let mint = get(&format!("{upper}_MINT_URL"));
-        let mint = mint.trim().trim_end_matches('/');
         if !url.is_empty() {
             set.urls.insert(id.clone(), url.to_owned());
-        } else if minting && can_mint(&id) && !mint.is_empty() {
-            set.mint_urls.insert(id.clone(), mint.to_owned());
         } else {
             set.unconfigured.push(name);
             continue;
@@ -506,8 +494,6 @@ fn build_deps_with(
     cache: Arc<dyn Cache>,
     runtime: Arc<ScoutRuntime>,
 ) -> Deps {
-    // Decided once, at startup, from the operator's environment — never from a request.
-    enable_indexer_config_minting(settings.mint_indexer_configs);
     runtime.set_play_reserve(settings.play_reserve_adds);
     set_log_identity(settings.log_identity);
     // A client can first use a list's tickets up to 3×LIST_TTL_SECS after the list was built (see

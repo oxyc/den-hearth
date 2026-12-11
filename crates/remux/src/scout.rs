@@ -29,12 +29,33 @@ pub struct Stream {
     pub den_source: Option<DenSource>,
 }
 
+/// den-spec `source-presentation-v1`'s `denSource`: the neutral facts a release's readiness, codec and size are read
+/// from (`parse`).
 #[derive(Deserialize, Clone, Debug)]
 pub struct DenSource {
     #[serde(rename = "sourceOptionId")]
     pub source_option_id: String,
+    /// `ready`, `preparing`, `unavailable` or `unknown`; absent is unknown.
+    #[serde(default)]
+    pub readiness: Option<String>,
+    /// The user actions the source grants; only `play` matters here.
+    #[serde(default)]
+    pub actions: Vec<String>,
+    #[serde(default)]
+    pub media: Option<SourceMedia>,
 }
 
+#[derive(Deserialize, Clone, Debug, Default)]
+pub struct SourceMedia {
+    #[serde(rename = "videoCodec")]
+    pub video_codec: Option<String>,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: Option<u64>,
+}
+
+/// What remux decides a release on before opening it. `cached`, `codec` and `size_bytes` come from `denSource` where
+/// it states them (`parse`), else from scout's `attributes`; the rest have no field in source-presentation-v1 and are
+/// always scout's `attributes`.
 #[derive(Deserialize, Clone, Debug, Default)]
 pub struct Attributes {
     pub codec: Option<String>,
@@ -108,10 +129,31 @@ pub fn stream_list_url(install: &str, id: &str) -> String {
     format!("{install}/stream/{}/{id}.json", kind(id))
 }
 
+/// A stream list, each stream's readiness, video codec and size taken from its `denSource` wherever that states
+/// them. A fact `denSource` leaves out (or a stream without one: a scout that was not asked for source presentation,
+/// or predates it) stays as scout's `attributes` give it.
 pub fn parse(body: &[u8]) -> Result<Vec<Stream>, String> {
-    serde_json::from_slice::<StreamList>(body)
+    let mut streams = serde_json::from_slice::<StreamList>(body)
         .map(|l| l.streams)
-        .map_err(|e| format!("not a stream list: {e}"))
+        .map_err(|e| format!("not a stream list: {e}"))?;
+    for stream in &mut streams {
+        let Some(source) = &stream.den_source else { continue };
+        if let Some(readiness) = source.readiness.as_deref() {
+            stream.attributes.cached = match readiness {
+                "ready" => Some(source.actions.iter().any(|action| action == "play")),
+                "preparing" | "unavailable" => Some(false),
+                _ => None,
+            };
+        }
+        let media = source.media.clone().unwrap_or_default();
+        if media.video_codec.is_some() {
+            stream.attributes.codec = media.video_codec;
+        }
+        if media.size_bytes.is_some() {
+            stream.attributes.size_bytes = media.size_bytes;
+        }
+    }
+    Ok(streams)
 }
 
 /// The extension of a release whose name says it is in a container left out by name: one the probe can't open
@@ -370,7 +412,8 @@ const CLIENT_HEADER: &str = "x-den-client";
 
 /// The stream list for `imdb`, with the service key when the source has one, ranked for the browser whose report
 /// `playable` is. With `early_answer`, scout may answer before its slowest indexer; such a list is for picking what
-/// to open, never for deciding that nothing exists.
+/// to open, never for deciding that nothing exists. Always asks for source presentation: its `denSource` is what each
+/// release's readiness, codec and size are read from (`parse`).
 pub async fn list(
     via: Via<'_>,
     src: &ScoutSource,
@@ -378,7 +421,6 @@ pub async fn list(
     playable: Option<&crate::session::Playable>,
     early_answer: bool,
     allow_cinema: bool,
-    source_presentation: bool,
 ) -> Result<Vec<Stream>, ListError> {
     let fail = |status: Option<u16>, detail: String| ListError { status, detail };
     let mut url = reqwest::Url::parse(&stream_list_url(&src.base, imdb))
@@ -386,11 +428,9 @@ pub async fn list(
     if allow_cinema {
         url.query_pairs_mut().append_pair("allowCinema", "1");
     }
-    if source_presentation {
-        url.query_pairs_mut()
-            .append_pair("denSourcePresentationClient", "1")
-            .append_pair("denInterfaceLocale", "en-US");
-    }
+    url.query_pairs_mut()
+        .append_pair("denSourcePresentationClient", "1")
+        .append_pair("denInterfaceLocale", "en-US");
     let mut headers = reqwest::header::HeaderMap::new();
     // Names this a Den caller, so scout answers it the whole list rather than a stock player's ready-only one.
     headers.insert(CLIENT_HEADER, reqwest::header::HeaderValue::from_static("remux"));
@@ -776,6 +816,77 @@ mod tests {
         assert_eq!(s.attributes.size_bytes, Some(58_000_000_000));
         assert!(s.url.contains("/p/"));
         assert!(!s.attributes.label.is_empty());
+    }
+
+    /// The fixture with each stream's cached, codec and size moved out of `attributes` into `denSource`, as scout
+    /// answers a list asked for with source presentation.
+    fn fixture_presented() -> Vec<Stream> {
+        let mut list: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../testdata/scout-streams.json")).unwrap();
+        for (i, stream) in list["streams"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let a = stream["attributes"].as_object_mut().unwrap();
+            let (readiness, actions) = match a.remove("cached") {
+                Some(serde_json::Value::Bool(true)) => ("ready", serde_json::json!(["play"])),
+                Some(serde_json::Value::Bool(false)) => ("unavailable", serde_json::json!(["prepare"])),
+                _ => ("unknown", serde_json::json!([])),
+            };
+            let media =
+                serde_json::json!({"videoCodec": a.remove("codec"), "sizeBytes": a.remove("sizeBytes")});
+            stream["denSource"] = serde_json::json!({
+                "sourceOptionId": format!("src_{i}"), "readiness": readiness, "actions": actions, "media": media,
+            });
+        }
+        parse(list.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn den_source_decides_exactly_as_attributes_did() {
+        let (legacy, presented) = (fixture(), fixture_presented());
+        assert!(presented.iter().all(|s| s.den_source.is_some()));
+        for (av1, vp9) in [(false, false), (true, false), (false, true), (true, true)] {
+            let names = |list: &[Stream]| -> Vec<String> {
+                candidates(list, None, av1, vp9).iter().map(|s| s.filename().to_string()).collect()
+            };
+            assert_eq!(names(&presented), names(&legacy), "av1={av1} vp9={vp9}");
+        }
+        for (p, l) in presented.iter().zip(&legacy) {
+            assert_eq!(p.attributes.cached, l.attributes.cached, "{}", l.filename());
+            assert_eq!(p.attributes.codec, l.attributes.codec, "{}", l.filename());
+            assert_eq!(p.attributes.size_bytes, l.attributes.size_bytes, "{}", l.filename());
+        }
+    }
+
+    #[test]
+    fn den_source_wins_over_attributes_and_reads_readiness_neutrally() {
+        let stream = |den_source: serde_json::Value| {
+            let body = serde_json::json!({"streams": [{
+                "url": "http://scout/p/t",
+                "attributes": {"cached": true, "codec": "h264", "sizeBytes": 1, "label": "x"},
+                "denSource": den_source,
+            }]});
+            parse(body.to_string().as_bytes()).unwrap().remove(0).attributes
+        };
+        let a = stream(serde_json::json!({"sourceOptionId": "s", "readiness": "ready", "actions": ["play"],
+                                          "media": {"videoCodec": "hevc", "sizeBytes": 2}}));
+        assert_eq!((a.cached, a.codec.as_deref(), a.size_bytes), (Some(true), Some("hevc"), Some(2)));
+        for (readiness, actions, cached) in [
+            (serde_json::json!("preparing"), serde_json::json!([]), Some(false)),
+            (serde_json::json!("unavailable"), serde_json::json!(["prepare"]), Some(false)),
+            (serde_json::json!("unknown"), serde_json::json!([]), None),
+            (serde_json::json!("ready"), serde_json::json!([]), Some(false)),
+            (serde_json::Value::Null, serde_json::json!([]), Some(true)),
+        ] {
+            let a = stream(
+                serde_json::json!({"sourceOptionId": "s", "readiness": readiness, "actions": actions}),
+            );
+            assert_eq!(a.cached, cached, "{readiness} {actions}");
+            assert_eq!(
+                (a.codec.as_deref(), a.size_bytes),
+                (Some("h264"), Some(1)),
+                "a fact denSource leaves out stays scout's attributes"
+            );
+            assert!(!a.label.is_empty(), "what denSource has no field for stays scout's attributes");
+        }
     }
 
     // Outpost S1E3: scout corrects `sizeBytes` to the episode's own 1.1 GB and keeps the season pack's 68 GB

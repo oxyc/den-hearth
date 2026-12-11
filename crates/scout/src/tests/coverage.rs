@@ -88,7 +88,7 @@ fn classify_scrape() {
         ("non-public household source", err(&format!("dial: {ERR_NOT_PUBLIC}")), OUTCOME_REFUSED),
         ("network failure", err("connection reset"), OUTCOME_UNREACHABLE),
         ("no config URL", unaskable(false), OUTCOME_MISCONFIGURED),
-        ("config mint failed", unaskable(true), OUTCOME_UNREACHABLE),
+        ("not addressable just now", unaskable(true), OUTCOME_UNREACHABLE),
     ];
     for (name, e, want) in cases {
         let got = classify(asked().as_ref(), e.as_ref());

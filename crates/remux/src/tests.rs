@@ -442,7 +442,51 @@ fn origin_degraded(status: u16, reason: &str) -> Response<OriginBody> {
         .unwrap()
 }
 
+/// The fake scout. A stream list asked for with source presentation answers as scout does then: each stream's
+/// readiness, codec and size in `denSource`, and none of the three left in `attributes`, so every test that lists
+/// through den-remux proves it decides on `denSource`. A list asked for without it is refused.
 async fn origin_handle<B>(
+    addr: std::net::SocketAddr,
+    files: std::net::SocketAddr,
+    req: Request<B>,
+) -> Response<OriginBody> {
+    let listing = req.uri().path().contains("/stream/");
+    if listing && !req.uri().query().is_some_and(|q| q.contains("denSourcePresentationClient=1")) {
+        return origin_full(400, "den-remux listed without asking for source presentation");
+    }
+    let resp = origin_scout(addr, files, req).await;
+    if !listing || resp.status() != StatusCode::OK {
+        return resp;
+    }
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for (i, stream) in list["streams"].as_array_mut().unwrap().iter_mut().enumerate() {
+        let attributes = stream["attributes"].as_object_mut().unwrap();
+        let (readiness, actions) = match attributes.remove("cached") {
+            Some(serde_json::Value::Bool(true)) => ("ready", serde_json::json!(["play"])),
+            Some(serde_json::Value::Bool(false)) => ("unavailable", serde_json::json!(["prepare"])),
+            _ => ("unknown", serde_json::json!([])),
+        };
+        let mut media = serde_json::Map::new();
+        if let Some(codec) = attributes.remove("codec") {
+            media.insert("videoCodec".into(), codec);
+        }
+        if let Some(size) = attributes.remove("sizeBytes") {
+            media.insert("sizeBytes".into(), size);
+        }
+        stream["denSource"] = serde_json::json!({
+            "sourceOptionId": format!("src_{i}"),
+            "readiness": readiness,
+            "actions": actions,
+            "media": media,
+        });
+    }
+    list["denSourcePresentation"] =
+        serde_json::json!({"version": 1, "minimumClientVersion": 1, "interfaceLocale": "en-US"});
+    origin_full(200, list.to_string())
+}
+
+async fn origin_scout<B>(
     addr: std::net::SocketAddr,
     files: std::net::SocketAddr,
     req: Request<B>,
@@ -2771,10 +2815,8 @@ async fn a_list_and_a_resolve_are_the_same_in_process_and_over_http() {
     for (config, id) in
         [("cfg", "tt0000001"), (SCOPED, "tt0000005"), ("cfg", "tt0000004:1:2"), ("cfg", "tt9")]
     {
-        let a =
-            list(over_http.scout_via(), &source(config), id, None, false, false, false).await.ok().unwrap();
-        let b =
-            list(in_process.scout_via(), &source(config), id, None, false, false, false).await.ok().unwrap();
+        let a = list(over_http.scout_via(), &source(config), id, None, false, false).await.ok().unwrap();
+        let b = list(in_process.scout_via(), &source(config), id, None, false, false).await.ok().unwrap();
         let names = |l: &[crate::scout::Stream]| {
             l.iter().map(|s| (s.url.clone(), s.filename().to_string())).collect::<Vec<_>>()
         };
@@ -2792,17 +2834,15 @@ async fn a_list_and_a_resolve_are_the_same_in_process_and_over_http() {
     // Refusals carry the same status both ways: a scoped config without the key, and a config scout won't open.
     for (config, key) in [(SCOPED, None), ("bad", Some(SCOUT_KEY))] {
         let src = ScoutSource { base: format!("{}/{config}", fake.url), key: key.map(String::from) };
-        let a =
-            list(over_http.scout_via(), &src, "tt0000001", None, false, false, false).await.err().unwrap();
-        let b =
-            list(in_process.scout_via(), &src, "tt0000001", None, false, false, false).await.err().unwrap();
+        let a = list(over_http.scout_via(), &src, "tt0000001", None, false, false).await.err().unwrap();
+        let b = list(in_process.scout_via(), &src, "tt0000001", None, false, false).await.err().unwrap();
         assert_eq!((a.status, a.detail), (b.status, b.detail), "{config}");
     }
     let http_connections = fake.connections.load(Relaxed);
     assert!(http_connections > 0);
 
     // Only the in-process side again: not one more connection.
-    list(in_process.scout_via(), &source("cfg"), "tt0000001", None, false, false, false).await.ok().unwrap();
+    list(in_process.scout_via(), &source("cfg"), "tt0000001", None, false, false).await.ok().unwrap();
     assert_eq!(fake.connections.load(Relaxed), http_connections);
 }
 

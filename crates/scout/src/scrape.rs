@@ -5,11 +5,11 @@
 //! Indexer scrapers (ported from src/scrape/*). One shared Stremio-protocol client; fan-out with a
 //! per-indexer timeout, gather-what-responded, dedupe by infohash.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -26,12 +26,10 @@ use crate::coverage::{
 };
 use crate::decisionlog::{decision_line, scrape_suffix};
 use crate::hostlimit::{new_host_limiter, wait, HostLimiter};
-use crate::indexerconfig::{
-    indexer_base_with_config, mint_indexer_configs_enabled, read_capped, UnaskableScraper,
-};
+use crate::indexerconfig::read_capped;
 use crate::label::MIB;
 use crate::locator::SourceLocator;
-use crate::loglimit::{emit, log_limited};
+use crate::loglimit::log_limited;
 use crate::metrics::metrics;
 use crate::probe::Probe;
 use crate::rank::{re2, RawStream, GIB};
@@ -90,12 +88,6 @@ pub trait Scraper: Send + Sync {
     fn label(&self) -> String {
         String::new()
     }
-
-    /// Slow setup a scraper must finish BEFORE its scrape budget starts. Go builds its scrapers (minting an indexer's
-    /// config included) in `makeScrapers`, ahead of and outside the per-indexer budget; here scrapers are built by a
-    /// plain function, so a scraper that has to mint does it in this hook instead, which `scrape_covered` awaits
-    /// before it starts the clock. A later `scrape` finds the work done (indexerconfig.rs keeps the answer).
-    async fn prepare(&self) {}
 }
 
 /// Go `maxScrapeBytes`: the cap on an addon response body (a stream list is far smaller).
@@ -104,12 +96,6 @@ pub(crate) const MAX_SCRAPE_BYTES: usize = 2 << 20; // 2 MiB
 /// Go `scrapeUserAgent` is a browser-like UA: Torrentio & co. 403 the default Go-http-client signature.
 pub(crate) const SCRAPE_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-
-/// Locks a module-level map. A poisoned lock still holds a valid map (every edit under it finishes before anything
-/// can panic), so it is used as it is.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 // --- errors ---
 
@@ -129,13 +115,12 @@ impl fmt::Display for HttpStatusError {
 
 impl Error for HttpStatusError {}
 
-/// Go `unaskableScraper`'s error: an indexer that cannot be addressed (it needs a per-install config segment and
-/// none was supplied or could be minted) fails without making a request. Go tells such a scraper apart by its
-/// type; the `Scraper` trait has no such hook, so the failure itself says what it is, and `classify_outcome` reads
-/// it back.
+/// Go `unaskableScraper`'s error: an indexer that cannot be addressed fails without making a request. Go tells such
+/// a scraper apart by its type; the `Scraper` trait has no such hook, so the failure itself says what it is, and
+/// `classify_outcome` reads it back.
 ///
-/// `transient` separates "not configured" from "the mint failed just now". Only the first is excluded from the
-/// empty-result quorum; a transient failure means we genuinely do not know what this indexer would have said,
+/// `transient` separates "not configured" from "could not be addressed just now". Only the first is excluded from
+/// the empty-result quorum; a transient failure means we genuinely do not know what this indexer would have said,
 /// which is exactly the state the quorum exists to detect.
 #[derive(Debug)]
 pub(crate) struct UnaskableError {
@@ -177,8 +162,8 @@ impl fmt::Display for IndexerCircuitOpen {
 impl Error for IndexerCircuitOpen {}
 
 /// Go `classifyScrape` (coverage.go), less its type switch on the scraper: what one scrape's error means for
-/// coverage. `None` is a scrape that answered. The unaskable case is read from the error, which
-/// `UnaskableScraper` and the minting scraper make a `UnaskableError`.
+/// coverage. `None` is a scrape that answered. The unaskable case is read from the error, which `UnaskableScraper`
+/// makes a `UnaskableError`.
 pub(crate) fn classify_outcome(err: Option<&(dyn Error + 'static)>) -> &'static str {
     let Some(err) = err else { return OUTCOME_ANSWERED };
     let chain = || std::iter::successors(Some(err), |&e| e.source());
@@ -715,59 +700,6 @@ impl Scraper for SourceScraper {
     }
 }
 
-/// An indexer that needs a per-install config segment, with minting on: the segment is minted from the household's
-/// debrid account when the scraper is first asked, then the indexer is asked like any other.
-///
-/// Go mints inside `makeScrapers`, before the scrape and outside its 8 s budget. `Deps::make_scrapers` is a plain
-/// function here, so the mint is deferred to `prepare`, which `scrape_covered` awaits BEFORE it starts the scrape's
-/// clock: the mint's own ceiling (`MINT_TIMEOUT`, 3 s) is all it can cost, and the budget is left intact exactly as
-/// the comment on that constant requires. indexerconfig.rs keeps the result (and a failure, for two minutes), so the
-/// `scrape` that follows finds the mint done. A mint that fails leaves the scraper unaskable for this scrape,
-/// which is what Go's `unaskableScraper` is: `UnaskableError`, with the same transient/misconfigured split.
-pub(crate) struct MintingScraper {
-    pub(crate) indexer: Indexer,
-    /// Only the debrid accounts are read, to mint from.
-    pub(crate) config: Config,
-    /// The operator's `<NAME>_MINT_URL`: the indexer's origin, which the minted segment is appended to.
-    pub(crate) mint_base: String,
-    pub(crate) client: Arc<dyn Doer>,
-}
-
-#[async_trait]
-impl Scraper for MintingScraper {
-    fn id(&self) -> Indexer {
-        self.indexer.clone()
-    }
-
-    async fn prepare(&self) {
-        let _ =
-            indexer_base_with_config(&self.indexer, &self.mint_base, &self.config, Some(&*self.client)).await;
-    }
-
-    async fn scrape(&self, q: &ScrapeQuery) -> Result<Vec<RawStream>, DoError> {
-        let (base, transient) =
-            indexer_base_with_config(&self.indexer, &self.mint_base, &self.config, Some(&*self.client)).await;
-        if base.is_empty() {
-            // A transient mint failure is an outage, not a misconfiguration — don't tell the operator
-            // to configure something that already is. The mint logs its own reason.
-            if !transient {
-                log_indexer_skip_once(&self.indexer);
-            }
-            return Err(Box::new(UnaskableError { indexer: self.indexer.0.clone(), transient }));
-        }
-        StremioScraper { indexer: self.indexer.clone(), base_url: base, client: Arc::clone(&self.client) }
-            .scrape(q)
-            .await
-    }
-
-    /// The same answer for the same indexer and account, however many times its minted URL has been re-minted. The
-    /// account's token is hashed, as everywhere a key is made from one.
-    fn answer_key(&self) -> Option<String> {
-        let acct = self.config.debrid.first()?;
-        Some(key_hash(&format!("mint:{}:{}:{}", self.indexer.0, acct.service.as_str(), acct.token)))
-    }
-}
-
 // --- fan-out + dedupe ---
 
 /// Go `newSourceClient` as the `Doer` household sources are fetched with: the guarded client behind
@@ -802,53 +734,9 @@ pub(crate) fn make_scrapers(
                 base_url: base.clone(),
                 client: Arc::clone(&client),
             }));
-            continue;
-        }
-        let Some(mint_base) = indexers.mint_urls.get(id) else { continue };
-        // Asked bare, an indexer that serves streams only behind a per-install config segment does not fail
-        // usefully: it may answer 200 with an empty list, which counts as a response and votes on whether a
-        // release exists. So it is minted one from the debrid account we already hold, when the operator has allowed
-        // it and the household named this indexer itself: the token never goes to a host the config only defaulted
-        // to.
-        if mint_allowed(mint_indexer_configs_enabled(), config) {
-            out.push(Box::new(MintingScraper {
-                indexer: id.clone(),
-                config: Config { debrid: config.debrid.clone(), ..Default::default() },
-                mint_base: mint_base.clone(),
-                client: Arc::clone(&client),
-            }));
-        } else {
-            log_indexer_skip_once(id);
-            // Kept in the list as a scraper that cannot answer, rather than dropped from it. Dropping removed it
-            // from the quorum too, so "an empty result is authoritative only when EVERY indexer answered" silently
-            // became "…every indexer we still bother asking", and one 200-empty from another indexer was again a
-            // confident "this release does not exist".
-            out.push(Box::new(UnaskableScraper { indexer: id.clone(), transient: false }));
         }
     }
     out
-}
-
-/// Whether the account's token may be minted into an indexer config: only with the operator's `MINT_INDEXER_CONFIGS`
-/// (`minting`), and only for indexers the config named itself rather than the operator's defaults it was given.
-pub(crate) fn mint_allowed(minting: bool, config: &Config) -> bool {
-    minting && !config.indexers_defaulted
-}
-
-/// Once per indexer per process: this runs on every request, and the operator needs the line once.
-static INDEXER_SKIP_LOGGED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// Go `logIndexerSkipOnce`.
-fn log_indexer_skip_once(id: &Indexer) {
-    if !lock(&INDEXER_SKIP_LOGGED).insert(id.0.clone()) {
-        return;
-    }
-    emit(&format!(
-        "{} needs a per-install config URL and has none — not querying it. Set {}_URL to the indexer's address \
-         with its config segment.",
-        id.0,
-        id.0.to_ascii_uppercase()
-    ));
 }
 
 /// Go `scrapeAll` runs every scraper concurrently under a per-indexer timeout; drops those that error/time
@@ -1029,8 +917,6 @@ fn millis(d: Duration) -> i64 {
 /// The request itself, under its own timeout, and counted (Go's `metrics.indexerResult` beside `sc.scrape`: once per
 /// question asked of the indexer, whoever is waiting on it). A timeout drops the scrape, which is how a deadline
 /// cancels it.
-///
-/// `prepare` runs first and OUTSIDE the timeout: Go builds its scrapers, minting included, before this budget starts.
 async fn ask(sc: &dyn Scraper, q: &ScrapeQuery, deadline: TokioInstant) -> ScrapeAttempt {
     use crate::indexer_health::CallOutcome;
 
@@ -1041,7 +927,6 @@ async fn ask(sc: &dyn Scraper, q: &ScrapeQuery, deadline: TokioInstant) -> Scrap
         return ScrapeAttempt::failed(Arc::new(IndexerCircuitOpen));
     };
     let health_started = TokioInstant::now();
-    sc.prepare().await;
     let start = Instant::now();
     // Admission covers only a real upstream request: settled cache hits and same-question singleflight followers
     // never consume it. Its FIFO wait is part of the list build's absolute budget, and the owned guard covers the
@@ -1341,7 +1226,7 @@ pub(crate) async fn scrape_covered_until(
     // shipped default — every genuinely empty result was reported as an indexer outage, negative caching
     // never ran, and three unavailable titles in a row flipped /health to degraded on a healthy service.
     // A permanent misconfiguration is not a transient failure, and feeding both into one counter loses
-    // the difference. It is reported once per process by `log_indexer_skip_once` instead.
+    // the difference.
     //
     // A NON-empty partial list is a different case, and conflating the two was a mistake worth recording.
     // Marking it non-authoritative made every response uncacheable whenever ONE indexer was flaky: the
@@ -1351,8 +1236,8 @@ pub(crate) async fn scrape_covered_until(
     // carries the incompleteness so the caller can hold it for a shorter time instead.
     let mut complete = true;
     for rep in &reports {
-        // Only a PERMANENTLY unaskable indexer is excused. One whose config could not be minted this
-        // minute is an outage: it would have voted, and we do not know how.
+        // Only a PERMANENTLY unaskable indexer is excused. One that could not be addressed this minute is
+        // an outage: it would have voted, and we do not know how.
         if excused_from_quorum(&rep.outcome) {
             continue;
         }

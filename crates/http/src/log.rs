@@ -67,6 +67,33 @@ pub fn redact_first_segment<'a>(path: &'a str, routes: &[&str]) -> Cow<'a, str> 
     }
 }
 
+/// `text` with every one of `secrets` written as `placeholder` and every http(s) URL as `<url>`, for a line that quotes
+/// upstream or tool output (an error message, ffmpeg's stderr). Secrets go first, so one quoted without its scheme (a
+/// host and path some error message prints) goes too. A URL ends at whitespace or `"'>),`, and a `:`, `.` or `;` it
+/// ends with is left to the message: ffmpeg writes `<url>: Server returned 403`.
+pub fn scrub(text: &str, secrets: &[&str], placeholder: &str) -> String {
+    let mut s = text.to_string();
+    for secret in secrets.iter().filter(|x| !x.is_empty()) {
+        s = s.replace(secret, placeholder);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = [rest.find("http://"), rest.find("https://")].into_iter().flatten().min() {
+        out.push_str(&rest[..i]);
+        out.push_str("<url>");
+        let tail = &rest[i..];
+        let mut end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')' | ','))
+            .unwrap_or(tail.len());
+        while end > 0 && tail[..end].ends_with([':', '.', ';']) {
+            end -= 1;
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// How often one failure condition may write a line.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -174,6 +201,29 @@ mod tests {
         );
         // No routes at all: every non-empty first segment goes.
         assert_eq!(redact_first_segment("/health/x", &[]), "/<config>/x");
+    }
+
+    #[test]
+    fn scrub_removes_secrets_then_urls_and_keeps_the_message() {
+        let secret = "http://192.0.2.20:8080/eyJzZWFsZWQiOiJ4In0";
+        assert_eq!(
+            scrub(
+                &format!("list failed: error sending request for url ({secret}/stream.json)"),
+                &[secret, ""],
+                "<s>"
+            ),
+            "list failed: error sending request for url (<s>/stream.json)"
+        );
+        assert_eq!(
+            scrub("bad config eyJzZWFsZWQ rejected", &["eyJzZWFsZWQ"], "<s>"),
+            "bad config <s> rejected"
+        );
+        assert_eq!(
+            scrub("https://cdn.example/d/ABC/movie.mkv: Server returned 403", &[], "<s>"),
+            "<url>: Server returned 403"
+        );
+        assert_eq!(scrub("a 'http://h/x', then https://h/y.", &[], "<s>"), "a '<url>', then <url>.");
+        assert_eq!(scrub("no urls here", &[], "<s>"), "no urls here");
     }
 
     #[test]

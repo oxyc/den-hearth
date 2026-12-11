@@ -915,7 +915,7 @@ async fn fingerprint(st: &Arc<AppState>, ep: &Episode, base: &str) -> Result<(Pr
         return Err(Failure::Held(hold));
     }
     let src = crate::scout::ScoutSource { base: base.to_string(), key: st.cfg.scout_key.clone() };
-    let list = crate::scout::list(st.scout_via(), &src, &ep.id(), None, false, false, false)
+    let list = crate::scout::list(st.scout_via(), &src, &ep.id(), None, false, false)
         .await
         .map_err(|_| Failure::Failed("scout"))?;
     let picks = cheapest(&list);
