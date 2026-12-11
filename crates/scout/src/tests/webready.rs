@@ -15,7 +15,7 @@ fn web_ready() {
         ("https m4v by name", named("Movie.m4v"), "https://s/p/t", true),
         ("https mkv by name", named("Movie.2020.2160p.REMUX.TrueHD.mkv"), "https://s/p/t", false),
         ("no extension", named("Movie 2020 1080p WEB-DL"), "https://s/p/t", false),
-        ("http mp4", named("Movie.mp4"), "http://192.168.1.20:8080/p/t", false),
+        ("http mp4", named("Movie.mp4"), "http://192.0.2.20:8080/p/t", false),
         (
             "probe says mkv despite .mp4 name",
             RawStream { probe: Some(mkv), ..named("Movie.mp4") },

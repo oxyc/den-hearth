@@ -10,7 +10,7 @@ From the repository root:
 
 ```sh
 # Replace this with the stable address of the machine running Hearth.
-HEARTH_PUBLIC_BASE_URL=http://192.168.1.20:8090 sh selfhost/init.sh
+HEARTH_PUBLIC_BASE_URL=http://192.0.2.20:8090 sh selfhost/init.sh
 # Review selfhost/.env and add any optional provider settings you need.
 docker compose --env-file selfhost/.env -f selfhost/compose.yaml up -d
 curl http://localhost:8090/health
@@ -26,11 +26,12 @@ is sealed.
 
 The generated config keys are optional only for a disposable trusted-LAN setup. With them set, account tokens are
 sealed in addon URLs (see [`docs/SEALED-CONFIG.md`](../docs/SEALED-CONFIG.md)). `selfhost/init.sh` generates
-`SCOUT_CONFIG_KEY`, `REEL_CONFIG_KEY` and `SUBS_CONFIG_KEY` but not `HEARTH_CONFIG_KEY`, so the Den addon seals its
-installs with a key derived from `SCOUT_CONFIG_KEY`. Losing or changing `SCOUT_CONFIG_KEY` therefore breaks installed
-Den URLs, and rotating it rotates the Den key with it (keep the old value in `SCOUT_CONFIG_KEYS_PREV`). Set
-`HEARTH_CONFIG_KEY` to give the addon a key of its own, and then set `HEARTH_CONFIG_KEYS_PREV=scout` so installs
-sealed under the derived key keep opening. The generated Reel signing secret
+`HEARTH_CONFIG_KEY`, which seals the installable `/den` addon, along with `SCOUT_CONFIG_KEY`, `REEL_CONFIG_KEY` and
+`SUBS_CONFIG_KEY`. Losing or changing `HEARTH_CONFIG_KEY` breaks installed Den URLs (keep the old value in
+`HEARTH_CONFIG_KEYS_PREV` when you rotate it). An `.env` written by an older `init.sh` has no `HEARTH_CONFIG_KEY`, and
+the addon then derives its key from `SCOUT_CONFIG_KEY`, so that key matters to installed Den URLs too. To give such a
+node a key of its own, set `HEARTH_CONFIG_KEY` and `HEARTH_CONFIG_KEYS_PREV=scout`, so installs sealed under the
+derived key keep opening. The generated Reel signing secret
 also prevents editing signed media links, and the Remux URL key keeps browser sessions valid across restarts. The
 debrid account belongs in the configure page, not in the server environment.
 
@@ -63,7 +64,7 @@ The combined `/den` addon is available only when Scout, Reel, and Subtitles are 
 also needs Remux. A node with a subset has no installable addon. The per-service `/scout`, `/reel` and `/subs`
 mounts remain for transport and operations (health, metrics, signed media and play links), not for installs.
 
-Set `HEARTH_PUBLIC_BASE_URL` to the origin clients use, such as `http://192.168.1.20:8090` or
+Set `HEARTH_PUBLIC_BASE_URL` to the origin clients use, such as `http://192.0.2.20:8090` or
 `https://hearth.example.net`; the `/den` addon puts its mount under it. Without it, links are built from the
 request's origin, which is wrong behind a proxy that rewrites the host.
 
@@ -103,7 +104,7 @@ means the client itself, not the server.
 
 Chromecast splits this into two paths. Den's Web Sender remains on HTTPS, while the receiver may load a signed
 Remux playlist directly from a private-LAN HTTP address. Set, for example,
-`HEARTH_PUBLIC_BASE_URL=http://192.168.1.20:8090`; Den accepts HTTP Cast media only on an RFC 1918 address or
+`HEARTH_PUBLIC_BASE_URL=http://<reserved-LAN-IP>:8090`; Den accepts HTTP Cast media only on an RFC 1918 address or
 `*.local` name and only for the exact signed Remux playlist shape. Public HTTP hosts, loopback, credentials, query
 parameters, and arbitrary paths remain refused. Managed CDN media remains HTTPS-only.
 

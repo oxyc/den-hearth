@@ -557,7 +557,7 @@ mod tests {
         for location in [
             "http://127.0.0.1:9/x",
             "http://169.254.169.254/latest/meta-data",
-            "http://192.168.1.20:8080/x",
+            "http://192.0.2.20:8080/x",
             "http://10.0.0.5/x",
             "http://100.64.0.1/x",
             "http://[::1]/x",
@@ -736,42 +736,38 @@ mod tests {
 
     #[test]
     fn a_scoped_scout_url_must_be_an_allowed_origin_and_one_config_segment() {
-        let allowed = ["http://192.168.1.20:8080".to_string()];
+        let allowed = ["http://192.0.2.20:8080".to_string()];
         let ok = |u: &str| validate_scoped(u, &allowed);
         assert_eq!(
-            ok("http://192.168.1.20:8080/eyJ2IjoxfQ-_x"),
-            Ok("http://192.168.1.20:8080/eyJ2IjoxfQ-_x".into())
+            ok("http://192.0.2.20:8080/eyJ2IjoxfQ-_x"),
+            Ok("http://192.0.2.20:8080/eyJ2IjoxfQ-_x".into())
         );
+        assert_eq!(ok("HTTP://192.0.2.20:8080/abc"), Ok("http://192.0.2.20:8080/abc".into()), "normalised");
         assert_eq!(
-            ok("HTTP://192.168.1.20:8080/abc"),
-            Ok("http://192.168.1.20:8080/abc".into()),
-            "normalised"
-        );
-        assert_eq!(
-            ok("http://192.168.1.20:8080/den/eyJ2IjoxfQ-_x"),
-            Ok("http://192.168.1.20:8080/den/eyJ2IjoxfQ-_x".into()),
+            ok("http://192.0.2.20:8080/den/eyJ2IjoxfQ-_x"),
+            Ok("http://192.0.2.20:8080/den/eyJ2IjoxfQ-_x".into()),
             "Hearth's one fixed mount preserves the same origin and segment boundary"
         );
         for refused in [
-            "http://192.168.1.20:8081/abc",          // another port
-            "https://192.168.1.20:8080/abc",         // another scheme
-            "http://169.254.169.254/abc",            // anywhere else
-            "http://x@192.168.1.20:8080/abc",        // credentials
-            "http://192.168.1.20:8080@evil.lan/abc", // credentials disguising the host
-            "http://192.168.1.20:8080/abc?x=1",      // query
-            "http://192.168.1.20:8080/abc#f",        // fragment
-            "http://192.168.1.20:8080/abc/stream",   // two segments
-            "http://192.168.1.20:8080/other/abc",    // only Hearth's fixed mount is admitted
-            "http://192.168.1.20:8080/den/abc/more", // Hearth plus more than one config segment
-            "http://192.168.1.20:8080/abc/",         // trailing slash
-            "http://192.168.1.20:8080/",             // no config
-            "http://192.168.1.20:8080",              // no path at all
-            "http://192.168.1.20:8080/%2e%2e",       // not base64url
-            "192.168.1.20:8080/abc",                 // not absolute
+            "http://192.0.2.20:8081/abc",          // another port
+            "https://192.0.2.20:8080/abc",         // another scheme
+            "http://169.254.169.254/abc",          // anywhere else
+            "http://x@192.0.2.20:8080/abc",        // credentials
+            "http://192.0.2.20:8080@evil.lan/abc", // credentials disguising the host
+            "http://192.0.2.20:8080/abc?x=1",      // query
+            "http://192.0.2.20:8080/abc#f",        // fragment
+            "http://192.0.2.20:8080/abc/stream",   // two segments
+            "http://192.0.2.20:8080/other/abc",    // only Hearth's fixed mount is admitted
+            "http://192.0.2.20:8080/den/abc/more", // Hearth plus more than one config segment
+            "http://192.0.2.20:8080/abc/",         // trailing slash
+            "http://192.0.2.20:8080/",             // no config
+            "http://192.0.2.20:8080",              // no path at all
+            "http://192.0.2.20:8080/%2e%2e",       // not base64url
+            "192.0.2.20:8080/abc",                 // not absolute
         ] {
             assert!(ok(refused).is_err(), "{refused} was accepted");
         }
-        assert!(validate_scoped("http://192.168.1.20:8080/abc", &[]).is_err(), "no origins, no scoped URLs");
+        assert!(validate_scoped("http://192.0.2.20:8080/abc", &[]).is_err(), "no origins, no scoped URLs");
     }
 
     #[test]
@@ -782,7 +778,7 @@ mod tests {
         assert!(!s.attributes.label.is_empty());
     }
 
-    // Fauda S1E3: scout corrects `sizeBytes` to the episode's own 1.1 GB and keeps the season pack's 68 GB
+    // Outpost S1E3: scout corrects `sizeBytes` to the episode's own 1.1 GB and keeps the season pack's 68 GB
     // only as `packSizeBytes` — a field den-remux must carry through rather than drop, since nothing here
     // should ever fall back to re-deriving a size from the indexer's title.
     #[test]

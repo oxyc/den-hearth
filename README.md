@@ -15,48 +15,75 @@ and adds trailers, subtitles and a remux for browsers. Den installs it as a sing
 | [den-spec](https://github.com/oxyc/den-spec) | the wire formats and test vectors the others are held to |
 | [den-mcp](https://github.com/oxyc/den-mcp) | the MCP server that lets an assistant search Den and, with consent, queue library changes |
 
-To run a node, start with [Self-host den-hearth](selfhost/README.md). To work on it, see
-[CONTRIBUTING.md](CONTRIBUTING.md); to report a vulnerability, [SECURITY.md](SECURITY.md).
+## What it does
+
+den-hearth is one container that runs four services behind a single Stremio addon, `/den`:
+
+- **Scout** lists and ranks streams from the Stremio-compatible addons you name, and plays the one you pick. If
+  you add a debrid account, torrent sources play through it; direct-link sources need none.
+- **Reel** finds trailers and serves them so they play inline.
+- **Subtitles** searches, translates and re-times subtitles.
+- **Remux** repackages a release as HLS (with optional GPU transcoding) so a browser can play it.
+
+**Bring your own Stremio addons.** den-hearth ships no content and no sources. You paste the addon links you
+already use into its configure page, and it reads only those. Your configuration (addon links, account tokens,
+provider keys) is sealed in the browser to the node's public key and carried in the addon URL; see
+[docs/SEALED-CONFIG.md](docs/SEALED-CONFIG.md).
+
+## Quickstart
+
+You need Docker Compose (or Podman Compose) on an always-on machine. From a checkout of this repository:
+
+```sh
+# Replace the address with the stable address of the machine that runs den-hearth.
+HEARTH_PUBLIC_BASE_URL=http://192.0.2.20:8090 sh selfhost/init.sh
+docker compose --env-file selfhost/.env -f selfhost/compose.yaml up -d
+curl http://localhost:8090/health
+```
+
+`init.sh` writes `selfhost/.env` with fresh keys; back that file up, because losing the keys invalidates every
+installed addon URL. Then open `http://<host>:8090/den/configure`, paste your addon links (and, optionally, a
+debrid account, subtitle and trailer keys), and copy the addon URL it gives you. Storage, HTTPS, Chromecast and
+GPU notes are in [Self-host den-hearth](selfhost/README.md).
+
+## Install in Stremio
+
+Paste the addon URL (`<your node>/den/<config>/manifest.json`) into the addon search box of Stremio, or open it in
+Den. The Configure button of an installed addon opens the same configure page.
+
+- A Stremio client must be able to reach the node at the address in the URL, so `localhost` only works on the
+  machine that runs it.
+- **Stremio Web needs HTTPS.** A page served over HTTPS does not load addons over plain HTTP, so put a TLS reverse
+  proxy in front of the node (the self-hosting guide has a Caddy example) and set `HEARTH_PUBLIC_BASE_URL` to the
+  `https://` origin before you generate the URL. Stremio's apps and Den accept plain HTTP on a trusted home
+  network.
+- Do not expose the port to the internet without HTTPS and access controls: an addon URL is a bearer credential
+  even though its contents are sealed.
+
+To work on it, see [CONTRIBUTING.md](CONTRIBUTING.md); to report a vulnerability, [SECURITY.md](SECURITY.md). How
+the code got here is in [docs/HISTORY.md](docs/HISTORY.md).
 
 ## What is inside
 
-Den's self-hosted media node: Scout (stream addon), Reel (trailers, yt-dlp + ffmpeg), Subtitles and Remux (HLS
-remux and transcode) in one process and one runtime.
+Scout (stream addon), Reel (trailers, yt-dlp + ffmpeg), Subtitles and Remux (HLS remux and transcode) in one
+process and one runtime.
 
 The optional Apple TV wake/launch sidecar is documented in [`controller/README.md`](controller/README.md). It is a
 separate Python/pyatv process because Companion discovery must reach the physical LAN; it never handles media.
 
 ```
 crates/
-  scout/      den-scout      library: ported from the Go den-scout, which it replaced
+  scout/      den-scout      library
   reel/       den-reel       library
   subtitles/  den-subtitles  library
   remux/      den-remux      library
   hearth/     den-hearth     the combined binary
 ```
 
-Reel, Subtitles and Remux were imported with their full history (`git subtree`). Each is the same code its
-repository ships, turned into a library: its old `main.rs` is now `lib.rs`. They no longer have a binary or a
-serve loop of their own; hearth is every service's server.
+Each service is a library; hearth is every service's server.
 
-## Scout, and the Go den-scout as the rollback
+## Scout behaviour
 
-Scout replaces the Go `den-scout` container. The Go container can remain stopped as an operational rollback, but
-new installs use Hearth's combined `/den` addon rather than Scout's former standalone manifest.
-
-- **Wire compatibility runs both ways.** `crates/scout/src/tests/go_wire_vectors.rs` holds what the live Go code
-  minted (config segments, play tickets, play tokens), which Rust must open. `rust_wire_vectors.rs` is the reverse
-  and is what makes the rollback safe: what Rust minted, Go's own code opened to the same fields. A ticket or an
-  installed link made while Rust ran keeps working after a rollback, and the other way round, as long as
-  `SCOUT_CONFIG_KEY` / `SCOUT_CONFIG_KEYS_PREV` are the keys the Go service had.
-- **Scout's cache is its own**, `/cache/scout` (`SCOUT_CACHE_DIR`), never the Go service's directory: the two disk
-  formats are not proven compatible, so Go keeps its own volume and a rollback starts from the Go cache it left.
-- **Environment.** Scout reads the Go service's variables unchanged, with the `SCOUT_` prefix (see Configuration):
-  the Go `CONFIG_KEY` becomes `SCOUT_CONFIG_KEY`, `METRICS_TOKEN` becomes `SCOUT_METRICS_TOKEN`, `REMUX_KEY`
-  becomes `SCOUT_REMUX_KEY`, `PUBLIC_BASE_URL` becomes `SCOUT_PUBLIC_BASE_URL`, and so on.
-- **It runs inside hearth's runtime, supervised the way the others are.** A panic in a request is a 500 for that
-  request; the hourly cache sweep is a supervised task; Scout is part of the combined `/health` and the startup
-  line; and SIGTERM drains its requests with the rest.
 - **`?fresh=1` on a stream list** is a viewer asking to look again: an episode out earlier than TMDB says, a list
   that came back empty a minute ago. `GET /<config>/stream/...?fresh=1` skips the held list and every indexer's kept
   answer, asks each indexer, and caches the result as any other build, so the next plain request is served the
@@ -90,8 +117,7 @@ standalone services. Scout needs nothing outside the binary.
 
 ## Container image
 
-One image, `den-hearth`, replaces the per-service images (`den-reel`, `den-subtitles`, `den-remux`, and the Go
-`den-scout` once switched over). It is
+One image, `den-hearth`, holds all four services. It is
 Debian trixie-slim (Reel's yt-dlp needs Python, while deno and MP4Box are glibc builds) with:
 
 | Tool | For | Source |

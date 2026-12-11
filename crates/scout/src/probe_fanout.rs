@@ -77,7 +77,7 @@ pub(crate) fn hydrate_probe_facts(
 
 /// Go `applyProbedSize` promotes the probe's own reading of the resolved file over whatever the indexer's title
 /// or behaviorHints claimed. For an episode picked out of a season pack, that claim named the whole
-/// torrent — Fauda's "💾 68 GB" was the season, not the 1.1 GB episode den-remux actually streamed — so
+/// torrent — Outpost's "💾 68 GB" was the season, not the 1.1 GB episode den-remux actually streamed — so
 /// every size-based decision downstream (the label, ranking's size bonus, a MaxSizeGB budget filter) would
 /// otherwise judge an episode by its pack's weight. The indexer's number survives as PackSizeBytes, purely
 /// as label context, and only for an episode request whose pack is actually bigger than the file by enough
@@ -226,7 +226,7 @@ pub(crate) struct ProbeJob {
 /// The episode releases MaxSizeGB dropped on the indexer's number alone, best first, at most
 /// `SIZE_RECOVERY_PROBES` of them.
 ///
-/// An indexer can attach a season pack's total to a release whose title names exactly this episode (Fauda S1E3:
+/// An indexer can attach a season pack's total to a release whose title names exactly this episode (Outpost S1E3:
 /// 68 GB listed, 1.1 GB served), and `hydrate_pack_only_sizes` rightly trusts such a title. Dropped before the
 /// probe, that release could never be probed, so the fact that corrects its size never arrived and the budget
 /// excluded it for good. A release qualifies only while its size is still that unconfirmed number: no probe fact

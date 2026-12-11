@@ -61,7 +61,7 @@ pub fn warn_on_stderr(m: &str) {
     eprintln!("warning: {m}");
 }
 
-/// Which installs are refused (issue #8 R3). Naming an install id kills one leaked link; raising the
+/// Which installs are refused (see `docs/SEALED-CONFIG.md`). Naming an install id kills one leaked link; raising the
 /// epoch kills every link stamped before it. Neither touches the sealing key, and rotating that key would
 /// not do this: `CONFIG_KEYS_PREV` keeps links sealed to the old key opening on purpose.
 #[derive(Debug, Clone, Default)]

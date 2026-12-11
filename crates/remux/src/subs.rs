@@ -144,7 +144,7 @@ fn pick(
 /// The index of the track `pick` takes for `lang` from the release alone, or `None` when it has no USABLE text
 /// track in it: a forced track outside a dub is no candidate at all, not even as the language's only one — offered
 /// plain it captions only the foreign-language parts, which over an otherwise single-language film reads as "barely
-/// any subtitles" (the Fauda complaint).
+/// any subtitles" (the Outpost complaint).
 fn best_own(
     tracks: &[SubtitleTrack],
     lang: &str,
@@ -163,12 +163,12 @@ fn best_own(
 /// missing — then the viewer's other preferred languages in their own order, then the session's audio language,
 /// then the rest of the release's languages. Without this order, the cap used to fall back to the release's own
 /// track order once the viewer's list ran out, which reads as alphabetical past the first couple of languages
-/// and silently dropped a preference the release's own tracks just happened to sort late (den-remux#34).
+/// and silently dropped a preference the release's own tracks just happened to sort late.
 ///
 /// A bitmap track is never offered. A track with no usable language tag is filed under `UNDETERMINED` instead of
 /// dropped — never a preferred pick (nothing ever asks for "und"), but a candidate the fill below reaches at the
 /// file position its untagged track sits at, the same as a tagged language would: a release that has nothing in
-/// any language this viewer or the cap would otherwise reach still has cues, which beats offering none (Fauda
+/// any language this viewer or the cap would otherwise reach still has cues, which beats offering none (Outpost
 /// S1E3's own 17 GB release: no embedded English, but an untagged full track that almost certainly is one).
 /// `audio_lang` is the session's own selected audio language (`lang::canonical`), preferred after the viewer's
 /// own; with `original`, the title's original language, it tells a dub from original audio for the pick within one
@@ -180,7 +180,7 @@ fn best_own(
 /// language, else that candidate. So the name the menu shows (`name`) is the source the player is then served. A
 /// language with no own track is promised a `den: true` rendition only when `den_list` names a usable candidate
 /// for it: without this, a viewer's preferred language with nothing servable anywhere still got a slot on the
-/// strength of "den-subtitles may have it", which the web menu then offered and loaded empty (the Fauda S1E3
+/// strength of "den-subtitles may have it", which the web menu then offered and loaded empty (the Outpost S1E3
 /// phantom-English report). An empty `den_list` (the fetch failed, timed out, or genuinely found nothing) is read
 /// the same as "nothing": the safe default is the release's own track, or no rendition, never one promised on a
 /// guess.
@@ -646,10 +646,10 @@ mod tests {
     fn a_subtitle_url_is_fetched_as_vtt_and_only_from_an_allowed_origin() {
         assert_eq!(vtt_url("http://s/c/subtitle/9.srt?lang=fin"), "http://s/c/subtitle/9.vtt?lang=fin");
         assert_eq!(vtt_url("http://s/c/subtitle/9.srt"), "http://s/c/subtitle/9.vtt");
-        let allowed = ["http://192.168.1.20:8093".to_string()];
-        assert!(on_origin("http://192.168.1.20:8093/c/subtitle/9.vtt?x=1", &allowed));
+        let allowed = ["http://192.0.2.20:8093".to_string()];
+        assert!(on_origin("http://192.0.2.20:8093/c/subtitle/9.vtt?x=1", &allowed));
         assert!(!on_origin("http://169.254.169.254/latest", &allowed));
-        assert!(!on_origin("http://u@192.168.1.20:8093/c", &allowed));
+        assert!(!on_origin("http://u@192.0.2.20:8093/c", &allowed));
     }
 
     /// The last-resort retry's query has to land correctly whether den-subtitles' entry already
@@ -726,9 +726,9 @@ mod tests {
         );
     }
 
-    /// den-remux#<TODO>: with den-subtitles connected, `plan()` used to promise a `den: true` rendition for
+    /// With den-subtitles connected, `plan()` used to promise a `den: true` rendition for
     /// every preferred language regardless of whether den-subtitles had anything to serve — "den-subtitles
-    /// may have it" — so the web menu offered a language nothing could play (Fauda S1E3: Swedish/English
+    /// may have it" — so the web menu offered a language nothing could play (Outpost S1E3: Swedish/English
     /// preferences, a Polish-only release, den-subtitles listing Hebrew and Polish but no English or
     /// Swedish). Neither phantom language may appear; Polish, backed by the release's own track, still does.
     #[test]
@@ -840,7 +840,7 @@ mod tests {
         assert!(desc.contains("5 lang=en") && desc.contains("-> offered as en"), "{desc}");
     }
 
-    /// den-remux#<TODO>: a release (Fauda S1E3, 17 GB WEB-DL) with no embedded English track at all, but an
+    /// A release (Outpost S1E3, 17 GB WEB-DL) with no embedded English track at all, but an
     /// untagged pair at 5/6 — forced-and-default, then full — almost certainly English (the dub this release's
     /// audio is in is Hebrew, and a forced-only track over an otherwise single-language film is the shape of
     /// a "translate the foreign bits" track, not a whole show's worth of dialogue). Before this fix neither
@@ -931,7 +931,7 @@ mod tests {
         );
     }
 
-    /// The Morning Show S1E1 (FLUX WEB-DL): English audio, and three English tracks — "Forced" (flagged forced
+    /// The Evening Programme S1E1 (FLUX WEB-DL): English audio, and three English tracks — "Forced" (flagged forced
     /// and default, listed first), full, and SDH. The audio is the original, not a dub, so English is the full
     /// track, and it wins its tie with den-subtitles' plain English file. Read as a dub, which the audio language
     /// alone used to be, the forced track won and the viewer's English subtitles were a handful of cues.
@@ -1015,7 +1015,7 @@ mod tests {
         }
     }
 
-    /// `plan()`'s own-vs-downloaded call, as the five scenarios this fix targets (the Fauda
+    /// `plan()`'s own-vs-downloaded call, as the five scenarios this fix targets (the Outpost
     /// report: a guest's English subtitles, downloaded for a dubbed release, were missing whole scenes).
     mod own_wins_tests {
         use super::*;
@@ -1074,7 +1074,7 @@ mod tests {
 
         /// A den-subtitles file flagged foreign-parts-only or looks-dubbed never beats a full own track when the
         /// audio isn't a dub in that language, however the own track's tier would otherwise compare — the whole
-        /// point of carrying the flags through from den-subtitles#15.
+        /// point of carrying the flags through from den-subtitles.
         #[test]
         fn a_flagged_download_never_beats_a_full_own_track_outside_a_dub_context() {
             let own = [track("S_TEXT/UTF8", Some("eng"), true, false)];

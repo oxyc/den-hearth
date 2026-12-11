@@ -1,6 +1,6 @@
 # den-reel
 
-The whole trailer path for [Den](https://github.com/oxyc/den) in **one container**: the addon
+The whole trailer path for Den in **one container**: the addon
 that finds a movie's trailer **and** the proxy that makes it play inline on tvOS.
 
 A single ~2 MB Rust binary (async, no GC) + yt-dlp + ffmpeg — sized for a homelab: a few MB of
@@ -610,7 +610,7 @@ Tests: `cargo test -p den-reel` (hermetic: a fake upstream and a stubbed prober,
 
 ## Deploy
 
-Released, signed and deployed as part of den-hearth (the repository README and the den repo's `deploy/`).
+Released, signed and deployed as part of den-hearth (the repository README and `selfhost/`).
 Play URLs are relative to the request, so they land on whichever address the client asked
 (`http://<den-ip>:8092/play/…` on Reel's own listener). Install and manage Reel through Hearth's
 combined `/den/configure` page; the Reel listener is a

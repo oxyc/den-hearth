@@ -179,7 +179,7 @@ async fn probe_tracks_reads_only_the_head_when_range_is_ignored() {
 
 // ProbeTracks resolves the EXACT file this stream plays — for an episode picked out of a season pack,
 // that is the episode alone — so the total it reads off the response is the episode's own size, never
-// the pack's. Mirrors den-remux's own log for a real Fauda S1E3 release: the indexer's title claimed a
+// the pack's. Mirrors den-remux's own log for a real Outpost S1E3 release: the indexer's title claimed a
 // 68 GB season pack, and the file actually served was 1,136,580,921 bytes.
 #[tokio::test]
 async fn probe_tracks_size_bytes_is_the_episode_not_the_pack() {

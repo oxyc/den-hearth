@@ -60,7 +60,7 @@ pub trait Upstream: Send + Sync {
         ty: &str,
         lang: &str,
     ) -> Answered<Option<String>>;
-    /// imdb → the title (+ year, e.g. "Backrooms 2025") for a YouTube-search fallback query, or None on
+    /// imdb → the title (+ year, e.g. "Hollowroom 2025") for a YouTube-search fallback query, or None on
     /// miss. Used only when TMDB/KinoCheck carry no trailer for the title.
     async fn tmdb_title(&self, tmdb_key: &str, imdb: &str, ty: &str) -> Answered<Option<String>>;
     /// A TMDB id → the title's IMDb id, from TMDB's own `external_ids`. `Ok(None)` when TMDB has no such

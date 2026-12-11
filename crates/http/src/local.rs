@@ -166,11 +166,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_url_under_a_base_is_served_with_the_path_under_it() {
-        let l =
-            local(&["http://192.168.1.20:8080", "http://127.0.0.1:8090/scout/", "https://D-Play.example"]);
+        let l = local(&["http://192.0.2.20:8080", "http://127.0.0.1:8090/scout/", "https://D-Play.example"]);
         assert_eq!(
-            answer(&l, "http://192.168.1.20:8080/cfg/stream/movie/tt1.json").await.unwrap(),
-            "/cfg/stream/movie/tt1.json 192.168.1.20:8080"
+            answer(&l, "http://192.0.2.20:8080/cfg/stream/movie/tt1.json").await.unwrap(),
+            "/cfg/stream/movie/tt1.json 192.0.2.20:8080"
         );
         assert_eq!(
             answer(&l, "http://127.0.0.1:8090/scout/p/t?x=1").await.unwrap(),
@@ -208,23 +207,23 @@ mod tests {
 
     #[tokio::test]
     async fn anything_else_is_left_to_http() {
-        let l = local(&["http://192.168.1.20:8080", "http://127.0.0.1:8090/scout"]);
+        let l = local(&["http://192.0.2.20:8080", "http://127.0.0.1:8090/scout"]);
         for url in [
-            "http://192.168.1.20:8081/cfg",              // another port
-            "https://192.168.1.20:8080/cfg",             // another scheme
-            "http://192.168.1.21:8080/cfg",              // another host
-            "http://192.168.1.20.evil:8080/cfg",         // a longer name
-            "http://x@192.168.1.20:8080/cfg",            // credentials
-            "http://192.168.1.20:8080@evil.example/cfg", // credentials disguising the host
-            "http://127.0.0.1:8090/scouting/p/t",        // not a whole segment
-            "http://127.0.0.1:8090/reel/play/x.mp4",     // another mount on the same origin
+            "http://192.0.2.20:8081/cfg",              // another port
+            "https://192.0.2.20:8080/cfg",             // another scheme
+            "http://192.0.2.21:8080/cfg",              // another host
+            "http://192.0.2.20.evil:8080/cfg",         // a longer name
+            "http://x@192.0.2.20:8080/cfg",            // credentials
+            "http://192.0.2.20:8080@evil.example/cfg", // credentials disguising the host
+            "http://127.0.0.1:8090/scouting/p/t",      // not a whole segment
+            "http://127.0.0.1:8090/reel/play/x.mp4",   // another mount on the same origin
             "http://127.0.0.1:8090/",
-            "ftp://192.168.1.20:8080/cfg",
+            "ftp://192.0.2.20:8080/cfg",
             "not a url",
         ] {
             assert!(local_get_is_none(&l, url), "{url} was served in process");
         }
-        assert!(Local::default().get("http://192.168.1.20:8080/cfg", HeaderMap::new(), 1).is_none());
+        assert!(Local::default().get("http://192.0.2.20:8080/cfg", HeaderMap::new(), 1).is_none());
     }
 
     fn local_get_is_none(l: &Local, url: &str) -> bool {
