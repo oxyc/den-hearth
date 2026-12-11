@@ -219,8 +219,8 @@ mod tests {
 
     #[test]
     fn a_value_with_whitespace_cannot_forge_a_second_field() {
-        let line = Line::new("rank", "served", true).id("release", "Fight Club 1999").finish();
-        assert_eq!(line, "event=rank outcome=served release=Fight_Club_1999");
+        let line = Line::new("rank", "served", true).id("release", "Iron Harbor 1999").finish();
+        assert_eq!(line, "event=rank outcome=served release=Iron_Harbor_1999");
     }
 
     #[test]

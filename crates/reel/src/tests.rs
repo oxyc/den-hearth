@@ -1717,7 +1717,7 @@ async fn resolve_falls_back_to_youtube_search_when_no_candidates() {
     // TMDB + KinoCheck carry no trailer, but the title is known → search YouTube and return the results
     // (in search order; no probe — the client picks the first that plays + is landscape).
     let fake = FakeUpstream::new(&[], None);
-    fake.set_title("Backrooms 2025");
+    fake.set_title("Hollowroom 2025");
     let searcher: crate::state::SearchFn =
         Box::new(|_q| Box::pin(async { Some(vec!["searchOne".into(), "searchTwo".into()]) }));
     let state =
@@ -1998,7 +1998,7 @@ async fn an_unset_config_key_still_accepts_plaintext_and_a_valid_one_still_seals
     assert!(crate::startup_line(&state).contains("sealed=on"));
 }
 
-// Issue #8 R3: an install id as the combined Hearth configure page mints it (bytes 0..16).
+// Revocation by install id: an install id as the combined Hearth configure page mints it (bytes 0..16).
 const IID: &str = "AAECAwQFBgcICQoLDA0ODw";
 
 fn plain_segment(json: &str) -> String {
@@ -3402,7 +3402,7 @@ async fn only_a_body_built_from_the_host_varies_on_it() {
 #[tokio::test]
 async fn a_failed_search_is_not_cached_as_no_trailer() {
     let fake = FakeUpstream::new(&[], None);
-    fake.set_title("Backrooms 2025");
+    fake.set_title("Hollowroom 2025");
     let broken: crate::state::SearchFn = Box::new(|_q| Box::pin(async { None }));
     let clock = TestClock::default();
     let mut state = build_state_full(

@@ -27,7 +27,7 @@ fn stream_attributes_from_realistic_titles() {
         ("The.Movie.2023.1080p.WEB-DL.DDP5.1.H.264-FLUX", "h264", "eac3", 0),
         ("Movie.2019.1080p.BluRay.DTS-HD.MA.5.1.x264-GRP.mkv", "h264", "dtshdma", 0),
         ("Movie.2021.2160p.UHD.BluRay.REMUX.HEVC.DV.HDR.TrueHD.Atmos.7.1-GRP.mkv", "hevc", "truehd", 10),
-        ("Movie.2020.1080p.WEBRip.x264.AAC5.1-[YTS.MX].mp4", "h264", "aac", 0),
+        ("Movie.2020.1080p.WEBRip.x264.AAC5.1-[GRP.XX].mp4", "h264", "aac", 0),
         ("Show.S01E01.1080p.WEB-DL.x265.10bit.AAC5.1-GRP.mkv", "hevc", "aac", 10),
         ("Movie.2022.1080p.WEBRip.x265.10bit.Opus.5.1-GRP.mkv", "hevc", "opus", 10),
         // Hi10P names no codec but is H.264 High 10 by definition.
@@ -55,7 +55,7 @@ fn detect_audio_codec_browser_codecs() {
         // DD+ is the main track; the AAC is the companion
         ("movie 2020 1080p web-dl ddp5.1 aac2.0 h.264", "eac3"),
         ("movie 2020 1080p bluray ac3 aac x264", "ac3"),
-        ("mr.hollands.opus.1995.1080p.bluray.x264-grp", ""),
+        ("mr.harlows.opus.1995.1080p.bluray.x264-grp", ""),
         ("opus.2025.2160p.web-dl.x265", ""),
         ("opus.2025.1080p.web-dl.aac.x264", "aac"),
         ("isaac.2020.1080p.web-dl.x264", ""),

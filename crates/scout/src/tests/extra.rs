@@ -389,12 +389,12 @@ fn rank_drops_yearless_junk() {
         rs("B-Bead.mp4", |s| s.locator = crate::locator::SourceLocator::torrent("a".repeat(40), None)),
         // no year, no overlap → drop
         rs("Random Junk File", |s| s.locator = crate::locator::SourceLocator::torrent("b".repeat(40), None)),
-        // no year, shares "backrooms" → keep (foreign-lang)
-        rs("Los Backrooms HDTV Lat", |s| {
+        // no year, shares "hollowroom" → keep (foreign-lang)
+        rs("Los Hollowroom HDTV Lat", |s| {
             s.locator = crate::locator::SourceLocator::torrent("c".repeat(40), None)
         }),
         // has matching year → keep
-        rs("Backrooms.2026.1080p.WEB.h265", |s| {
+        rs("Hollowroom.2026.1080p.WEB.h265", |s| {
             s.locator = crate::locator::SourceLocator::torrent("d".repeat(40), None)
         }),
     ];
@@ -402,7 +402,7 @@ fn rank_drops_yearless_junk() {
         &streams,
         RankFilters {
             expected_year: Some(2026),
-            expected_title_tokens: title_tokens("Backrooms"),
+            expected_title_tokens: title_tokens("Hollowroom"),
             result_cap: 10,
             ..Default::default()
         },

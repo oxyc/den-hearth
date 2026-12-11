@@ -482,7 +482,7 @@ mod tests {
         }
     }
 
-    // Issue #8 R3: an install id as /den/configure mints it (bytes 0..16).
+    // Revocation by install id: an install id as /den/configure mints it (bytes 0..16).
     const IID: &str = "AAECAwQFBgcICQoLDA0ODw";
 
     fn plain_segment(json: &str) -> String {

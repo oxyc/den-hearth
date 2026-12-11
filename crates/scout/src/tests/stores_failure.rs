@@ -413,7 +413,7 @@ async fn torbox_list_files_says_why_it_has_no_files() {
     }
 }
 
-// Fauda S1E3 hit errNoFileList repeatedly with nothing more specific anywhere in the log — every branch
+// Outpost S1E3 hit errNoFileList repeatedly with nothing more specific anywhere in the log — every branch
 // behind it shares one identity by design, so a transport blip, a bad shape and a genuine id mismatch
 // were indistinguishable from the log alone. Each branch now writes its own line; this is what finds the
 // cause the NEXT time this happens, rather than only ever rediscovering it as "no usable answer" again. The

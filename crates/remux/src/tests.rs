@@ -481,7 +481,7 @@ async fn origin_handle<B>(
     if path == "/subs/subtitle/1.vtt" {
         return origin_full(200, "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHello\n");
     }
-    // den-subtitles, install `sparse`: the Fauda S1E3 shape — every English candidate is a real but
+    // den-subtitles, install `sparse`: the Outpost S1E3 shape — every English candidate is a real but
     // too-sparse-for-its-span track, which den-subtitles refuses on a plain request (naming `sparse`
     // in `X-Den-Degraded`) and serves only for the caller's own last-resort flag (`?sparse=1`). File
     // 21 is additionally a genuinely dead upload — refused either way, with NO `X-Den-Degraded:
@@ -1006,7 +1006,7 @@ fn test_config(origin: &str, max_sessions: usize, idle: Duration, scout_key: Opt
         ffmpeg: tool("FFMPEG_PATH", "ffmpeg"),
         max_transcodes: 1,
         vaapi_device: PathBuf::from("/dev/dri/renderD128"),
-        trusted_proxies: vec!["192.168.1.2".parse().unwrap()],
+        trusted_proxies: vec!["192.0.2.2".parse().unwrap()],
         public_session_proxy: Some("10.89.0.10".parse().unwrap()),
         web_origins: vec!["https://d.example".into()],
         metrics_token: None,
@@ -1051,7 +1051,7 @@ fn only_the_dedicated_edge_peer_can_mark_a_session_public() {
         parts
     };
     assert!(crate::public_session_request(&state, &request("10.89.0.10")));
-    assert!(!crate::public_session_request(&state, &request("192.168.1.2")));
+    assert!(!crate::public_session_request(&state, &request("192.0.2.2")));
     assert!(!crate::public_session_request(&state, &request("10.89.0.11")));
 }
 
@@ -2818,7 +2818,7 @@ async fn a_redirect_from_scout_in_process_to_a_private_address_is_refused() {
             Arc::new(|req: Request<Bytes>| {
                 let to = match req.uri().path() {
                     "/p/meta" => "http://169.254.169.254/latest/meta-data",
-                    "/p/lan" => "http://192.168.1.20:8090/scout/p/x",
+                    "/p/lan" => "http://192.0.2.20:8090/scout/p/x",
                     _ => "http://127.0.0.1:9/x",
                 };
                 Box::pin(async move {
@@ -2830,7 +2830,7 @@ async fn a_redirect_from_scout_in_process_to_a_private_address_is_refused() {
     // An address the process also serves, off scout's origin: a hop there is still a guarded HTTP hop.
     local
         .add(
-            "http://192.168.1.20:8090/scout",
+            "http://192.0.2.20:8090/scout",
             Arc::new(|_| Box::pin(async { Response::new(den_http::full("served in process")) })),
         )
         .unwrap();
@@ -3549,10 +3549,10 @@ async fn the_visitor_is_the_address_a_trusted_proxy_saw() {
     };
     let ip = |s: &str| Some(s.parse().unwrap());
     let visitor = |p| crate::visitor(&state, &p);
-    assert_eq!(visitor(parts("192.168.1.2", Some("100.64.0.7"))), ip("100.64.0.7"));
-    assert_eq!(visitor(parts("192.168.1.2", Some("6.6.6.6, 100.64.0.7"))), ip("100.64.0.7"), "the last hop");
-    assert_eq!(visitor(parts("192.168.1.2", None)), ip("192.168.1.2"));
-    assert_eq!(visitor(parts("192.168.1.50", Some("100.64.0.7"))), ip("192.168.1.50"), "not a proxy");
+    assert_eq!(visitor(parts("192.0.2.2", Some("100.64.0.7"))), ip("100.64.0.7"));
+    assert_eq!(visitor(parts("192.0.2.2", Some("6.6.6.6, 100.64.0.7"))), ip("100.64.0.7"), "the last hop");
+    assert_eq!(visitor(parts("192.0.2.2", None)), ip("192.0.2.2"));
+    assert_eq!(visitor(parts("192.0.2.50", Some("100.64.0.7"))), ip("192.0.2.50"), "not a proxy");
     assert_eq!(crate::visitor(&state, &Request::builder().body(()).unwrap().into_parts().0), None);
 }
 
@@ -3797,7 +3797,7 @@ async fn a_subtitle_that_failed_once_is_tried_again() {
     state.end_all("test").await;
 }
 
-/// The exact case that lost Fauda S1E3's English subtitles: every candidate den-subtitles lists for
+/// The exact case that lost Outpost S1E3's English subtitles: every candidate den-subtitles lists for
 /// a language is a real but too-sparse-for-its-span track (a dubbed release's captions), refused on a
 /// plain request and served only for the caller's own last-resort flag. Before this fix, den-remux
 /// never asked again with `sparse=1`, so the rendition stayed an empty document forever — not merely
@@ -3907,7 +3907,7 @@ async fn a_release_offers_its_own_subtitles_where_den_subtitles_has_none() {
 
 /// Which subtitle a rendition is, for every audio/original/download situation, is den-core's `subtitle_pick` — the rule
 /// the Apple TV, the iPhone and Den Web pick with. The lists are the shapes releases come in: `forced-first.mkv`
-/// as probed (The Morning Show), the same release with its SDH track, a Blu-ray with a commentary, a release whose
+/// as probed (The Evening Programme), the same release with its SDH track, a Blu-ray with a commentary, a release whose
 /// muxer left default on a later full track, and a Swedish/English release with a forced Swedish track. Each answer
 /// is checked against a request written in the rule's own vocabulary, so a drift in `subs::pick`'s mapping of the
 /// facts shows up here, not in a viewer's menu.
@@ -4035,7 +4035,7 @@ async fn subtitle_renditions_follow_den_cores_subtitle_pick_on_real_shaped_lists
     );
 }
 
-/// The Morning Show S1E1's shape (`forced-first.mkv`): English audio, an English track titled "Forced", flagged
+/// The Evening Programme S1E1's shape (`forced-first.mkv`): English audio, an English track titled "Forced", flagged
 /// forced and default and listed first, then the full English one. Over original English audio — the title's
 /// original language named English, or not named at all — English is the release's full track: it ties
 /// den-subtitles' plain English file and needs no download. Only a title originally in another language makes the

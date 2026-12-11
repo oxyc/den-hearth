@@ -1299,21 +1299,21 @@ fn unresolved_season_pack() {
     // only by a range that happens to span it, is a pack whatever its declared size claims. A title that
     // does name this episode — plainly or by an explicit list — is trusted exactly as namesEpisode trusts it.
     let cases = [
-        ("bare season, no episode at all", "Fauda.S01.COMPLETE.1080p.NF.WEB-DL", true),
-        ("worded season, no episode", "Fauda.Season.1.1080p.BluRay", true),
+        ("bare season, no episode at all", "Outpost.S01.COMPLETE.1080p.NF.WEB-DL", true),
+        ("worded season, no episode", "Outpost.Season.1.1080p.BluRay", true),
         (
             "a range spanning this episode",
-            "Fauda.S01E01-12.1080p.NF.WEB-DL.ITA-ENG-HEB.AAC2.0.H.265-G66",
+            "Outpost.S01E01-12.1080p.NF.WEB-DL.ITA-ENG-HEB.AAC2.0.H.265-GRPG",
             true,
         ),
-        ("a range NOT spanning this episode", "Fauda.S02E01-12.1080p.NF.WEB-DL", false),
-        ("names exactly this episode", "Fauda.S01E03.WEB-DL.1080p.mkv", false),
+        ("a range NOT spanning this episode", "Outpost.S02E01-12.1080p.NF.WEB-DL", false),
+        ("names exactly this episode", "Outpost.S01E03.WEB-DL.1080p.mkv", false),
         (
             "names exactly this episode, HEBREW tagged",
-            "Fauda (2015) S01E03 (1080p HEBREW NF WEB-DL x265) [UTR].mkv",
+            "Outpost (2015) S01E03 (1080p HEBREW NF WEB-DL x265) [GRPU].mkv",
             false,
         ),
-        ("an explicit double naming this one", "Fauda.S01E02E03.1080p.mkv", false),
+        ("an explicit double naming this one", "Outpost.S01E02E03.1080p.mkv", false),
         ("a movie, unrelated to any season wording", "Some.Other.Movie.2019.1080p.mkv", false),
     ];
     for (name, title, want) in cases {
@@ -1329,11 +1329,11 @@ fn season_only_pattern_does_not_fire_inside_an_episode_marker() {
     // s01e03 itself must never trip the bare season pattern: there is no boundary between a season's digits
     // and an episode marker glued straight onto them.
     assert!(
-        !season_only_pattern(1).is_match("fauda.s01e03.web-dl.1080p.mkv"),
+        !season_only_pattern(1).is_match("outpost.s01e03.web-dl.1080p.mkv"),
         r#""s01e03" matched the bare-season pattern for season 1"#
     );
     assert!(
-        season_only_pattern(1).is_match("fauda.s01.complete.1080p"),
+        season_only_pattern(1).is_match("outpost.s01.complete.1080p"),
         r#""s01" alone did not match the bare-season pattern for season 1"#
     );
 }

@@ -82,9 +82,10 @@ Hearth's combined addon has its own ring: `HEARTH_CONFIG_KEY` and `HEARTH_CONFIG
 info `den-hearth/den-addon/config-key/v1`, one for one and in order. The derived keys differ from Scout's, so
 neither addon opens the other's configs, and the Den key rotates with Scout's.
 
-`selfhost/init.sh` generates `SCOUT_CONFIG_KEY`, `REEL_CONFIG_KEY` and `SUBS_CONFIG_KEY` but **not**
-`HEARTH_CONFIG_KEY`. A self-hosted node therefore seals its Den installs with the key derived from
-`SCOUT_CONFIG_KEY`: losing or changing that key breaks installed Den URLs too. Setting `HEARTH_CONFIG_KEY` later
+`selfhost/init.sh` generates `HEARTH_CONFIG_KEY` together with `SCOUT_CONFIG_KEY`, `REEL_CONFIG_KEY` and
+`SUBS_CONFIG_KEY`, so a new node seals its Den installs with a key of its own. A node whose `.env` was written by an
+older `init.sh` has no `HEARTH_CONFIG_KEY` and seals them with the key derived from `SCOUT_CONFIG_KEY`: losing or
+changing that key breaks installed Den URLs too. Setting `HEARTH_CONFIG_KEY` on such a node
 moves the addon to a key of its own, which orphans every install sealed under the derived ring unless
 `HEARTH_CONFIG_KEYS_PREV=scout` is set: `scout` names the derived ring (its private half is written nowhere, so it
 cannot be copied). `HEARTH_CONFIG_KEY` equal to Scout's key is allowed but warned about at startup, as each key

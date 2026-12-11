@@ -284,9 +284,9 @@ fn format_ts(ms: u64, ms_sep: char) -> String {
 
 /// Cues/minute floor for a file with no sibling to compare against (a lone candidate, or the first of
 /// its episode this process has seen). With nothing to measure it against, only flag a shape no real
-/// dialogue track — however slow-paced — could produce: Springfloden's three English files run
+/// dialogue track — however slow-paced — could produce: Floodtide's three English files run
 /// 6.5–7.6/min and must clear this, so this is deliberately looser than the old absolute floor (8/min)
-/// that flagged them. A true partial/dub track (Fauda's ~5/min) still falls under it.
+/// that flagged them. A true partial/dub track (Outpost's ~5/min) still falls under it.
 const LONE_MIN_CUES_PER_MINUTE: f64 = 3.0;
 /// A single silence this long, with no sibling to compare against, is the same kind of tell — but
 /// loosened to match: a slow Nordic drama can go quiet for over a minute between lines; this only
@@ -294,8 +294,8 @@ const LONE_MIN_CUES_PER_MINUTE: f64 = 3.0;
 const LONE_MAX_GAP_MINUTES: f64 = 6.0;
 /// Below this fraction of the fullest sibling candidate's cue count (same episode, any language), a
 /// file is sparse by comparison: another real candidate proves the episode has more dialogue than
-/// this file captions. Fauda's DUBBED English track (~200 cues) against a full ~45-minute track
-/// (500+) is well under half; Springfloden's three files (276/320/321) are all within a few percent
+/// this file captions. Outpost's DUBBED English track (~200 cues) against a full ~45-minute track
+/// (500+) is well under half; Floodtide's three files (276/320/321) are all within a few percent
 /// of each other and clear it easily.
 const SPARSE_RELATIVE_FLOOR: f64 = 0.5;
 /// Below this many sibling cues, "fullest seen" is too thin a sample to judge anything relative to —
@@ -336,12 +336,12 @@ pub fn stats(cues: &[Cue]) -> Option<Stats> {
 /// `fullest_sibling_cues` is the most cues any OTHER candidate for the same episode (any language)
 /// is known to have, when one has already been seen this density is judged RELATIVE to it
 /// (`SPARSE_RELATIVE_FLOOR`) rather than against an absolute floor — a slow-dialogue show's every
-/// candidate can legitimately run under the old fixed 8/minute bar (Springfloden: 6.5–7.6/min), but a
+/// candidate can legitimately run under the old fixed 8/minute bar (Floodtide: 6.5–7.6/min), but a
 /// track covering under half of what a real sibling proves is there is sparse regardless of genre.
 /// `None` (a lone candidate, or the first of its episode seen) falls back to a much looser absolute
 /// floor, because there is nothing yet to compare against.
 ///
-/// Found from a real file: Fauda S01E01's English sub for a DUBBED release — 200 cues over 0:19–40:22
+/// Found from a real file: Outpost S01E01's English sub for a DUBBED release — 200 cues over 0:19–40:22
 /// (≈5/minute) with gaps up to 4 minutes, next to a full ~45-minute sibling. Judged against the cues'
 /// own span (first cue's start to last cue's end) rather than the episode's real runtime: a sub that
 /// genuinely starts late or ends before the credits is judged on what it actually covers, not
@@ -602,7 +602,7 @@ mod tests {
     }
 
     /// Evenly spaced cues at a given density (cues/minute) over `minutes`, starting one second in —
-    /// mirrors how `looks_incomplete` measures the Fauda file: by its own span, not the real runtime.
+    /// mirrors how `looks_incomplete` measures the Outpost file: by its own span, not the real runtime.
     fn evenly_spaced(per_minute: f64, minutes: f64) -> Vec<Cue> {
         let count = (per_minute * minutes).round() as u64;
         let span_ms = (minutes * 60_000.0) as u64;
@@ -635,14 +635,14 @@ mod tests {
         assert!((s.per_minute - 5.0).abs() < 0.5, "per_minute was {}", s.per_minute);
     }
 
-    /// The real file this check was written for: Fauda S01E01's English sub for a DUBBED release —
+    /// The real file this check was written for: Outpost S01E01's English sub for a DUBBED release —
     /// 200 cues over roughly 0:19–40:22 (≈5/minute) — judged next to a full ~45-minute sibling (500+
     /// cues), which is the shape that actually occurs: `rank` already demotes a dub/foreign-parts
     /// release below a full track of the same language, so the full one is normally fetched (and
     /// recorded) first. See `addon::judge_sparse` for the independent dub/foreign-parts-flag check
     /// that also catches this file even with no sibling yet.
     #[test]
-    fn the_fauda_dubbed_release_shape_is_flagged_next_to_a_full_sibling() {
+    fn the_outpost_dubbed_release_shape_is_flagged_next_to_a_full_sibling() {
         let cues = evenly_spaced(5.0, 40.0);
         assert!(
             looks_incomplete(&cues, Some(500)),
@@ -651,11 +651,11 @@ mod tests {
         );
     }
 
-    /// With NO sibling yet, the Fauda shape (5/min) still clears the new, much looser lone floor
+    /// With NO sibling yet, the Outpost shape (5/min) still clears the new, much looser lone floor
     /// (3/min) — the relative check above, or the dub/foreign-parts flag, is what actually catches it
     /// in practice; density alone, with nothing to compare against, is deliberately permissive.
     #[test]
-    fn the_fauda_dubbed_release_shape_alone_clears_the_lone_floor() {
+    fn the_outpost_dubbed_release_shape_alone_clears_the_lone_floor() {
         let cues = evenly_spaced(5.0, 40.0);
         assert!(!looks_incomplete(&cues, None), "{} cues alone should not be flagged by density", cues.len());
     }
@@ -684,11 +684,11 @@ mod tests {
         assert!(looks_incomplete(&cues, None), "a 7-minute silence mid-track should be flagged");
     }
 
-    /// Springfloden's own shape: three English candidates (276/320/321 cues, 6.5–7.6/min, longest gap
+    /// Floodtide's own shape: three English candidates (276/320/321 cues, 6.5–7.6/min, longest gap
     /// 145s) must all clear BOTH the lone floor and the relative check against each other — a slow
     /// Nordic drama, not foreign-parts files.
     #[test]
-    fn the_springfloden_candidates_are_not_flagged_lone_or_against_each_other() {
+    fn the_floodtide_candidates_are_not_flagged_lone_or_against_each_other() {
         for cues in [evenly_spaced(6.5, 42.5), evenly_spaced(7.6, 42.1), evenly_spaced(7.6, 42.2)] {
             assert!(!looks_incomplete(&cues, None), "{} cues alone should not be flagged", cues.len());
             assert!(

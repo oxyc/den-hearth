@@ -357,13 +357,13 @@ fn rank_streams() {
     );
 
     // MaxSizeGB is a budget on what this stream actually plays, not on the season pack it came from. A
-    // probed episode (Fauda S1E3: a 68 GB pack, a 1.1 GB file) must clear a 20 GB cap on its OWN size —
+    // probed episode (Outpost S1E3: a 68 GB pack, a 1.1 GB file) must clear a 20 GB cap on its OWN size —
     // rankStreams never reads PackSizeBytes, so a stale, unrelated pack figure sitting beside it changes
     // nothing.
     let pack = 68 * GIB;
     let episode: i64 = 1_136_580_921;
     let by_size = prod::rank_streams(
-        &[rs("Fauda S01E03 1080p WEB-DL", |s| {
+        &[rs("Outpost S01E03 1080p WEB-DL", |s| {
             s.cached = true;
             s.seeders = intp(10);
             s.size_bytes = Some(episode);
@@ -611,7 +611,7 @@ fn re2_patterns_read_ascii_classes() {
     // The same pair, through a pattern that is Unicode for its `.` and ASCII for the rest: Opus counts only once
     // the technical half of the name has begun.
     let opus = |title: &str| crate::attributes::detect_audio_codec(&title.to_lowercase());
-    assert_eq!(opus("mr.hollands.opus.1995.1080p"), "", "a film called Opus is not Opus audio");
+    assert_eq!(opus("mr.harlows.opus.1995.1080p"), "", "a film called Opus is not Opus audio");
     assert_eq!(opus("show.1080p.web-dl.opus.5.1"), "opus");
     assert_eq!(opus("show.\u{661}\u{660}\u{668}\u{660}p.opus"), "", "non-ASCII digits are not a resolution");
 }
@@ -687,7 +687,7 @@ fn lookaround_patterns_answer_for_a_title_of_any_length() {
     assert!(names_episode(&format!("S01{chain}"), 1, 1));
 }
 
-// Tracker S04E04's list: two cached 2160p copies, two cached 1080p, and the 1080p season pack the account already
+// Detective S04E04's list: two cached 2160p copies, two cached 1080p, and the 1080p season pack the account already
 // held from the episode before. A held copy plays from a link (0.74 s measured) where an unheld one needs an add and
 // a file listing first (4.4-7.2 s), so within its own tier it goes first — and no further: the 4K copies stay above
 // it, and a held release that is sunk (another episode) stays sunk.
@@ -702,12 +702,12 @@ fn rank_streams_a_held_release_leads_its_own_tier_only() {
         })
     };
     let streams = [
-        cached("Tracker 2024 S04E04 Purification 2160p AMZN WEB-DL DDP5 1 H 265-NTb.mkv", false),
-        cached("Tracker 2024 S04E04 Purification 2160p AMZN WEB-DL DDP5 1 H 265-Kitsune.mkv", false),
-        cached("Tracker 2024 S04E04 Purification 1080p AMZN WEB-DL DDP5 1 H 264-NTb.mkv", false),
-        cached("Tracker 2024 S04E04 Purification 1080p AMZN WEB-DL DDP5 1 H 264-FLUX.mkv", false),
-        cached("Tracker.S04E04.1080p.WEB-DL.RGzsRutracker.mkv", true),
-        cached("Tracker.S04E05.1080p.WEB-DL.RGzsRutracker.mkv", true),
+        cached("Detective 2024 S04E04 Reckoning 2160p AMZN WEB-DL DDP5 1 H 265-NTb.mkv", false),
+        cached("Detective 2024 S04E04 Reckoning 2160p AMZN WEB-DL DDP5 1 H 265-GRPK.mkv", false),
+        cached("Detective 2024 S04E04 Reckoning 1080p AMZN WEB-DL DDP5 1 H 264-NTb.mkv", false),
+        cached("Detective 2024 S04E04 Reckoning 1080p AMZN WEB-DL DDP5 1 H 264-FLUX.mkv", false),
+        cached("Detective.S04E04.1080p.WEB-DL.RGzsRutracker.mkv", true),
+        cached("Detective.S04E05.1080p.WEB-DL.RGzsRutracker.mkv", true),
     ];
     let filters = || RankFilters { result_cap: 20, episode: Some([4, 4]), ..Default::default() };
     let unheld: Vec<RawStream> = streams
@@ -721,14 +721,14 @@ fn rank_streams_a_held_release_leads_its_own_tier_only() {
     let before = titles(&prod::rank_streams(&unheld, filters()));
     let got = titles(&prod::rank_streams(&streams, filters()));
 
-    let rgzs = "Tracker.S04E04.1080p.WEB-DL.RGzsRutracker.mkv";
+    let rgzs = "Detective.S04E04.1080p.WEB-DL.RGzsRutracker.mkv";
     let first_1080 = before.iter().position(|t| t.contains("1080p")).expect("a 1080p copy");
     assert_ne!(before[first_1080], rgzs, "unheld, the pack ranks below the AMZN copies: {before:#?}");
     assert_eq!(got[first_1080], rgzs, "the held copy leads the 1080p tier: {got:#?}");
     assert_eq!(got[..first_1080], before[..first_1080], "nothing crosses into the 4K tier: {got:#?}");
     assert_eq!(
         got.last().map(String::as_str),
-        Some("Tracker.S04E05.1080p.WEB-DL.RGzsRutracker.mkv"),
+        Some("Detective.S04E05.1080p.WEB-DL.RGzsRutracker.mkv"),
         "{got:#?}"
     );
     let mut sorted_before = before.clone();

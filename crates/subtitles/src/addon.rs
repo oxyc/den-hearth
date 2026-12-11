@@ -549,7 +549,7 @@ pub async fn handle_subtitles(
 /// not the one the viewer's own language setting wants) and said nothing about what any other
 /// language got offered. A line per language instead names that language's own top file, the next 2
 /// behind it, and the deciding factors (`ranking_factors`) — the line that would have shown the
-/// Fauda bug at a glance for the language it actually happened in, a DUBBED release's English file
+/// Outpost bug at a glance for the language it actually happened in, a DUBBED release's English file
 /// ranked first with `looks_dubbed` sitting right there in its factors.
 /// Returns the lines rather than printing them, so a caller can test what they built.
 #[allow(clippy::too_many_arguments)]
@@ -1319,7 +1319,7 @@ fn remembered_failure(
     // A `sparse` tag here is never a NEW escalation (`remember_failure` stopped promoting it) — it
     // can only be a marker from before that fix, written under a density rule this build no longer
     // runs (the old absolute 8/minute floor, not today's relative-to-siblings or dub-flagged one). A
-    // file judged sparse then can easily not be now — Springfloden's three English files, all
+    // file judged sparse then can easily not be now — Floodtide's three English files, all
     // comfortably clear of the current floors, would otherwise sit refused for the rest of a week on
     // a verdict nothing here still measures. Purged rather than trusted, so the file is judged fresh
     // at the one-download cost a live sparse refusal already pays.
@@ -2336,7 +2336,10 @@ mod translate_retry_tests {
             fresh_until: unix_seconds() + 3600,
             subs: vec![
                 opensubtitles::Subtitle { foreign_parts_only: true, ..listed_sub(5001) },
-                opensubtitles::Subtitle { release: "Fauda.S01E01.DUBBED.WEB-DL".into(), ..listed_sub(5002) },
+                opensubtitles::Subtitle {
+                    release: "Outpost.S01E01.DUBBED.WEB-DL".into(),
+                    ..listed_sub(5002)
+                },
             ],
         };
         state.cache.put(
@@ -2402,7 +2405,7 @@ mod translate_retry_tests {
         );
     }
 
-    /// The owner's call on Fauda S1E3: a sparse candidate is NOT dead — it never escalates to `Gone`
+    /// The owner's call on Outpost S1E3: a sparse candidate is NOT dead — it never escalates to `Gone`
     /// (see `remember_failure`) — so it must stay listed even though a strict fetch of it 502s. Only
     /// `allow_sparse` (den-remux's own last-resort retry) is allowed to serve it; the list's job is
     /// just to keep offering the language at all.
@@ -2440,7 +2443,7 @@ mod translate_retry_tests {
     async fn handle_subtitles_urls_carry_the_shared_episode_key_and_the_dub_flag() {
         let state = state("ep-key-and-dub-flag");
         let mut dubbed = listed_sub(5002);
-        dubbed.release = "Fauda.S01E03.DUBBED.WEB-DL".into();
+        dubbed.release = "Outpost.S01E03.DUBBED.WEB-DL".into();
         let entry = SearchEntry { fresh_until: unix_seconds() + 3600, subs: vec![listed_sub(5001), dubbed] };
         state.cache.put(
             format!("{}tt4565380:1:3:", cache::SEARCH_NS),
@@ -2501,7 +2504,7 @@ mod translate_retry_tests {
         assert_eq!(fullest_sibling_cues(&state, Some("tt9999999:1:1")), None);
     }
 
-    /// Fauda S1E3's real case: before den-subtitles 0.20.0 stopped a repeat `sparse` verdict from
+    /// Outpost S1E3's real case: before den-subtitles 0.20.0 stopped a repeat `sparse` verdict from
     /// ever escalating, a second sparse refusal on the same file promoted it straight into the
     /// week-long `Gone` marker — exactly the shared value the listing filter otherwise reads as
     /// genuinely dead. That old marker's stored value is still `sparse` (`remember_failure` always
@@ -3140,7 +3143,7 @@ mod translate_retry_tests {
     /// and its stored value is still the reason tag that triggered it, `sparse`. That OLD marker
     /// predates the relative-sparse rule too, so it is PURGED rather than trusted on sight: a file
     /// judged sparse under the old absolute floor can easily clear today's relative/lone one
-    /// (Springfloden's three English files would otherwise sit refused for the rest of a week on a
+    /// (Floodtide's three English files would otherwise sit refused for the rest of a week on a
     /// verdict nothing here still measures), and `remembered_failure` must not be the thing a fixed
     /// rule can never see past. Purging it (not merely bypassing it, which only `allow_sparse` did
     /// before) means even a STRICT request gets a fresh, current judgement.
@@ -3173,7 +3176,7 @@ mod translate_retry_tests {
         assert!(matches!(still_dead, Some(DownloadError::Gone(_))), "{still_dead:?}");
     }
 
-    /// The exact case that lost Fauda S1E3's English subtitles end to end: both of OpenSubtitles'
+    /// The exact case that lost Outpost S1E3's English subtitles end to end: both of OpenSubtitles'
     /// English candidates are a real, correctly-timed, but DUBBED-release track (too sparse for its
     /// span) — the only shape the owner decided is "better than nothing" when it's all a language
     /// has. A STRICT request (no `allow_sparse`) must still refuse it so a non-sparse candidate
@@ -3184,10 +3187,10 @@ mod translate_retry_tests {
     /// `Client::download` test cannot: that the SAME file_id, asked for twice moments apart, refuses
     /// then serves rather than refusing twice.
     #[tokio::test]
-    async fn the_fauda_s1e3_english_track_refuses_strict_and_serves_as_a_fallback() {
+    async fn the_outpost_s1e3_english_track_refuses_strict_and_serves_as_a_fallback() {
         use opensubtitles::DownloadError;
 
-        let state = state("fauda-s1e3-en");
+        let state = state("outpost-s1e3-en");
         let http = reqwest::Client::new();
         let cfg = userconfig::decode(state.config_keyring.as_ref(), &config_segment()).unwrap();
         let client = os_client(&state, &http, &cfg);
@@ -3591,7 +3594,7 @@ mod decision_log_tests {
             lang: "en".into(),
             hash_match: true,
             downloads: 10,
-            release: "Fauda.S01E01.DUBBED.WEB-DL".into(),
+            release: "Outpost.S01E01.DUBBED.WEB-DL".into(),
             hd: false,
             fps: 0.0,
             from_trusted: false,
@@ -3610,7 +3613,7 @@ mod decision_log_tests {
             "tt1111111",
             Some(1),
             Some(1),
-            Some("Fauda.S01E01.DUBBED.WEB-DL.mkv"),
+            Some("Outpost.S01E01.DUBBED.WEB-DL.mkv"),
             &subs,
             Duration::from_millis(3),
         );
