@@ -62,10 +62,11 @@ fn normalize_sources() {
         "https://query.example/cfg?token=x".to_owned(),
         format!("https://long.example/{}", "x".repeat(MAX_SOURCE_URL)),
         "https://third.example/cfg".to_owned(),
-        // past maxSources
         "https://fourth.example/cfg".to_owned(),
+        // past maxSources
+        "https://fifth.example/cfg".to_owned(),
     ]);
-    let want = [mf, "https://comet.example/cfg", "https://third.example/cfg"];
+    let want = [mf, "https://comet.example/cfg", "https://third.example/cfg", "https://fourth.example/cfg"];
     assert_eq!(got.join(" "), want.join(" "), "sources = {got:?}, want {want:?}");
 }
 

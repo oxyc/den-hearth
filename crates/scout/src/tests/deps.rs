@@ -53,7 +53,6 @@ fn settings_from_env() {
         ("CONFIG_KEY", "current-key"),
         ("CONFIG_KEYS_PREV", "old-a,old-b"),
         ("METRICS_TOKEN", "metrics-secret"),
-        ("MINT_INDEXER_CONFIGS", "1"),
     ]);
     let s = deps::settings_from_env(|k| env.get(k).map(|v| (*v).to_owned()).unwrap_or_default());
     assert!(
@@ -72,8 +71,7 @@ fn settings_from_env() {
             && s.config_key == "current-key"
             && s.config_keys_prev == "old-a,old-b"
             && s.metrics_token == "metrics-secret"
-            && s.cinemeta_url == "https://cinemeta.self"
-            && s.mint_indexer_configs,
+            && s.cinemeta_url == "https://cinemeta.self",
         "unprefixed names from env: {s:?}"
     );
 
@@ -91,7 +89,6 @@ fn settings_from_env() {
         ("SCOUT_LIST_TTL_SECONDS", "60"),
         ("SCOUT_CACHE_BYTES", "1048576"),
         ("SCOUT_CINEMETA_URL", "https://old.example"),
-        ("SCOUT_MINT_INDEXER_CONFIGS", "true"),
         ("SCOUT_TORRENTIO_URL", "https://old.example"),
         ("SCOUT_COMET_URL", "https://old.example"),
         ("SCOUT_MEDIAFUSION_URL", "https://old.example"),
@@ -108,7 +105,6 @@ fn settings_from_env() {
             && s.list_ttl == DEFAULT_LIST_TTL
             && s.cache_bytes == 48 << 20
             && s.cinemeta_url == CINEMETA_BASE
-            && !s.mint_indexer_configs
             && s.indexers == IndexerSet::default(),
         "a retired SCOUT_ name was still read: {s:?}"
     );
@@ -177,7 +173,7 @@ fn default_sources_are_normalised_like_a_configs_own() {
     let s = deps::settings_from_env(|k| {
         if k == "DEFAULT_SOURCES" {
             "https://a.example/x/manifest.json, stremio://b.example/y\nhttps://a.example/x \
-             http://plain.example https://127.0.0.1/z https://c.example https://d.example"
+             http://plain.example https://127.0.0.1/z https://c.example https://d.example https://e.example"
                 .to_owned()
         } else {
             String::new()
@@ -185,7 +181,7 @@ fn default_sources_are_normalised_like_a_configs_own() {
     });
     assert_eq!(
         s.indexers.default_sources,
-        ["https://a.example/x", "https://b.example/y", "https://c.example"],
+        ["https://a.example/x", "https://b.example/y", "https://c.example", "https://d.example"],
         "{s:?}"
     );
 }

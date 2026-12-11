@@ -93,7 +93,6 @@ fn startup_summary() {
         // Listed with no address: never asked, and said here once rather than on every request.
         "unconfigured=ghost",
         "default_sources=1",
-        "minting=off",
         "cache=/cache cache_persistent=on",
         "sealed=on",
         "metrics=on",
@@ -101,6 +100,7 @@ fn startup_summary() {
     ] {
         assert!(line.contains(want), "startup line lacks {want:?}: {line}");
     }
+    assert!(!line.contains("minting="), "scout no longer mints indexer configs: {line}");
     for leak in [
         "SECRET-CONFIG",
         "mf.self",

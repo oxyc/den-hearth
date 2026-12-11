@@ -401,9 +401,8 @@ Scout ships with no indexer and no stream addon of its own; the operator names t
 |---|---|
 | `INDEXERS` | Indexer names this server asks (comma- or space-separated; lower-case letters, digits, `_`). A config names indexers by these names. |
 | `<NAME>_URL` | Where indexer `<name>` is asked: its Stremio base, config segment included (a pasted `…/manifest.json` is trimmed). |
-| `<NAME>_MINT_URL` | With `MINT_INDEXER_CONFIGS=1` and no `<NAME>_URL`: the origin a per-install config segment is minted against from the install's debrid account. Only the two segment shapes Scout knows, named `comet` and `mediafusion`, can be minted. **This sends the debrid token to that host.** |
 | `DEFAULT_INDEXERS` | What a debrid config with no `indexers` field asks (links made before indexers were named in the config). Default none. |
-| `DEFAULT_SOURCES` | Stremio addon links (comma, space or newline separated, up to 3) given to an install that names no addon and no indexer, and offered in the configure page's addon box for a new install. Default none. |
+| `DEFAULT_SOURCES` | Stremio addon links (comma, space or newline separated, up to 4) given to an install that names no addon and no indexer, and offered in the configure page's addon box for a new install. Default none. |
 
 A name listed in `INDEXERS` or `DEFAULT_INDEXERS` with no address is never asked, and the startup line says so once
 (`unconfigured=`). An installed link naming an indexer this server does not configure keeps working without it:

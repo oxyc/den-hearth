@@ -71,9 +71,6 @@ pub struct IndexerSet {
     pub names: Vec<Indexer>,
     /// `<NAME>_URL`: the indexer's Stremio base, its config segment included.
     pub urls: HashMap<Indexer, String>,
-    /// `<NAME>_MINT_URL`: the origin a config segment is minted against when `MINT_INDEXER_CONFIGS` is on and no
-    /// `<NAME>_URL` is set (indexerconfig.rs). Only a name whose segment shape scout knows can be minted.
-    pub mint_urls: HashMap<Indexer, String>,
     /// `DEFAULT_INDEXERS`, the configured ones: what a debrid config with no `indexers` field asks. Nothing current
     /// sends one (the configure page writes the list a link carries, an empty one included), so these serve the
     /// links built before indexers were named, decided by the operator rather than per install.
@@ -85,9 +82,9 @@ pub struct IndexerSet {
 }
 
 impl IndexerSet {
-    /// Whether `id` can be asked here: it has an address, or one to mint a config segment against.
+    /// Whether `id` can be asked here: it has an address.
     pub fn serves(&self, id: &Indexer) -> bool {
-        self.urls.contains_key(id) || self.mint_urls.contains_key(id)
+        self.urls.contains_key(id)
     }
 
     /// Reads a validated config against this server's indexers: a named indexer the server does not configure moves
@@ -207,9 +204,7 @@ pub struct Config {
     /// depend on what was not asked.
     pub quarantined: Vec<Indexer>,
     /// The config chose no indexer: validation sets it for a debrid config with no `indexers` field, and
-    /// `IndexerSet::resolve` fills `indexers` with the operator's defaults for it. Such an indexer is asked as it
-    /// always was, but never has the account's token minted into a config for it (`MINT_INDEXER_CONFIGS`): the token
-    /// goes only to an indexer the household named.
+    /// `IndexerSet::resolve` fills `indexers` with the operator's defaults for it.
     pub indexers_defaulted: bool,
 }
 

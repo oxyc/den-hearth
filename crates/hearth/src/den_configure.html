@@ -157,7 +157,7 @@
       <p id="streamsHelp">Bring your own sources: the Stremio addons you already use.</p>
     </div><output class="service-state" id="streamState">Off</output><span class="disclosure" aria-hidden="true">›</span></summary>
     <div class="service-body">
-    <label for="sources">Stremio addon URLs <span class="optional">One per line, up to 3</span></label>
+    <label for="sources">Stremio addon URLs <span class="optional">One per line, up to 4</span></label>
     <textarea id="sources" rows="3" autocomplete="off" spellcheck="false" aria-describedby="sourcesHint sourcesResult"
       placeholder="https://addon.example/…/manifest.json"></textarea>
     <p class="hint" id="sourcesHint">Paste each addon’s install link. A link may contain that addon’s account settings, and is stored in the install link.</p>
@@ -352,7 +352,10 @@ function denFetch(url, options) {
 }
 
 // --- Streams (Scout) -------------------------------------------------------------------------------------
-var MAX_SOURCES = 3, MAX_SOURCE_URL = 2048;
+var MAX_SOURCES = 4, MAX_SOURCE_URL = 2048;
+// Scout's MAX_CONFIG_BLOB: the longest config segment it opens. The combined link carries every service's keys as well
+// as the addon links, so the finished segment is held to it here rather than handed out to be refused.
+var MAX_SEGMENT = 16384;
 var readAddonRecords = [];
 // The operator's suggested addons (Scout's DEFAULT_SOURCES), put in the addon box for a form that opens empty.
 var DEFAULT_SOURCES = /*__DEN_DEFAULT_SOURCES__*/ [];
@@ -778,6 +781,12 @@ function updateSummary() {
       $("err").textContent = DEN_GUEST ? "Could not encrypt this guest install. Nothing was saved." :
         "Could not encrypt this install. Reload the page and try again; nothing was built.";
       $("url").value = "";
+      return;
+    }
+    if (segment.length > MAX_SEGMENT) {
+      $("err").textContent = "These addon links and keys make the link too long. Use fewer or shorter addon links.";
+      $("url").value = "";
+      revealAndFocus("sources");
       return;
     }
     $("url").value = "";
