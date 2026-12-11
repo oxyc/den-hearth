@@ -325,6 +325,18 @@ pub(crate) const LANGUAGE_TAGS: [(&str, TagKind, &str); 65] = [
 static TAG_INDEX: LazyLock<HashMap<&'static str, u8>> =
     LazyLock::new(|| LANGUAGE_TAGS.iter().enumerate().map(|(i, (tok, _, _))| (*tok, i as u8)).collect());
 
+/// Words that mean "subtitles" in a release name. The language tokens that follow one, up to the end of its bracket
+/// group, name subtitle languages: in `[Napisy ENG-PL]` (Polish for "subtitles") `eng` is not an audio track. Any
+/// other language's word for subtitles belongs here.
+const SUBTITLE_WORDS: [&str; 1] = ["napisy"];
+
+/// Voice-over and dub markers: audio even when they follow a subtitle word with no bracket between them
+/// (`Napisy PL Lektor`), so they end the subtitle list instead of joining it.
+const DUB_MARKERS: [&str; 3] = ["lektor", "pldub", "dublado"];
+
+/// The characters that open or close a bracket group in a release name.
+const GROUP_EDGES: [char; 6] = ['[', ']', '(', ')', '{', '}'];
+
 /// Go `foldDiacritics`: maps accented Latin letters onto their plain forms before tokenising. Tokens are `[a-z0-9]`
 /// runs, so without it "Créature" split into "cr" and "ature".
 pub(crate) fn fold_diacritics(s: &str) -> String {
@@ -387,8 +399,10 @@ pub(crate) struct ReleaseTraits {
     pats: u64,
     /// Every plausible year the name gives (Go `releaseYears`), bit `year - 1900`.
     years: [u64; 3],
-    /// Bit i is set when `LANGUAGE_TAGS[i]` is a token of the diacritic-folded title.
+    /// Bit i is set when `LANGUAGE_TAGS[i]` is a token of the diacritic-folded title outside a subtitle list.
     tags: u128,
+    /// Bit i is set when `LANGUAGE_TAGS[i]` is a token listed after a `SUBTITLE_WORDS` word: a subtitle language.
+    listed_subs: u128,
     /// 0 for a legit source, else 1 + the index of the class in `JUNK_CLASSES`.
     junk: u8,
     flags: u8,
@@ -419,9 +433,29 @@ impl ReleaseTraits {
             folded = fold_diacritics(t);
             &folded
         };
+        // A subtitle word opens a list that a bracket, a dub marker or a token holding a digit (a resolution, an
+        // episode) closes; the audio tags read inside it are subtitle languages.
+        let mut listing = false;
+        let mut prev_end = 0;
         for tok in ascii_tokens(tokens_of) {
+            let start = tok.as_ptr() as usize - tokens_of.as_ptr() as usize;
+            if tokens_of[prev_end..start].contains(GROUP_EDGES) {
+                listing = false;
+            }
+            prev_end = start + tok.len();
+            if SUBTITLE_WORDS.contains(&tok) {
+                listing = true;
+                continue;
+            }
+            if DUB_MARKERS.contains(&tok) || tok.bytes().any(|b| b.is_ascii_digit()) {
+                listing = false;
+            }
             if let Some(&i) = TAG_INDEX.get(tok) {
-                out.tags |= 1 << i;
+                if listing && LANGUAGE_TAGS[usize::from(i)].1 == TagKind::Audio {
+                    out.listed_subs |= 1 << i;
+                } else {
+                    out.tags |= 1 << i;
+                }
             }
         }
         if !t.is_ascii() && t.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)) {
@@ -489,11 +523,19 @@ impl ReleaseTraits {
         })
     }
 
-    /// The `LANGUAGE_TAGS` entries the name carries.
-    pub(crate) fn language_tags(
-        &self,
-    ) -> impl Iterator<Item = &'static (&'static str, TagKind, &'static str)> + '_ {
-        LANGUAGE_TAGS.iter().enumerate().filter(|(i, _)| self.tags & (1 << i) != 0).map(|(_, tag)| tag)
+    /// The `LANGUAGE_TAGS` entries the name carries. A tag the name only lists as a subtitle language (after a
+    /// `SUBTITLE_WORDS` word) is a `TagKind::Subs` entry whatever its table kind; a tag the name also gives outside
+    /// such a list keeps its own kind.
+    pub(crate) fn language_tags(&self) -> impl Iterator<Item = (&'static str, TagKind, &'static str)> + '_ {
+        LANGUAGE_TAGS.iter().enumerate().filter_map(|(i, &(tok, kind, lang))| {
+            if self.tags & (1 << i) != 0 {
+                Some((tok, kind, lang))
+            } else if self.listed_subs & (1 << i) != 0 {
+                Some((tok, TagKind::Subs, lang))
+            } else {
+                None
+            }
+        })
     }
 
     /// Whether the name is written in Cyrillic: a release made for that market, almost always dubbed.

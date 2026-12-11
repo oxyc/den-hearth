@@ -1455,6 +1455,12 @@ fn every_title_reader_matches_the_regex_code() {
         }
         let t = ReleaseTraits::parse(title);
         assert_eq!(t.has(Pat::HdrOnly), legacy::hdr_only(&lower), "hdrOnly of {title:?}");
+        // The legacy reader takes every language token as an audio or subtitle tag wherever it stands; the new one
+        // reads the tokens listed after "napisy" as subtitle languages, so the two differ on those names by design
+        // (`rank_show` holds their tests). The corpus reads the test sources' string literals, so it has such names.
+        if lower.contains("napisy") {
+            continue;
+        }
         for f in &filter_sets {
             assert_eq!(
                 crate::rank::foreign_language_sink(&t, f),
