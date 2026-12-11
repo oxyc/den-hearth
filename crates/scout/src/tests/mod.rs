@@ -46,6 +46,7 @@ mod probe_mp4;
 mod queued;
 mod rank;
 mod rank_show;
+mod ranked_golden;
 mod redirect;
 mod refusal;
 mod releaselog;

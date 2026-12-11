@@ -1,0 +1,429 @@
+== debrid + indexers + source: movie tt1234567, presented
+#1 Synthetic.Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos.7.1-GRP
+   name: "4K • REMUX • Dolby Vision • Atmos • 58 GB"
+   description: "TorBox · 340 seeders · Ready"
+   bingeGroup: "den-scout|2160p|remux|dv|grp"
+   ticket: dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:0 file=Some(0) s=None e=None size=62384399974 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["truehd"],"sizeBytes":62384399974,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#2 Synthetic.Movie.2024.2160p.WEB-DL.DV.HEVC.EAC3.mkv
+   name: "4K • WEB-DL • Dolby Vision • 15 GB"
+   description: "Ready"
+   bingeGroup: "den-scout|2160p|webdl|dv|"
+   ticket: dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 file=None s=None e=None size=16106127360 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["eac3"],"container":"matroska","sizeBytes":16106127360,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#3 Synthetic.Movie.2024.1080p.BluRay.x264.DTS-GRP
+   name: "1080p • BluRay • 12 GB"
+   description: "TorBox · 800 seeders · Ready"
+   bingeGroup: "den-scout|1080p|bluray||grp"
+   ticket: dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 file=Some(0) s=None e=None size=13314398618 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["dts"],"sizeBytes":13314398618,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#4 Synthetic.Movie.2024.1080p.WEB-DL.HDR10+.HEVC.NORDIC.SWE.ENG-GRP
+   name: "1080p • WEB-DL • HDR10+ • 4.4 GB"
+   description: "TorBox · 25 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl|hdr|grp"
+   ticket: dedupe=8888888888888888888888888888888888888888 cache=8888888888888888888888888888888888888888:0 file=Some(0) s=None e=None size=4724464026 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"sizeBytes":4724464026,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#5 Synthetic.Movie.2024.1080p.WEB-DL.MULTI.AV1.Opus-GRP
+   name: "1080p • WEB-DL • 3.1 GB"
+   description: "TorBox · 45 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=4444444444444444444444444444444444444444 cache=4444444444444444444444444444444444444444:0 file=Some(0) s=None e=None size=3328599654 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["opus"],"sizeBytes":3328599654,"videoCodec":"av1"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#6 Synthetic.Movie.2024.1080p.WEB-DL.H.264.AAC.mp4
+   name: "1080p • WEB-DL"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd file=None s=None e=None size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["aac"],"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#7 Synthetic.Movie.2024.DVDRip.XviD.MP3-GRP
+   name: "700 MB"
+   description: "TorBox · 30 seeders · Ready"
+   bingeGroup: "den-scout||dvdrip||grp"
+   ticket: dedupe=7777777777777777777777777777777777777777 cache=7777777777777777777777777777777777777777:0 file=Some(0) s=None e=None size=734003200 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["mp3"],"sizeBytes":734003200},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#8 Synthetic.Movie.2024.2160p.WEB-DL.HDR10.HEVC.DDP5.1-GRP
+   name: "4K • WEB-DL • HDR • 18 GB"
+   description: "120 seeders · Not available yet"
+   bingeGroup: "den-scout|2160p|webdl|hdr|grp"
+   ticket: dedupe=2222222222222222222222222222222222222222 cache=2222222222222222222222222222222222222222 file=None s=None e=None size=19327352832 accounts=["torbox"]
+   denSource: {"actions":["prepare"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["eac3"],"sizeBytes":19327352832,"videoCodec":"hevc"},"readiness":"unavailable","sourceOptionId":"<config+title+locator>"}
+#9 Synthetic Movie 2024 1080p WEB-DL H264 SWESUB
+   name: "1080p • WEB-DL • 5.0 GB"
+   description: "70 seeders · Not available yet"
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=9999999999999999999999999999999999999999 cache=9999999999999999999999999999999999999999:0 file=Some(0) s=None e=None size=5368709120 accounts=["torbox"]
+   denSource: {"actions":["prepare"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"sizeBytes":5368709120,"videoCodec":"h264"},"readiness":"unavailable","sourceOptionId":"<config+title+locator>"}
+#10 Synthetic.Movie.2024.720p.WEBRip.x264.AAC-GRP
+   name: "720p • WEB • 1.4 GB"
+   description: "15 seeders · Availability unknown"
+   bingeGroup: "den-scout|720p|webrip||grp"
+   ticket: dedupe=5555555555555555555555555555555555555555 cache=5555555555555555555555555555555555555555 file=None s=None e=None size=1503238554 accounts=["torbox"]
+   denSource: {"actions":[],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown","sourceOptionId":"<config+title+locator>"}
+
+== debrid + indexers + source: series tt7654321:1:2, presented
+#1 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.AAC-GRP
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "TorBox · 400 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=cccccccccccccccccccccccccccccccccccccccc cache=cccccccccccccccccccccccccccccccccccccccc:0 file=Some(0) s=Some(1) e=Some(2) size=1503238554 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#2 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.mp4
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   ticket: dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f file=None s=Some(1) e=Some(2) size=1503238553 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#3 Synthetic.Show.S01.1080p.WEB-DL.x265-GRP
+   name: "1080p • WEB-DL • 1.9 GB pack"
+   description: "TorBox · 210 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cache=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1 file=Some(1) s=Some(1) e=Some(2) size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#4 Synthetic.Show.S01E02.1080p.WEB-DL.MULTI.ENG.SWE.GER.AV1-GRP
+   name: "1080p • WEB-DL • 900 MB"
+   description: "TorBox · 12 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=ffffffffffffffffffffffffffffffffffffffff cache=ffffffffffffffffffffffffffffffffffffffff:0 file=Some(0) s=Some(1) e=Some(2) size=943718400 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"sizeBytes":943718400,"videoCodec":"av1"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#5 Synthetic.Show.S01-S03.COMPLETE.720p.WEBRip.x264-GRP
+   name: "720p • WEB • 700 MB pack"
+   description: "TorBox · 60 seeders · Ready"
+   bingeGroup: "den-scout|720p|webrip||grp"
+   ticket: dedupe=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee cache=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:4 file=Some(4) s=Some(1) e=Some(2) size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#6 Synthetic.Show.S01E02.2160p.WEB-DL.HDR10.HEVC.DDP5.1-GRP
+   name: "4K • WEB-DL • HDR • 6.2 GB"
+   description: "90 seeders · Not available yet"
+   bingeGroup: "den-scout|2160p|webdl|hdr|grp"
+   ticket: dedupe=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cache=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0 file=Some(0) s=Some(1) e=Some(2) size=6657199309 accounts=["torbox"]
+   denSource: {"actions":["prepare"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"audioCodecs":["eac3"],"sizeBytes":6657199309,"videoCodec":"hevc"},"readiness":"unavailable","sourceOptionId":"<config+title+locator>"}
+#7 Synthetic.Show.S01E03.1080p.WEB-DL.H.264-GRP
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "TorBox · 500 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=dddddddddddddddddddddddddddddddddddddddd cache=dddddddddddddddddddddddddddddddddddddddd:0 file=Some(0) s=Some(1) e=Some(2) size=1503238554 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#8 Synthetic.Show.S01E03.1080p.WEB-DL.H.264.mp4
+   name: "1080p • WEB-DL"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   ticket: dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 file=None s=Some(1) e=Some(2) size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+
+== debrid + indexers + source: movie tt1234567, stock Stremio list
+#1 Synthetic.Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos.7.1-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|2160p|remux|dv|grp"
+   ticket: dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:0 file=Some(0) s=None e=None size=62384399974 accounts=["torbox"]
+#2 Synthetic.Movie.2024.2160p.WEB-DL.DV.HEVC.EAC3.mkv
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|2160p|webdl|dv|"
+   ticket: dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 file=None s=None e=None size=16106127360 accounts=["torbox"]
+#3 Synthetic.Movie.2024.1080p.BluRay.x264.DTS-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|bluray||grp"
+   ticket: dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 file=Some(0) s=None e=None size=13314398618 accounts=["torbox"]
+#4 Synthetic.Movie.2024.1080p.WEB-DL.HDR10+.HEVC.NORDIC.SWE.ENG-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl|hdr|grp"
+   ticket: dedupe=8888888888888888888888888888888888888888 cache=8888888888888888888888888888888888888888:0 file=Some(0) s=None e=None size=4724464026 accounts=["torbox"]
+#5 Synthetic.Movie.2024.1080p.WEB-DL.MULTI.AV1.Opus-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=4444444444444444444444444444444444444444 cache=4444444444444444444444444444444444444444:0 file=Some(0) s=None e=None size=3328599654 accounts=["torbox"]
+#6 Synthetic.Movie.2024.1080p.WEB-DL.H.264.AAC.mp4
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd file=None s=None e=None size=0 accounts=["torbox"]
+#7 Synthetic.Movie.2024.DVDRip.XviD.MP3-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout||dvdrip||grp"
+   ticket: dedupe=7777777777777777777777777777777777777777 cache=7777777777777777777777777777777777777777:0 file=Some(0) s=None e=None size=734003200 accounts=["torbox"]
+
+== debrid + indexers + source: read path, indexer one, movie
+#1 element 0 dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:0 {"actions":[],"media":{"audioCodecs":["truehd"],"sizeBytes":62384399974,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 1 dedupe=2222222222222222222222222222222222222222 cache=2222222222222222222222222222222222222222 {"actions":[],"media":{"audioCodecs":["eac3"],"sizeBytes":19327352832,"videoCodec":"hevc"},"readiness":"unknown"}
+#3 element 2 dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 {"actions":[],"media":{"audioCodecs":["dts"],"sizeBytes":13314398618,"videoCodec":"h264"},"readiness":"unknown"}
+#4 element 7 dedupe=8888888888888888888888888888888888888888 cache=8888888888888888888888888888888888888888:0 {"actions":[],"media":{"sizeBytes":4724464026,"videoCodec":"hevc"},"readiness":"unknown"}
+#5 element 3 dedupe=4444444444444444444444444444444444444444 cache=4444444444444444444444444444444444444444:0 {"actions":[],"media":{"audioCodecs":["opus"],"sizeBytes":3328599654,"videoCodec":"av1"},"readiness":"unknown"}
+#6 element 4 dedupe=5555555555555555555555555555555555555555 cache=5555555555555555555555555555555555555555 {"actions":[],"media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+#7 element 6 dedupe=7777777777777777777777777777777777777777 cache=7777777777777777777777777777777777777777:0 {"actions":[],"media":{"audioCodecs":["mp3"],"sizeBytes":734003200},"readiness":"unknown"}
+#8 element 5 dedupe=6666666666666666666666666666666666666666 cache=6666666666666666666666666666666666666666 {"actions":[],"media":{"sizeBytes":2362232013,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid + indexers + source: read path, indexer one, series S01E02
+#1 element 1 dedupe=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cache=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0 {"actions":[],"media":{"audioCodecs":["eac3"],"sizeBytes":6657199309,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 0 dedupe=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cache=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1 {"actions":[],"media":{"sizeBytes":2040109466,"videoCodec":"hevc"},"readiness":"unknown"}
+#3 element 2 dedupe=cccccccccccccccccccccccccccccccccccccccc cache=cccccccccccccccccccccccccccccccccccccccc:0 {"actions":[],"media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+#4 element 5 dedupe=ffffffffffffffffffffffffffffffffffffffff cache=ffffffffffffffffffffffffffffffffffffffff:0 {"actions":[],"media":{"sizeBytes":943718400,"videoCodec":"av1"},"readiness":"unknown"}
+#5 element 4 dedupe=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee cache=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:4 {"actions":[],"media":{"sizeBytes":734003200,"videoCodec":"h264"},"readiness":"unknown"}
+#6 element 3 dedupe=dddddddddddddddddddddddddddddddddddddddd cache=dddddddddddddddddddddddddddddddddddddddd:0 {"actions":[],"media":{"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid + indexers + source: read path, indexer two, movie
+#1 element 0 dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:1 {"actions":[],"media":{"sizeBytes":62384399974,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 1 dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 {"actions":[],"media":{"sizeBytes":13314398618,"videoCodec":"h264"},"readiness":"unknown"}
+#3 element 2 dedupe=9999999999999999999999999999999999999999 cache=9999999999999999999999999999999999999999:0 {"actions":[],"media":{"sizeBytes":5368709120,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid + indexers + source: read path, indexer two, series S01E02
+#1 element 1 dedupe=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cache=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1 {"actions":[],"media":{"sizeBytes":2040109466,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 0 dedupe=cccccccccccccccccccccccccccccccccccccccc cache=cccccccccccccccccccccccccccccccccccccccc:0 {"actions":[],"media":{"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid + indexers + source: read path, own source, movie
+#1 element 0 dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 {"actions":["play"],"media":{"audioCodecs":["eac3"],"container":"matroska","sizeBytes":16106127360,"videoCodec":"hevc"},"readiness":"ready"}
+#2 element 1 dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd {"actions":["play"],"media":{"audioCodecs":["aac"],"container":"mp4","videoCodec":"h264"},"readiness":"ready"}
+#3 element 2 dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333 {"actions":[],"media":{"audioCodecs":["dts"],"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid + indexers + source: read path, own source, series S01E02
+#1 element 0 dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f {"actions":["play"],"media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready"}
+#2 element 2 dedupe=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cache=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb {"actions":[],"media":{"videoCodec":"hevc"},"readiness":"unknown"}
+#3 element 1 dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 {"actions":["play"],"media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready"}
+
+== source only: movie tt1234567, presented
+#1 Synthetic.Movie.2024.2160p.WEB-DL.DV.HEVC.EAC3.mkv
+   name: "4K • WEB-DL • Dolby Vision • 15 GB"
+   description: "Ready"
+   bingeGroup: "den-scout|2160p|webdl|dv|"
+   ticket: dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 file=None s=None e=None size=16106127360 accounts=[]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["eac3"],"container":"matroska","sizeBytes":16106127360,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#2 Synthetic.Movie.2024.1080p.BluRay.x264.DTS
+   name: "1080p • BluRay"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|bluray||"
+   ticket: dedupe=https://addon.example/resolve/torbox/key/3333333333333333333333333333333333333333/movie.mkv cache=url:234b0640adf6428673ef0e814133592a file=None s=None e=None size=0 accounts=[]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["dts"],"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#3 Synthetic.Movie.2024.1080p.WEB-DL.H.264.AAC.mp4
+   name: "1080p • WEB-DL"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd file=None s=None e=None size=0 accounts=[]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["aac"],"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+
+== source only: series tt7654321:1:2, presented
+#1 Synthetic.Show.S01E02.2160p.WEB-DL.HDR10.HEVC
+   name: "4K • WEB-DL • HDR"
+   description: "Ready"
+   bingeGroup: "den-scout|2160p|webdl|hdr|dl.hdr10"
+   ticket: dedupe=https://addon.example/resolve/torbox/key/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/s01e02.mkv cache=url:3ddadf76f60b76bf22a249c61a338036 file=None s=Some(1) e=Some(2) size=0 accounts=[]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#2 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.mp4
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   ticket: dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f file=None s=Some(1) e=Some(2) size=1503238553 accounts=[]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#3 Synthetic.Show.S01E03.1080p.WEB-DL.H.264.mp4
+   name: "1080p • WEB-DL"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   ticket: dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 file=None s=Some(1) e=Some(2) size=0 accounts=[]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+
+== source only: movie tt1234567, stock Stremio list
+#1 Synthetic.Movie.2024.2160p.WEB-DL.DV.HEVC.EAC3.mkv
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|2160p|webdl|dv|"
+   ticket: dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 file=None s=None e=None size=16106127360 accounts=[]
+#2 Synthetic.Movie.2024.1080p.BluRay.x264.DTS
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|bluray||"
+   ticket: dedupe=https://addon.example/resolve/torbox/key/3333333333333333333333333333333333333333/movie.mkv cache=url:234b0640adf6428673ef0e814133592a file=None s=None e=None size=0 accounts=[]
+#3 Synthetic.Movie.2024.1080p.WEB-DL.H.264.AAC.mp4
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd file=None s=None e=None size=0 accounts=[]
+
+== source only: read path, indexer one, movie
+
+== source only: read path, indexer one, series S01E02
+
+== source only: read path, indexer two, movie
+
+== source only: read path, indexer two, series S01E02
+
+== source only: read path, own source, movie
+#1 element 0 dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 {"actions":["play"],"media":{"audioCodecs":["eac3"],"container":"matroska","sizeBytes":16106127360,"videoCodec":"hevc"},"readiness":"ready"}
+#2 element 2 dedupe=https://addon.example/resolve/torbox/key/3333333333333333333333333333333333333333/movie.mkv cache=url:234b0640adf6428673ef0e814133592a {"actions":["play"],"media":{"audioCodecs":["dts"],"videoCodec":"h264"},"readiness":"ready"}
+#3 element 1 dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd {"actions":["play"],"media":{"audioCodecs":["aac"],"container":"mp4","videoCodec":"h264"},"readiness":"ready"}
+
+== source only: read path, own source, series S01E02
+#1 element 2 dedupe=https://addon.example/resolve/torbox/key/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/s01e02.mkv cache=url:3ddadf76f60b76bf22a249c61a338036 {"actions":["play"],"media":{"videoCodec":"hevc"},"readiness":"ready"}
+#2 element 0 dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f {"actions":["play"],"media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready"}
+#3 element 1 dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 {"actions":["play"],"media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready"}
+
+== debrid, cached only, prefer 1080p: movie tt1234567, presented
+#1 Synthetic.Movie.2024.1080p.BluRay.x264.DTS-GRP
+   name: "1080p • BluRay • 12 GB"
+   description: "TorBox · 800 seeders · Ready"
+   bingeGroup: "den-scout|1080p|bluray||grp"
+   ticket: dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 file=Some(0) s=None e=None size=13314398618 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["dts"],"sizeBytes":13314398618,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#2 Synthetic.Movie.2024.1080p.WEB-DL.HDR10+.HEVC.NORDIC.SWE.ENG-GRP
+   name: "1080p • WEB-DL • HDR10+ • 4.4 GB"
+   description: "TorBox · 25 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl|hdr|grp"
+   ticket: dedupe=8888888888888888888888888888888888888888 cache=8888888888888888888888888888888888888888:0 file=Some(0) s=None e=None size=4724464026 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"sizeBytes":4724464026,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#3 Synthetic.Movie.2024.1080p.WEB-DL.MULTI.AV1.Opus-GRP
+   name: "1080p • WEB-DL • 3.1 GB"
+   description: "TorBox · 45 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=4444444444444444444444444444444444444444 cache=4444444444444444444444444444444444444444:0 file=Some(0) s=None e=None size=3328599654 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["opus"],"sizeBytes":3328599654,"videoCodec":"av1"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#4 Synthetic.Movie.2024.1080p.WEB-DL.H.264.AAC.mp4
+   name: "1080p • WEB-DL"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd file=None s=None e=None size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["aac"],"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#5 Synthetic.Movie.2024.DVDRip.XviD.MP3-GRP
+   name: "700 MB"
+   description: "TorBox · 30 seeders · Ready"
+   bingeGroup: "den-scout||dvdrip||grp"
+   ticket: dedupe=7777777777777777777777777777777777777777 cache=7777777777777777777777777777777777777777:0 file=Some(0) s=None e=None size=734003200 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["mp3"],"sizeBytes":734003200},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#6 Synthetic.Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos.7.1-GRP
+   name: "4K • REMUX • Dolby Vision • Atmos • 58 GB"
+   description: "TorBox · 340 seeders · Ready"
+   bingeGroup: "den-scout|2160p|remux|dv|grp"
+   ticket: dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:0 file=Some(0) s=None e=None size=62384399974 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["truehd"],"sizeBytes":62384399974,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#7 Synthetic.Movie.2024.2160p.WEB-DL.DV.HEVC.EAC3.mkv
+   name: "4K • WEB-DL • Dolby Vision • 15 GB"
+   description: "Ready"
+   bingeGroup: "den-scout|2160p|webdl|dv|"
+   ticket: dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 file=None s=None e=None size=16106127360 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["eac3"],"container":"matroska","sizeBytes":16106127360,"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#8 Synthetic.Movie.2024.720p.WEBRip.x264.AAC-GRP
+   name: "720p • WEB • 1.4 GB"
+   description: "15 seeders · Availability unknown"
+   bingeGroup: "den-scout|720p|webrip||grp"
+   ticket: dedupe=5555555555555555555555555555555555555555 cache=5555555555555555555555555555555555555555 file=None s=None e=None size=1503238554 accounts=["torbox"]
+   denSource: {"actions":[],"contentRef":"<(\"tt1234567\", None, None)>","media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown","sourceOptionId":"<config+title+locator>"}
+
+== debrid, cached only, prefer 1080p: series tt7654321:1:2, presented
+#1 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.AAC-GRP
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "TorBox · 400 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=cccccccccccccccccccccccccccccccccccccccc cache=cccccccccccccccccccccccccccccccccccccccc:0 file=Some(0) s=Some(1) e=Some(2) size=1503238554 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#2 Synthetic.Show.S01E02.1080p.WEB-DL.H.264.mp4
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   ticket: dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f file=None s=Some(1) e=Some(2) size=1503238553 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#3 Synthetic.Show.S01.1080p.WEB-DL.x265-GRP
+   name: "1080p • WEB-DL • 1.9 GB pack"
+   description: "TorBox · 210 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cache=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1 file=Some(1) s=Some(1) e=Some(2) size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"videoCodec":"hevc"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#4 Synthetic.Show.S01E02.1080p.WEB-DL.MULTI.ENG.SWE.GER.AV1-GRP
+   name: "1080p • WEB-DL • 900 MB"
+   description: "TorBox · 12 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=ffffffffffffffffffffffffffffffffffffffff cache=ffffffffffffffffffffffffffffffffffffffff:0 file=Some(0) s=Some(1) e=Some(2) size=943718400 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"sizeBytes":943718400,"videoCodec":"av1"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#5 Synthetic.Show.S01-S03.COMPLETE.720p.WEBRip.x264-GRP
+   name: "720p • WEB • 700 MB pack"
+   description: "TorBox · 60 seeders · Ready"
+   bingeGroup: "den-scout|720p|webrip||grp"
+   ticket: dedupe=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee cache=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:4 file=Some(4) s=Some(1) e=Some(2) size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#6 Synthetic.Show.S01E03.1080p.WEB-DL.H.264-GRP
+   name: "1080p • WEB-DL • 1.4 GB"
+   description: "TorBox · 500 seeders · Ready"
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=dddddddddddddddddddddddddddddddddddddddd cache=dddddddddddddddddddddddddddddddddddddddd:0 file=Some(0) s=Some(1) e=Some(2) size=1503238554 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+#7 Synthetic.Show.S01E03.1080p.WEB-DL.H.264.mp4
+   name: "1080p • WEB-DL"
+   description: "Ready"
+   bingeGroup: "den-scout|1080p|webdl||dl.h.264"
+   ticket: dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 file=None s=Some(1) e=Some(2) size=0 accounts=["torbox"]
+   denSource: {"actions":["play"],"contentRef":"<(\"tt7654321\", Some(1), Some(2))>","media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready","sourceOptionId":"<config+title+locator>"}
+
+== debrid, cached only, prefer 1080p: movie tt1234567, stock Stremio list
+#1 Synthetic.Movie.2024.1080p.BluRay.x264.DTS-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|bluray||grp"
+   ticket: dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 file=Some(0) s=None e=None size=13314398618 accounts=["torbox"]
+#2 Synthetic.Movie.2024.1080p.WEB-DL.HDR10+.HEVC.NORDIC.SWE.ENG-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl|hdr|grp"
+   ticket: dedupe=8888888888888888888888888888888888888888 cache=8888888888888888888888888888888888888888:0 file=Some(0) s=None e=None size=4724464026 accounts=["torbox"]
+#3 Synthetic.Movie.2024.1080p.WEB-DL.MULTI.AV1.Opus-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl||grp"
+   ticket: dedupe=4444444444444444444444444444444444444444 cache=4444444444444444444444444444444444444444:0 file=Some(0) s=None e=None size=3328599654 accounts=["torbox"]
+#4 Synthetic.Movie.2024.1080p.WEB-DL.H.264.AAC.mp4
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|1080p|webdl||"
+   ticket: dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd file=None s=None e=None size=0 accounts=["torbox"]
+#5 Synthetic.Movie.2024.DVDRip.XviD.MP3-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout||dvdrip||grp"
+   ticket: dedupe=7777777777777777777777777777777777777777 cache=7777777777777777777777777777777777777777:0 file=Some(0) s=None e=None size=734003200 accounts=["torbox"]
+#6 Synthetic.Movie.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.Atmos.7.1-GRP
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|2160p|remux|dv|grp"
+   ticket: dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:0 file=Some(0) s=None e=None size=62384399974 accounts=["torbox"]
+#7 Synthetic.Movie.2024.2160p.WEB-DL.DV.HEVC.EAC3.mkv
+   name: "Den Scout"
+   description: null
+   bingeGroup: "den-scout|2160p|webdl|dv|"
+   ticket: dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 file=None s=None e=None size=16106127360 accounts=["torbox"]
+
+== debrid, cached only, prefer 1080p: read path, indexer one, movie
+#1 element 0 dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:0 {"actions":[],"media":{"audioCodecs":["truehd"],"sizeBytes":62384399974,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 1 dedupe=2222222222222222222222222222222222222222 cache=2222222222222222222222222222222222222222 {"actions":[],"media":{"audioCodecs":["eac3"],"sizeBytes":19327352832,"videoCodec":"hevc"},"readiness":"unknown"}
+#3 element 2 dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 {"actions":[],"media":{"audioCodecs":["dts"],"sizeBytes":13314398618,"videoCodec":"h264"},"readiness":"unknown"}
+#4 element 7 dedupe=8888888888888888888888888888888888888888 cache=8888888888888888888888888888888888888888:0 {"actions":[],"media":{"sizeBytes":4724464026,"videoCodec":"hevc"},"readiness":"unknown"}
+#5 element 3 dedupe=4444444444444444444444444444444444444444 cache=4444444444444444444444444444444444444444:0 {"actions":[],"media":{"audioCodecs":["opus"],"sizeBytes":3328599654,"videoCodec":"av1"},"readiness":"unknown"}
+#6 element 4 dedupe=5555555555555555555555555555555555555555 cache=5555555555555555555555555555555555555555 {"actions":[],"media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+#7 element 6 dedupe=7777777777777777777777777777777777777777 cache=7777777777777777777777777777777777777777:0 {"actions":[],"media":{"audioCodecs":["mp3"],"sizeBytes":734003200},"readiness":"unknown"}
+#8 element 5 dedupe=6666666666666666666666666666666666666666 cache=6666666666666666666666666666666666666666 {"actions":[],"media":{"sizeBytes":2362232013,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid, cached only, prefer 1080p: read path, indexer one, series S01E02
+#1 element 1 dedupe=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cache=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0 {"actions":[],"media":{"audioCodecs":["eac3"],"sizeBytes":6657199309,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 0 dedupe=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cache=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1 {"actions":[],"media":{"sizeBytes":2040109466,"videoCodec":"hevc"},"readiness":"unknown"}
+#3 element 2 dedupe=cccccccccccccccccccccccccccccccccccccccc cache=cccccccccccccccccccccccccccccccccccccccc:0 {"actions":[],"media":{"audioCodecs":["aac"],"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+#4 element 5 dedupe=ffffffffffffffffffffffffffffffffffffffff cache=ffffffffffffffffffffffffffffffffffffffff:0 {"actions":[],"media":{"sizeBytes":943718400,"videoCodec":"av1"},"readiness":"unknown"}
+#5 element 4 dedupe=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee cache=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:4 {"actions":[],"media":{"sizeBytes":734003200,"videoCodec":"h264"},"readiness":"unknown"}
+#6 element 3 dedupe=dddddddddddddddddddddddddddddddddddddddd cache=dddddddddddddddddddddddddddddddddddddddd:0 {"actions":[],"media":{"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid, cached only, prefer 1080p: read path, indexer two, movie
+#1 element 0 dedupe=1111111111111111111111111111111111111111 cache=1111111111111111111111111111111111111111:1 {"actions":[],"media":{"sizeBytes":62384399974,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 1 dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333:0 {"actions":[],"media":{"sizeBytes":13314398618,"videoCodec":"h264"},"readiness":"unknown"}
+#3 element 2 dedupe=9999999999999999999999999999999999999999 cache=9999999999999999999999999999999999999999:0 {"actions":[],"media":{"sizeBytes":5368709120,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid, cached only, prefer 1080p: read path, indexer two, series S01E02
+#1 element 1 dedupe=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa cache=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1 {"actions":[],"media":{"sizeBytes":2040109466,"videoCodec":"hevc"},"readiness":"unknown"}
+#2 element 0 dedupe=cccccccccccccccccccccccccccccccccccccccc cache=cccccccccccccccccccccccccccccccccccccccc:0 {"actions":[],"media":{"sizeBytes":1503238554,"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid, cached only, prefer 1080p: read path, own source, movie
+#1 element 0 dedupe=https://cdn.example/movie/2160p.mkv?sig=abc cache=url:039186343f5b6d5af106fb637fe2a577 {"actions":["play"],"media":{"audioCodecs":["eac3"],"container":"matroska","sizeBytes":16106127360,"videoCodec":"hevc"},"readiness":"ready"}
+#2 element 1 dedupe=https://cdn.example/movie/1080p.mp4 cache=url:b9405f95c0b793344060cb57b644eedd {"actions":["play"],"media":{"audioCodecs":["aac"],"container":"mp4","videoCodec":"h264"},"readiness":"ready"}
+#3 element 2 dedupe=3333333333333333333333333333333333333333 cache=3333333333333333333333333333333333333333 {"actions":[],"media":{"audioCodecs":["dts"],"videoCodec":"h264"},"readiness":"unknown"}
+
+== debrid, cached only, prefer 1080p: read path, own source, series S01E02
+#1 element 0 dedupe=https://cdn.example/show/s01e02.mp4 cache=url:4fba0bbfded6dbcdb35d77ac5f22889f {"actions":["play"],"media":{"container":"mp4","sizeBytes":1503238553,"videoCodec":"h264"},"readiness":"ready"}
+#2 element 2 dedupe=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cache=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb {"actions":[],"media":{"videoCodec":"hevc"},"readiness":"unknown"}
+#3 element 1 dedupe=https://cdn.example/show/s01e03.mp4 cache=url:8f7055ac63387038dd5e2d04e9fadd16 {"actions":["play"],"media":{"container":"mp4","videoCodec":"h264"},"readiness":"ready"}
+
