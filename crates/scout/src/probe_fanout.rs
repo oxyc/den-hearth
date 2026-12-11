@@ -33,11 +33,11 @@ pub(crate) const PROBE_BUDGET: Duration = Duration::from_secs(12);
 
 /// Go `probeTTL`: probe results never change for a given file, so they are cached hard. The tier is disk-backed,
 /// which is what makes a redeploy cheap.
-pub(crate) const PROBE_TTL: Duration = Duration::from_secs(720 * 60 * 60);
+pub(crate) const PROBE_TTL: Duration = Duration::from_secs(183 * 24 * 60 * 60);
 
 /// How long a size-only fact is kept. The size never changes, but the tracks might become readable to a later
 /// parser (an MP4 whose `moov` lies past the head, a container none of the three parsers know), so the file is
-/// read again after a week rather than a month. Until then it is not probed on every rebuild.
+/// read again after a week rather than six months. Until then it is not probed on every rebuild.
 pub(crate) const SIZE_ONLY_PROBE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Go `packSizeRatio` is how much bigger the indexer's number has to be than the probe's before it is worth
