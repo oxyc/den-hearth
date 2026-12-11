@@ -411,7 +411,7 @@ fn clean_label_and_size() {
     );
 }
 
-// Fauda S1E3: the picker must say what this stream actually is (1.1 GB) and name the pack only as
+// Outpost S1E3: the picker must say what this stream actually is (1.1 GB) and name the pack only as
 // context, never the other way round.
 #[test]
 fn clean_label_pack_size_is_context_not_the_headline() {
@@ -419,7 +419,7 @@ fn clean_label_pack_size_is_context_not_the_headline() {
     use crate::rank::RawStream;
     const GIB: i64 = 1 << 30;
     let s = RawStream {
-        title: "Fauda.S01E03.1080p.WEB-DL".into(),
+        title: "Outpost.S01E03.1080p.WEB-DL".into(),
         size_bytes: Some(1_136_580_921),
         pack_size_bytes: Some(68 * GIB),
         ..Default::default()
@@ -438,7 +438,7 @@ fn clean_label_unknown_episode_size_names_the_pack_in_the_headline() {
     use crate::rank::RawStream;
     const GIB: i64 = 1 << 30;
     let s = RawStream {
-        title: "Fauda.S01.COMPLETE.1080p.WEB-DL".into(),
+        title: "Outpost.S01.COMPLETE.1080p.WEB-DL".into(),
         pack_size_bytes: Some(68 * GIB),
         ..Default::default()
     };

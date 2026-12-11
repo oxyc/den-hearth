@@ -702,7 +702,7 @@ mod tests {
     #[test]
     fn the_bases_are_what_hearth_knows_to_be_itself() {
         let bases =
-            scout_bases(8090, Some(8080), Some("http://192.168.1.20:8090/"), "https://d-play.example");
+            scout_bases(8090, Some(8080), Some("http://192.0.2.20:8090/"), "https://d-play.example");
         assert_eq!(
             urls(&bases),
             [
@@ -710,11 +710,11 @@ mod tests {
                 ("http://localhost:8080", true),
                 ("http://[::1]:8080", true),
                 ("https://d-play.example", true),
-                ("http://192.168.1.20:8080", true),
+                ("http://192.0.2.20:8080", true),
                 ("http://127.0.0.1:8090/scout", false),
                 ("http://localhost:8090/scout", false),
                 ("http://[::1]:8090/scout", false),
-                ("http://192.168.1.20:8090/scout", false),
+                ("http://192.0.2.20:8090/scout", false),
             ]
         );
     }

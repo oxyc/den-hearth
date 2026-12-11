@@ -218,7 +218,7 @@ impl SyncTools {
         if let Ok(shift) = full {
             measured.push(shift);
             // Test the later pair first: it avoids the opening credits and confirmed the exact
-            // Springfloden failure that motivated distributed sampling.
+            // Floodtide failure that motivated distributed sampling.
             for (pair_index, pair) in chronological.windows(2).rev().enumerate() {
                 if let Ok(pair_shift) = self
                     .measure_composite_shift(
@@ -1074,7 +1074,7 @@ mod tests {
         let out = t
             .sync_to_audio(
                 &crate::srt::serialize(&full),
-                "http://192.168.1.9/s.mkv",
+                "http://192.0.2.9/s.mkv",
                 Some(AudioStream::Index(3)),
                 "tag-t2",
             )
@@ -1138,7 +1138,7 @@ mod tests {
         .await;
         let t = SyncTools { alass, ffmpeg, work_dir: dir.clone() };
         let out = t
-            .sync_to_audio(&crate::srt::serialize(&full), "http://192.168.1.9/s.mkv", None, "tag-fallback")
+            .sync_to_audio(&crate::srt::serialize(&full), "http://192.0.2.9/s.mkv", None, "tag-fallback")
             .await
             .unwrap();
         assert_eq!(out.shift_ms, 0);

@@ -27,7 +27,7 @@ pub struct Config {
     /// `SUBTITLE_ORIGINS` — the only origins a request's den-subtitles install, and the subtitle URLs it
     /// answers with, may be on. Empty turns subtitles off.
     pub subtitle_origins: Vec<String>,
-    /// `ORIGIN_ALIASES` — public origin → LAN origin (`https://scout.example=http://192.168.1.20:8080,…`).
+    /// `ORIGIN_ALIASES` — public origin → LAN origin (`https://scout.example=http://192.0.2.20:8080,…`).
     /// scout and den-subtitles are on this box, so an install URL or play URL on a public name is fetched at
     /// the LAN address: two services on one box must not need the WAN, Cloudflare and the tunnel between
     /// them, and this service never holds the Access token the public names ask for.
@@ -383,20 +383,20 @@ mod tests {
     #[test]
     fn scout_origins_admit_only_bare_origins() {
         let o =
-            parse_origins("http://192.168.1.20:8080/, HTTPS://Scout.lan ,http://x/path,ftp://y,http://u@z,");
-        assert_eq!(o, ["http://192.168.1.20:8080", "https://scout.lan"]);
+            parse_origins("http://192.0.2.20:8080/, HTTPS://Scout.lan ,http://x/path,ftp://y,http://u@z,");
+        assert_eq!(o, ["http://192.0.2.20:8080", "https://scout.lan"]);
     }
 
     #[test]
     fn a_public_name_is_fetched_at_its_lan_address() {
         let a = parse_aliases(
-            "https://scout.example=http://192.168.1.20:8080, HTTPS://Subs.example/=http://192.168.1.20:8093,junk",
+            "https://scout.example=http://192.0.2.20:8080, HTTPS://Subs.example/=http://192.0.2.20:8093,junk",
         );
         assert_eq!(a.len(), 2, "{a:?}");
-        assert_eq!(local("https://scout.example/c2VhbGVk", &a), "http://192.168.1.20:8080/c2VhbGVk");
+        assert_eq!(local("https://scout.example/c2VhbGVk", &a), "http://192.0.2.20:8080/c2VhbGVk");
         assert_eq!(
             local("https://subs.example/c/subtitle/9.vtt?lang=fin", &a),
-            "http://192.168.1.20:8093/c/subtitle/9.vtt?lang=fin"
+            "http://192.0.2.20:8093/c/subtitle/9.vtt?lang=fin"
         );
         assert_eq!(
             local("https://scout.example.evil/x", &a),
@@ -408,8 +408,8 @@ mod tests {
 
     #[test]
     fn trusted_proxies_are_addresses() {
-        let p = parse_proxies("192.168.1.2, ::1,pve,,10.0.0.1/8");
-        assert_eq!(p, ["192.168.1.2".parse::<std::net::IpAddr>().unwrap(), "::1".parse().unwrap()]);
+        let p = parse_proxies("192.0.2.2, ::1,proxy.example,,10.0.0.1/8");
+        assert_eq!(p, ["192.0.2.2".parse::<std::net::IpAddr>().unwrap(), "::1".parse().unwrap()]);
     }
 
     #[test]

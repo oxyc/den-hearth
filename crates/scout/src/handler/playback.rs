@@ -41,7 +41,7 @@ impl Inner {
     /// hydrateKnownSizes corrects a stream's size from what a store already knows about the file it
     /// resolves to — read off a torrent's own file list, which a store caches while picking that file for
     /// /play or a cache check, never a fresh network call of its own. It runs on every request, not just the
-    /// probe's topN frontier, and does not wait on the probe fan-out's own resolve to succeed: the Fauda S1E3
+    /// probe's topN frontier, and does not wait on the probe fan-out's own resolve to succeed: the Outpost S1E3
     /// install's TorBox mylist kept answering "no usable answer" to that resolve, so the ranged-GET probe
     /// never warmed, while an EARLIER attempt had already gone far enough to list the pack's files and cached
     /// them. This reads that cache. The probe is still the only source of track/language facts, so it keeps
@@ -223,7 +223,7 @@ impl Inner {
                     other => {
                         // Silent until now: a resolve failure here left no trace anywhere, so a release
                         // whose correction never arrived was indistinguishable from one nobody had viewed
-                        // yet (den-scout#23) — this is exactly what Fauda S1E3 hit, repeatedly, with
+                        // yet — this is exactly what Outpost S1E3 hit, repeatedly, with
                         // nothing in the log to say so. Key is a fixed literal, never the hash: logLimited
                         // keys a condition, not an instance.
                         let why = match other {

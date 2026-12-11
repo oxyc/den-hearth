@@ -87,7 +87,7 @@ const CREDITS_WINDOW_SECS: f64 = 480.0;
 const START_SNAP_SECS: f64 = 5.0;
 /// Chromaprint's filters need roughly this much following audio before they emit a point. The final matching
 /// point consequently describes audio through this far beyond its timestamp; without restoring that coverage,
-/// every detected intro ends a little early (Springfloden S2E6 measured 276.8–297.1 and resumed in its tail).
+/// every detected intro ends a little early (Floodtide S2E6 measured 276.8–297.1 and resumed in its tail).
 const FINGERPRINT_END_LAG_SECS: f64 = 2.6;
 /// Intro Skipper's 2 s, plus the chromaprint filter lag above: the last points of a window are absent, so a
 /// stretch that runs to the end of the file is seen to end that much early.

@@ -227,7 +227,7 @@ static UPSCALED: LazyLock<LookRegex> = LazyLock::new(|| {
 static CONTAINER_EXT: LazyLock<Regex> =
     LazyLock::new(|| re2(r"\.(?:m2ts|ts|mkv|mp4|avi|m4v|webm)([\t\n\f\r ]|$)"));
 
-/// Opus counts only once the technical half of the name has begun: "Mr.Hollands.Opus.1995.1080p" is a film title,
+/// Opus counts only once the technical half of the name has begun: "Mr.Harlows.Opus.1995.1080p" is a film title,
 /// and a bare \bopus\b would call it Opus audio. RE2's `.` is a whole codepoint but its `\d` and `\b` are ASCII, so
 /// this stays in Unicode mode (for the dots) and spells the ASCII classes out with `(?-u:…)`.
 static RE_OPUS: LazyLock<Regex> = LazyLock::new(|| {

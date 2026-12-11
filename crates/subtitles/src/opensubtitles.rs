@@ -41,7 +41,7 @@ pub struct Subtitle {
     pub hash_match: bool,
     /// Download count — a tie-breaker when several subs share a language and none is a hash match.
     pub downloads: i64,
-    /// The uploader's release string (e.g. "Fight.Club.1999.1080p.BluRay.x264-GROUP") — matched
+    /// The uploader's release string (e.g. "Iron.Harbor.1999.1080p.BluRay.x264-GROUP") — matched
     /// against the playing file's name to judge fit.
     pub release: String,
     pub hd: bool,
@@ -387,7 +387,7 @@ impl<'a> Client<'a> {
         // fraction of the runtime. `rank` already pushes a FLAGGED one of either shape to the bottom,
         // and `dub_flagged` (the caller's own read of that same flag) is decisive here regardless of
         // density; `fullest_sibling_cues` catches the one OpenSubtitles' own metadata didn't flag (the
-        // Fauda file this was found from: an English sub for a DUBBED release, with no
+        // Outpost file this was found from: an English sub for a DUBBED release, with no
         // `foreign_parts_only` set, next to a full sibling that proves the episode has more to it).
         //
         // `Suspect`, the same as a cue-less body: one sparse read could be a genuinely quiet stretch
@@ -466,7 +466,7 @@ impl DownloadError {
     /// A stable, short token for the decision log — `message()` is free text for a human, this is
     /// for grep. `Suspect` covers three distinct shapes, named so an incident reads as what actually
     /// failed rather than one undifferentiated `suspect`:
-    /// - `sparse` — real cues, too few for the span (the Fauda shape): probably the wrong release.
+    /// - `sparse` — real cues, too few for the span (the Outpost shape): probably the wrong release.
     /// - `no_cues` — the download parsed to zero cues: an interstitial served as a 200, or a
     ///   genuinely empty upload.
     /// - `expired_link` — the CDN returned a non-2xx on the one-shot download link: almost always an
@@ -607,7 +607,7 @@ pub fn text_score(s: &Subtitle) -> i64 {
     //
     // A DUBBED release is the same shape of problem under a different name: its English sub (made
     // for THAT release) captions only the lines the dub leaves in the original language, which is
-    // the Fauda case this was found from — OpenSubtitles never set `foreign_parts_only` on that file,
+    // the Outpost case this was found from — OpenSubtitles never set `foreign_parts_only` on that file,
     // but its release string said "DUBBED" and that was decisive. Nothing else here reads `release`
     // for content, only for filename overlap, so this is the one place it gets to veto a pick.
     if s.foreign_parts_only || looks_dubbed(&s.release) {
@@ -653,7 +653,7 @@ pub fn rank(subs: &mut [Subtitle], filename: Option<&str>) {
 /// `fit_score`/`text_score`, named rather than scored, for the decision log. No secret ever reaches
 /// this: a `Subtitle` carries none of the install's credentials.
 ///
-/// This is the line that would have shown the Fauda bug at a glance: an English file for a DUBBED
+/// This is the line that would have shown the Outpost bug at a glance: an English file for a DUBBED
 /// release ranked first, with `looks_dubbed` sitting right there in its factors.
 pub fn ranking_factors(s: &Subtitle, filename: Option<&str>) -> Vec<&'static str> {
     let mut factors = Vec::new();
@@ -765,7 +765,7 @@ fn tokens(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The release group tag — the single token after the last '-', in its original case. Rejects a
-/// hyphen that's part of the *title* (e.g. "Spider-Man.2002.1080p.BluRay.x264" → tail
+/// hyphen that's part of the *title* (e.g. "Star-Rider.2002.1080p.BluRay.x264" → tail
 /// "Man.2002.1080p…" has dots → not a group), which would otherwise force a bogus group match
 /// between unrelated encodes.
 fn release_group(s: &str) -> Option<&str> {
@@ -816,13 +816,13 @@ mod tests {
     fn parses_results() {
         let v = json!({"data": [
             {"attributes": {"language": "en", "moviehash_match": false, "download_count": 10,
-                "release": "Fight.Club.1999.1080p.BluRay.x264-AMIABLE", "files": [{"file_id": 1}]}},
+                "release": "Iron.Harbor.1999.1080p.BluRay.x264-GRPA", "files": [{"file_id": 1}]}},
             {"attributes": {"language": "en", "moviehash_match": false, "download_count": 999,
-                "release": "Fight.Club.720p.WEB", "ai_translated": true, "files": [{"file_id": 2}]}},
+                "release": "Iron.Harbor.720p.WEB", "ai_translated": true, "files": [{"file_id": 2}]}},
         ]});
         let subs = parse_search(&v);
         assert_eq!(subs.len(), 2);
-        assert_eq!(subs[0].release, "Fight.Club.1999.1080p.BluRay.x264-AMIABLE");
+        assert_eq!(subs[0].release, "Iron.Harbor.1999.1080p.BluRay.x264-GRPA");
         assert!(!subs[0].foreign_parts_only, "unset must default to false, not an absent-field panic");
     }
 
@@ -830,7 +830,7 @@ mod tests {
     fn parses_foreign_parts_only() {
         let v = json!({"data": [
             {"attributes": {"language": "en", "download_count": 1, "foreign_parts_only": true,
-                "release": "Fauda.S01E01.NF.WEB-DL", "files": [{"file_id": 1}]}},
+                "release": "Outpost.S01E01.NF.WEB-DL", "files": [{"file_id": 1}]}},
         ]});
         let subs = parse_search(&v);
         assert!(subs[0].foreign_parts_only);
@@ -839,9 +839,9 @@ mod tests {
     #[test]
     fn ranks_hash_then_stream_fit_and_demotes_machine() {
         let hashed = sub(1, "en", true, 5, "whatever");
-        let fits = sub(2, "en", false, 5, "Fight.Club.1999.1080p.BluRay.x264-AMIABLE");
-        let popular_junk = sub_ai(3, "en", 99999, "Fight.Club.1999.1080p.BluRay.x264-AMIABLE");
-        let filename = Some("Fight.Club.1999.1080p.BluRay.x264-AMIABLE.mkv");
+        let fits = sub(2, "en", false, 5, "Iron.Harbor.1999.1080p.BluRay.x264-GRPA");
+        let popular_junk = sub_ai(3, "en", 99999, "Iron.Harbor.1999.1080p.BluRay.x264-GRPA");
+        let filename = Some("Iron.Harbor.1999.1080p.BluRay.x264-GRPA.mkv");
         // hash match beats a perfect release match
         assert!(fit_score(&hashed, filename) > fit_score(&fits, filename));
         // a release/group match beats an unrelated sub
@@ -850,21 +850,21 @@ mod tests {
         assert!(fit_score(&popular_junk, filename) < fit_score(&sub(9, "en", false, 0, ""), filename));
     }
 
-    /// The Fauda report: a guest's English subtitles "showed for half the episode". A
+    /// The Outpost report: a guest's English subtitles "showed for half the episode". A
     /// foreign-parts-only track only has cues over the OTHER language's dialogue (e.g. the Arabic in
     /// an otherwise-Hebrew show), so a full dialogue track must win whatever the foreign-parts track's
     /// hash match, downloads, or trust — mirroring the Apple TV's forced-track demotion (den
     /// `subtitleRank`, commit cc933c0f) for the equivalent muxed-track flag.
     #[test]
     fn a_foreign_parts_only_track_never_beats_a_full_one() {
-        let mut foreign_parts = sub(1, "en", true, 50000, "Fauda.S01E01.NF.WEB-DL.DUAL-SMURF");
+        let mut foreign_parts = sub(1, "en", true, 50000, "Outpost.S01E01.NF.WEB-DL.DUAL-GRPS");
         foreign_parts.foreign_parts_only = true;
         foreign_parts.from_trusted = true;
         foreign_parts.ratings = 9.0;
         // No hash match, no trust, no downloads, no release fit at all — the worst a full track can
         // look — and it must still outrank the foreign-parts one on every signal.
         let plain_full = sub(2, "en", false, 0, "");
-        let filename = Some("Fauda.S01E01.NF.WEB-DL.DUAL.DDP2.0.H.264-SMURF.mkv");
+        let filename = Some("Outpost.S01E01.NF.WEB-DL.DUAL.DDP2.0.H.264-GRPS.mkv");
         assert!(
             fit_score(&plain_full, filename) > fit_score(&foreign_parts, filename),
             "a foreign-parts-only hash match outranked a plain full track"
@@ -902,29 +902,29 @@ mod tests {
     #[test]
     fn release_group_ignores_hyphens_in_titles() {
         // A hyphen in the title must NOT be read as a release group.
-        assert_eq!(release_group("Spider-Man.2002.1080p.BluRay.x264.mkv"), None);
-        assert_eq!(release_group("Spider-Man.2002.480p.DVDRip"), None);
+        assert_eq!(release_group("Star-Rider.2002.1080p.BluRay.x264.mkv"), None);
+        assert_eq!(release_group("Star-Rider.2002.480p.DVDRip"), None);
         // A real trailing group tag still resolves (with or without extension).
-        assert_eq!(release_group("Fight.Club.1999.1080p.BluRay.x264-AMIABLE"), Some("AMIABLE"));
-        assert_eq!(release_group("Fight.Club.1999.1080p.BluRay.x264-AMIABLE.mkv"), Some("AMIABLE"));
+        assert_eq!(release_group("Iron.Harbor.1999.1080p.BluRay.x264-GRPA"), Some("GRPA"));
+        assert_eq!(release_group("Iron.Harbor.1999.1080p.BluRay.x264-GRPA.mkv"), Some("GRPA"));
     }
 
     #[test]
     fn spiderman_no_false_group_match() {
         // The correct 1080p encode must outrank a wrong 480p one that shares the bogus "man" token.
-        let filename = Some("Spider-Man.2002.1080p.BluRay.x264-AMIABLE.mkv");
-        let correct = sub(1, "en", false, 5, "Spider-Man.2002.1080p.BluRay.x264-AMIABLE");
-        let wrong = sub(2, "en", false, 5, "Spider-Man.2002.480p.DVDRip");
+        let filename = Some("Star-Rider.2002.1080p.BluRay.x264-GRPA.mkv");
+        let correct = sub(1, "en", false, 5, "Star-Rider.2002.1080p.BluRay.x264-GRPA");
+        let wrong = sub(2, "en", false, 5, "Star-Rider.2002.480p.DVDRip");
         assert!(fit_score(&correct, filename) > fit_score(&wrong, filename));
     }
 
     /// The exact case the decision log exists for: a DUBBED release's English file, named in the
     /// factors it is ranked on rather than buried in a score.
     #[test]
-    fn ranking_factors_names_the_fauda_shape() {
-        let mut dubbed = sub(1, "en", true, 5, "Fauda.S01E01.DUBBED.WEB-DL");
+    fn ranking_factors_names_the_outpost_shape() {
+        let mut dubbed = sub(1, "en", true, 5, "Outpost.S01E01.DUBBED.WEB-DL");
         dubbed.foreign_parts_only = false;
-        let filename = Some("Fauda.S01E01.DUBBED.WEB-DL.mkv");
+        let filename = Some("Outpost.S01E01.DUBBED.WEB-DL.mkv");
         let factors = ranking_factors(&dubbed, filename);
         assert!(factors.contains(&"hash_match"), "{factors:?}");
         assert!(factors.contains(&"release_match"), "{factors:?}");
@@ -940,7 +940,7 @@ mod tests {
     fn hearing_impaired_is_parsed_and_named_as_a_factor() {
         let v = json!({"data": [
             {"attributes": {"language": "en", "download_count": 1, "hearing_impaired": true,
-                "release": "Fight.Club.1999.1080p", "files": [{"file_id": 1}]}},
+                "release": "Iron.Harbor.1999.1080p", "files": [{"file_id": 1}]}},
         ]});
         let subs = parse_search(&v);
         assert!(subs[0].hearing_impaired);
@@ -1413,7 +1413,7 @@ mod download_tests {
         out
     }
 
-    /// The Fauda shape downloaded: a DUBBED-release English sub with real, correctly-timed cues —
+    /// The Outpost shape downloaded: a DUBBED-release English sub with real, correctly-timed cues —
     /// `has_a_cue` and `has_a_cue`'s full cousin both pass it — but far too sparse for its own span
     /// (200 cues over ~40 minutes, ≈5/minute) NEXT TO a full sibling (the shape `rank` normally
     /// fetches first, demoting the dub release below it). `download` must refuse it so den-remux's
@@ -1434,7 +1434,7 @@ mod download_tests {
         assert!(msg.contains("sparse"), "{msg}");
     }
 
-    /// With no sibling at all, the same Fauda shape clears the much looser lone floor — the relative
+    /// With no sibling at all, the same Outpost shape clears the much looser lone floor — the relative
     /// check (above) and the `dub_flagged` flag (below) are what actually catch it in practice.
     #[tokio::test]
     async fn a_sparse_but_cued_body_alone_downloads_clean() {
@@ -1443,7 +1443,7 @@ mod download_tests {
     }
 
     /// OpenSubtitles doesn't always flag a DUBBED release's English sub as `foreign_parts_only` (the
-    /// Fauda file this whole check was found from didn't) — but when the caller's own release-string
+    /// Outpost file this whole check was found from didn't) — but when the caller's own release-string
     /// read (`looks_dubbed`) or the API's flag says so, that is decisive on its own, regardless of
     /// density or of any sibling.
     #[tokio::test]

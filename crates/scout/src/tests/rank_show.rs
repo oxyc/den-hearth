@@ -15,7 +15,7 @@ fn rank_streams_a_spin_off_or_another_episode_sinks_below_the_show() {
     let streams = [
         rs("Creature.Horizons.The.Series.S01E01.The.Pendant.That.Starts.It.All.Part.One.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG.mkv", cached),
         rs("Creature.Master.Journeys.The.Series.S01E01.to.Train.or.Not.to.Train!.1080p.NF.WEB-DL.DDP2.0.x264-NanDesuKa.mkv", cached),
-        rs("www.site.org - Creature S00E82 Distant Blue Sky 1080p AMZN WEB-DL DDP2 0 H 264-Kitsune", cached),
+        rs("www.site.org - Creature S00E82 Distant Blue Sky 1080p AMZN WEB-DL DDP2 0 H 264-GRPK", cached),
         rs("Créature Horizons - 01 (1920x1080 - Cartoon Network CA).mkv", cached),
         rs("Créature (1997) - S01E01 - Créature - I Choose You! (1080p BluRay x265 ImE).mkv", |_| {}),
         rs("Creature - Temporada 1 - 001.mp4", |_| {}),
@@ -237,16 +237,16 @@ fn rank_streams_with_no_known_original_language_judges_no_tag() {
 #[test]
 fn rank_streams_an_italian_titles_own_ita_release_is_not_a_dub() {
     let streams = [
-        rs("La.Grande.Bellezza.2013.ITA.1080p.BluRay.x264.mkv", |_| {}),
-        rs("La.Grande.Bellezza.2013.FRENCH.1080p.BluRay.x264.mkv", |_| {}),
-        rs("La.Grande.Bellezza.2013.ITA.ENG.720p.BluRay.x264.mkv", |_| {}),
-        rs("La.Grande.Bellezza.2013.MULTi.720p.WEB.x264.mkv", |_| {}),
+        rs("La.Grande.Notte.2013.ITA.1080p.BluRay.x264.mkv", |_| {}),
+        rs("La.Grande.Notte.2013.FRENCH.1080p.BluRay.x264.mkv", |_| {}),
+        rs("La.Grande.Notte.2013.ITA.ENG.720p.BluRay.x264.mkv", |_| {}),
+        rs("La.Grande.Notte.2013.MULTi.720p.WEB.x264.mkv", |_| {}),
     ];
     let got = titles(&rank_streams(
         &streams,
         RankFilters {
             result_cap: 10,
-            expected_title_tokens: title_tokens("La grande bellezza"),
+            expected_title_tokens: title_tokens("La grande notte"),
             languages: ["it".to_owned()].into(),
             ..Default::default()
         },

@@ -626,7 +626,7 @@ pub async fn create(
     // den-subtitles' own list for the title, fetched now — before any rendition is promised — so `plan()`
     // offers a `den: true` language only when den-subtitles can actually serve it, never one it merely
     // "may have" (den-remux's phantom-English report: a Swedish/English viewer against a Polish-only
-    // Fauda S1E3 release saw "English" in the menu and loaded an empty track). The fetch costs no
+    // Outpost S1E3 release saw "English" in the menu and loaded an empty track). The fetch costs no
     // OpenSubtitles quota — it's the same free list `list_subtitles` would fetch anyway once a rendition
     // is actually opened. A failed or timed-out fetch is read the same as an empty list: the safe default
     // is to drop a den-only rendition, not promise one on a guess.

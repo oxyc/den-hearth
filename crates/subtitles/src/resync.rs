@@ -16,7 +16,7 @@
 //!     redirect anywhere. With `SCOUT_ORIGINS`
 //!     unset, Tier 2 is off. A "public addresses only" fallback was the obvious alternative and is
 //!     not safe: an attacker's public server can answer with an HLS playlist, and ffmpeg opens every
-//!     segment URL in it itself — `http://192.168.x.y/…` included — without this process ever
+//!     segment URL in it itself — `http://192.0.2.y/…` included — without this process ever
 //!     seeing the request.
 //!
 //!   * **ffmpeg never touches the network.** alass hands its input straight to `ffprobe` and
@@ -77,7 +77,7 @@ impl std::fmt::Display for Origin {
     }
 }
 
-/// `SCOUT_ORIGINS`: comma-separated origins such as `http://192.168.1.20:8080`. An entry that is not
+/// `SCOUT_ORIGINS`: comma-separated origins such as `http://192.0.2.20:8080`. An entry that is not
 /// a bare http(s) origin — a path, a query, credentials — is ignored with a warning rather than
 /// widened into one that would match more than the operator wrote.
 pub fn parse_origins(raw: &str) -> Vec<Origin> {
@@ -102,7 +102,7 @@ fn parse_origin(s: &str) -> Option<Origin> {
 }
 
 /// `SCOUT_ALIASES`: comma-separated `<public origin>=<LAN origin>` pairs, such as
-/// `https://play.example=http://192.168.1.20:8080`. A resync target on a public name is fetched at
+/// `https://play.example=http://192.0.2.20:8080`. A resync target on a public name is fetched at
 /// its LAN address instead: scout is on this box, and two services on one box must not need the WAN,
 /// Cloudflare and the tunnel to reach each other. Both sides still have to be in
 /// `SCOUT_ORIGINS` — the public one for `vet`, the LAN one for the hop it becomes.
@@ -443,10 +443,10 @@ mod tests {
 
     #[test]
     fn origins_are_normalized_and_bad_entries_dropped() {
-        let got = origins(" http://192.168.1.20:8080 , HTTPS://Scout.Example.com/, http://h:80,  ");
+        let got = origins(" http://192.0.2.20:8080 , HTTPS://Scout.Example.com/, http://h:80,  ");
         assert_eq!(
             got.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["http://192.168.1.20:8080", "https://scout.example.com:443", "http://h:80"]
+            ["http://192.0.2.20:8080", "https://scout.example.com:443", "http://h:80"]
         );
         // Anything that would match more, or other, than a bare origin is ignored.
         for bad in ["http://h/sub", "http://h/?q=1", "http://u@h", "ftp://h", "h:8080", "not a url"] {
@@ -456,14 +456,14 @@ mod tests {
 
     #[test]
     fn only_scout_play_urls_at_a_listed_origin_pass() {
-        let list = origins("http://192.168.1.20:8080,https://scout.example.com");
+        let list = origins("http://192.0.2.20:8080,https://scout.example.com");
         let ok = [
-            "http://192.168.1.20:8080/eyJjZmci/play/abc123",
+            "http://192.0.2.20:8080/eyJjZmci/play/abc123",
             "https://scout.example.com/cfg/play/tok",
             "https://scout.example.com:443/cfg/play/tok", // the default port, written out
             "https://SCOUT.example.com/cfg/play/tok",     // hosts compare case-insensitively
             // The ticket form: one base64url segment under /p/.
-            "http://192.168.1.20:8080/p/AbC-_09xyz",
+            "http://192.0.2.20:8080/p/AbC-_09xyz",
             "https://scout.example.com/p/tkt",
             // Both forms under hearth's Scout mount and the Den addon's.
             "https://scout.example.com/scout/p/tkt",
@@ -476,18 +476,18 @@ mod tests {
         }
         let refused = [
             // Wrong route shape at a listed origin.
-            "http://192.168.1.20:8080/cfg/stream/movie/tt1.json",
-            "http://192.168.1.20:8080/cfg/play/",
-            "http://192.168.1.20:8080//play/tok",
-            "http://192.168.1.20:8080/cfg/play/tok/extra",
-            "http://192.168.1.20:8080/play/tok",
-            "http://192.168.1.20:8080/health",
-            "http://192.168.1.20:8080/cfg/play/tok?probe=1",
-            "http://192.168.1.20:8080/cfg/play/tok#x",
+            "http://192.0.2.20:8080/cfg/stream/movie/tt1.json",
+            "http://192.0.2.20:8080/cfg/play/",
+            "http://192.0.2.20:8080//play/tok",
+            "http://192.0.2.20:8080/cfg/play/tok/extra",
+            "http://192.0.2.20:8080/play/tok",
+            "http://192.0.2.20:8080/health",
+            "http://192.0.2.20:8080/cfg/play/tok?probe=1",
+            "http://192.0.2.20:8080/cfg/play/tok#x",
             // The right shape anywhere else: another port, scheme, host, or any private address.
-            "http://192.168.1.20:8081/cfg/play/tok",
-            "https://192.168.1.20:8080/cfg/play/tok",
-            "http://192.168.1.21:8080/cfg/play/tok",
+            "http://192.0.2.20:8081/cfg/play/tok",
+            "https://192.0.2.20:8080/cfg/play/tok",
+            "http://192.0.2.21:8080/cfg/play/tok",
             "http://10.0.0.1/cfg/play/tok",
             "http://den-embed:8080/cfg/play/tok",
             "http://127.0.0.1:8080/cfg/play/tok",
@@ -495,51 +495,51 @@ mod tests {
             "http://169.254.169.254/cfg/play/tok",
             "http://[::1]:8080/cfg/play/tok",
             "http://[fd00::1]:8080/cfg/play/tok",
-            "http://[::ffff:192.168.1.20]:8080/cfg/play/tok",
+            "http://[::ffff:192.0.2.20]:8080/cfg/play/tok",
             // A name that merely starts with, or embeds, a listed address.
-            "http://192.168.1.20.attacker.tld:8080/cfg/play/tok",
+            "http://192.0.2.20.attacker.tld:8080/cfg/play/tok",
             "http://10.0.0.1.attacker.tld/cfg/play/tok",
             // Credentials: the real host is after the `@`, and credentials are refused outright.
-            "http://192.168.1.20:8080@evil.tld/cfg/play/tok",
-            "http://user@192.168.1.20:8080/cfg/play/tok",
+            "http://192.0.2.20:8080@evil.tld/cfg/play/tok",
+            "http://user@192.0.2.20:8080/cfg/play/tok",
             // Not http(s), or not a URL.
             "file:///etc/passwd",
-            "ftp://192.168.1.20:8080/cfg/play/tok",
+            "ftp://192.0.2.20:8080/cfg/play/tok",
             "",
             // The ticket form in any shape but exactly /p/<one base64url segment>.
-            "http://192.168.1.20:8080/p",
-            "http://192.168.1.20:8080/p/",
-            "http://192.168.1.20:8080/p/tkt/extra",
-            "http://192.168.1.20:8080/p/tkt?probe=1",
-            "http://192.168.1.20:8080/p/tkt#x",
-            "http://192.168.1.20:8080/p/tk%2Ft", // percent-encoded
-            "http://192.168.1.20:8080/p/tkt=",   // padded
-            "http://192.168.1.20:8080/p/tk.t",
-            "http://192.168.1.20:8080/p/tk+t",
-            "http://192.168.1.20:8080/P/tkt",
-            "http://192.168.1.20:8080/pp/tkt",
-            "http://192.168.1.20:8080/cfg/p/tkt",
-            "http://192.168.1.20:8080//p/tkt",
+            "http://192.0.2.20:8080/p",
+            "http://192.0.2.20:8080/p/",
+            "http://192.0.2.20:8080/p/tkt/extra",
+            "http://192.0.2.20:8080/p/tkt?probe=1",
+            "http://192.0.2.20:8080/p/tkt#x",
+            "http://192.0.2.20:8080/p/tk%2Ft", // percent-encoded
+            "http://192.0.2.20:8080/p/tkt=",   // padded
+            "http://192.0.2.20:8080/p/tk.t",
+            "http://192.0.2.20:8080/p/tk+t",
+            "http://192.0.2.20:8080/P/tkt",
+            "http://192.0.2.20:8080/pp/tkt",
+            "http://192.0.2.20:8080/cfg/p/tkt",
+            "http://192.0.2.20:8080//p/tkt",
             // The ticket form anywhere else, or with credentials.
-            "http://192.168.1.20:8081/p/tkt",
+            "http://192.0.2.20:8081/p/tkt",
             "http://10.0.0.1/p/tkt",
             "http://127.0.0.1:8080/p/tkt",
-            "http://user@192.168.1.20:8080/p/tkt",
-            "http://192.168.1.20:8080@evil.tld/p/tkt",
+            "http://user@192.0.2.20:8080/p/tkt",
+            "http://192.0.2.20:8080@evil.tld/p/tkt",
             // A mount is one segment, only these two, only first, and vetted at a listed origin like the rest.
-            "http://192.168.1.20:8080/den/den/p/tkt",
-            "http://192.168.1.20:8080/scout/den/p/tkt",
-            "http://192.168.1.20:8080/reel/p/tkt",
-            "http://192.168.1.20:8080/Den/p/tkt",
-            "http://192.168.1.20:8080/den/p",
-            "http://192.168.1.20:8080/den/p/tkt/extra",
-            "http://192.168.1.20:8080/den/p/tk.t",
-            "http://192.168.1.20:8080/den",
-            "http://192.168.1.20:8080/den/play/tok",
+            "http://192.0.2.20:8080/den/den/p/tkt",
+            "http://192.0.2.20:8080/scout/den/p/tkt",
+            "http://192.0.2.20:8080/reel/p/tkt",
+            "http://192.0.2.20:8080/Den/p/tkt",
+            "http://192.0.2.20:8080/den/p",
+            "http://192.0.2.20:8080/den/p/tkt/extra",
+            "http://192.0.2.20:8080/den/p/tk.t",
+            "http://192.0.2.20:8080/den",
+            "http://192.0.2.20:8080/den/play/tok",
             "http://10.0.0.1/den/p/tkt",
             "http://127.0.0.1:8080/scout/p/tkt",
-            "http://192.168.1.20:8080@evil.tld/den/p/tkt",
-            "http://192.168.1.20:8081/scout/cfg/play/tok",
+            "http://192.0.2.20:8080@evil.tld/den/p/tkt",
+            "http://192.0.2.20:8081/scout/cfg/play/tok",
         ];
         for u in refused {
             assert!(vet(u, &list).is_none(), "accepted {u}");
@@ -548,17 +548,17 @@ mod tests {
 
     #[test]
     fn a_ticket_is_bounded() {
-        let list = origins("http://192.168.1.20:8080");
-        let ticket = |n: usize| format!("http://192.168.1.20:8080/p/{}", "A".repeat(n));
+        let list = origins("http://192.0.2.20:8080");
+        let ticket = |n: usize| format!("http://192.0.2.20:8080/p/{}", "A".repeat(n));
         assert!(vet(&ticket(MAX_TICKET_LEN), &list).is_some());
         assert!(vet(&ticket(MAX_TICKET_LEN + 1), &list).is_none());
     }
 
     #[test]
     fn with_no_origin_listed_nothing_passes() {
-        assert!(vet("http://192.168.1.20:8080/cfg/play/tok", &[]).is_none());
+        assert!(vet("http://192.0.2.20:8080/cfg/play/tok", &[]).is_none());
         assert!(vet("https://scout.example.com/cfg/play/tok", &[]).is_none());
-        assert!(vet("http://192.168.1.20:8080/p/tkt", &[]).is_none());
+        assert!(vet("http://192.0.2.20:8080/p/tkt", &[]).is_none());
     }
 
     #[test]
@@ -571,7 +571,7 @@ mod tests {
             "127.0.0.1",
             "10.0.0.1",
             "172.16.3.4",
-            "192.168.1.20",
+            "192.168.1.20", // RFC 1918
             "100.64.0.1",      // CGNAT / tailnet
             "100.127.255.255", // CGNAT's last address
             "169.254.169.254", // cloud metadata

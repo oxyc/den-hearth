@@ -212,8 +212,8 @@ fn hydrate_pack_only_sizes_never_opened_pack_loses_its_size_as_an_episodes() {
     const PACK_HINT: i64 = 68 << 30;
     let sid = sid_series(1, 3);
     let mut streams = [RawStream {
-        locator: crate::locator::SourceLocator::torrent("fauda-s1e3".into(), None),
-        title: "Fauda.S01.COMPLETE.1080p.NF.WEB-DL".into(),
+        locator: crate::locator::SourceLocator::torrent("outpost-s1e3".into(), None),
+        title: "Outpost.S01.COMPLETE.1080p.NF.WEB-DL".into(),
         size_bytes: Some(PACK_HINT),
         ..Default::default()
     }];
@@ -239,8 +239,8 @@ fn hydrate_pack_only_sizes_never_opened_pack_loses_its_size_as_an_episodes() {
 fn hydrate_pack_only_sizes_a_plain_episode_file_is_left_alone() {
     let sid = sid_series(1, 3);
     let mut streams = [RawStream {
-        locator: crate::locator::SourceLocator::torrent("fauda-s1e3-plain".into(), None),
-        title: "Fauda.S01E03.WEB-DL.1080p.mkv".into(),
+        locator: crate::locator::SourceLocator::torrent("outpost-s1e3-plain".into(), None),
+        title: "Outpost.S01E03.WEB-DL.1080p.mkv".into(),
         size_bytes: Some(1_136_580_921),
         ..Default::default()
     }];
@@ -283,7 +283,7 @@ fn hydrate_pack_only_sizes_movie_is_skipped() {
 // The three size passes in the order the list build runs them, over a season-named release whose indexer gave
 // no size (or one within 1.3x of the measured file): a size a probe or a store's file list measured is the
 // episode's own, so it stays `sizeBytes` and no `packSizeBytes` is invented from it.
-const SEASON_TITLE: &str = "Fauda.S01.COMPLETE.1080p.NF.WEB-DL";
+const SEASON_TITLE: &str = "Outpost.S01.COMPLETE.1080p.NF.WEB-DL";
 const EPISODE_SIZE: i64 = 1_136_580_921;
 
 async fn run_size_passes(
@@ -349,7 +349,7 @@ async fn hydrate_pack_only_sizes_keeps_a_store_file_list_size() {
     let sid = sid_series(1, 3);
     cache.put(
         &resolve_key("t", H),
-        &format!(r#"{{"torrentId":9,"files":[{{"Index":0,"Name":"Fauda.S01E03.WEB-DL.1080p.mkv","SizeBytes":{EPISODE_SIZE}}}]}}"#),
+        &format!(r#"{{"torrentId":9,"files":[{{"Index":0,"Name":"Outpost.S01E03.WEB-DL.1080p.mkv","SizeBytes":{EPISODE_SIZE}}}]}}"#),
         RESOLVE_CACHE_TTL,
     );
     let got = run_size_passes(cache, &sid, vec![season_named(None)]).await;
@@ -489,7 +489,7 @@ async fn probe_top_cache_hit_skips_resolve() {
     assert!(matches!(p, Some(p) if p.audio.len() == 1 && p.audio[0] == "it"), "cache hit not applied: {p:?}");
 }
 
-// Fauda S1E3: the indexer's title gave the season pack's 68 GB, and a probe of the resolved link read
+// Outpost S1E3: the indexer's title gave the season pack's 68 GB, and a probe of the resolved link read
 // the episode's own 1.1 GB. Hydrating that cached probe fact must correct SizeBytes to the episode and
 // keep the pack's number only as context.
 #[tokio::test]
@@ -498,7 +498,7 @@ async fn hydrate_probe_facts_season_pack_size_corrects_to_the_episode() {
     const EPISODE_SIZE: i64 = 1_136_580_921; // what den-remux actually served
     let sid = sid_series(1, 3);
     let s = RawStream {
-        locator: crate::locator::SourceLocator::torrent("fauda-s1e3".into(), None),
+        locator: crate::locator::SourceLocator::torrent("outpost-s1e3".into(), None),
         size_bytes: Some(PACK_HINT),
         ..Default::default()
     };
@@ -523,7 +523,7 @@ async fn hydrate_probe_facts_season_pack_size_corrects_to_the_episode() {
     );
 }
 
-// Fauda S1E3, again: the Fauda install never got a corrected size because its TorBox mylist kept
+// Outpost S1E3, again: the Outpost install never got a corrected size because its TorBox mylist kept
 // refusing the probe's own resolve. TorBox's resolve entry, cached from an EARLIER attempt, names the
 // episode's own bytes in its file listing, so hydrating known sizes must correct SizeBytes from it without
 // needing a fresh resolve to succeed at all.
@@ -534,7 +534,7 @@ async fn hydrate_known_sizes_corrects_from_a_stores_file_list_with_no_probe() {
     let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(1 << 20));
     cache.put(
         &resolve_key("t", H),
-        &format!(r#"{{"torrentId":9,"files":[{{"Index":0,"Name":"Fauda.S01E03.WEB-DL.1080p.mkv","SizeBytes":{EPISODE_SIZE}}}]}}"#),
+        &format!(r#"{{"torrentId":9,"files":[{{"Index":0,"Name":"Outpost.S01E03.WEB-DL.1080p.mkv","SizeBytes":{EPISODE_SIZE}}}]}}"#),
         RESOLVE_CACHE_TTL,
     );
     let sid = sid_series(1, 3);
@@ -734,7 +734,7 @@ async fn probe_top_cached_probes_behind_the_response() {
     .await;
 }
 
-// Fauda S1E3: a resolve that fails behind the response left no trace anywhere. This is the line that says so.
+// Outpost S1E3: a resolve that fails behind the response left no trace anywhere. This is the line that says so.
 #[tokio::test]
 async fn probe_behind_logs_a_failed_resolve() {
     let out = LogCapture::start();
@@ -914,7 +914,7 @@ mod size_recovery {
     };
 
     const GIB: i64 = 1 << 30;
-    /// What "💾 68 GB" on Fauda S1E3's listing parsed to: the season, not the episode.
+    /// What "💾 68 GB" on Outpost S1E3's listing parsed to: the season, not the episode.
     const PACK_HINT: i64 = 68 * GIB;
     /// What den-remux actually streamed for it.
     const EPISODE: i64 = 1_136_580_921;
@@ -938,19 +938,19 @@ mod size_recovery {
         }
     }
 
-    /// What the indexer answers for Fauda S1E3, whatever it is asked.
+    /// What the indexer answers for Outpost S1E3, whatever it is asked.
     fn listing() -> Vec<RawStream> {
         vec![
             // The release the budget dropped for good: an exact-episode title carrying the season's total.
-            release(PACKED, "Fauda.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
+            release(PACKED, "Outpost.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
             // Genuinely bigger than the budget, as its own file.
-            release(TOO_BIG, "Fauda.S01E03.2160p.WEB-DL.x265", Some(30 * GIB)),
-            release(SMALL, "Fauda.S01E03.720p.WEB.x264", Some(2 * GIB)),
+            release(TOO_BIG, "Outpost.S01E03.2160p.WEB-DL.x265", Some(30 * GIB)),
+            release(SMALL, "Outpost.S01E03.720p.WEB.x264", Some(2 * GIB)),
             // Titles that name a pack: their number was never the episode's (hydrate_pack_only_sizes).
-            release(SEASON, "Fauda.S01.1080p.WEB-DL.x264", Some(PACK_HINT)),
-            release(RANGE, "Fauda.S01E01-E06.1080p.WEB-DL.x264", Some(40 * GIB)),
+            release(SEASON, "Outpost.S01.1080p.WEB-DL.x264", Some(PACK_HINT)),
+            release(RANGE, "Outpost.S01E01-E06.1080p.WEB-DL.x264", Some(40 * GIB)),
             // Over the budget, but no store holds it: probing it would be an add.
-            release(UNHELD, "Fauda.S01E03.1080p.BluRay.x264", Some(50 * GIB)),
+            release(UNHELD, "Outpost.S01E03.1080p.BluRay.x264", Some(50 * GIB)),
         ]
     }
 
@@ -1132,9 +1132,9 @@ mod size_recovery {
     }
 
     const EPISODE_TITLES: [&str; 3] =
-        ["Fauda.S01E03.720p.WEB.x264", "Fauda.S01.1080p.WEB-DL.x264", "Fauda.S01E01-E06.1080p.WEB-DL.x264"];
+        ["Outpost.S01E03.720p.WEB.x264", "Outpost.S01.1080p.WEB-DL.x264", "Outpost.S01E01-E06.1080p.WEB-DL.x264"];
 
-    // The Fauda S1E3 shape with a 20 GB budget. The cold list leaves the pack-sized exact-episode release out — its
+    // The Outpost S1E3 shape with a 20 GB budget. The cold list leaves the pack-sized exact-episode release out — its
     // only size is an unconfirmed number over the budget — and probes it behind the reply with the frontier, without
     // an add. Its file is 1.1 GB, so the cached list is marked stale; the viewer after that is served it once while
     // it refreshes, and from then on the list carries the release with its own size and the pack's as context. The
@@ -1154,7 +1154,7 @@ mod size_recovery {
 
         let cold = get(&h, &list, &[]).await;
         assert_eq!(titles(&cold), sorted(&EPISODE_TITLES), "the cold list");
-        let season = &listed(&cold)["Fauda.S01.1080p.WEB-DL.x264"];
+        let season = &listed(&cold)["Outpost.S01.1080p.WEB-DL.x264"];
         assert!(
             season["sizeBytes"].is_null() && season["packSizeBytes"] == PACK_HINT,
             "a season-named pack keeps its total as the pack's, never as the episode's: {season}"
@@ -1172,11 +1172,11 @@ mod size_recovery {
         );
         assert_eq!(titles(&marked), sorted(&EPISODE_TITLES), "a stale list is served as it was built");
 
-        let rebuilt = until_listed(&h, &list, "Fauda.S01E03.1080p.WEB-DL.x264").await;
+        let rebuilt = until_listed(&h, &list, "Outpost.S01E03.1080p.WEB-DL.x264").await;
         let mut want = EPISODE_TITLES.to_vec();
-        want.push("Fauda.S01E03.1080p.WEB-DL.x264");
+        want.push("Outpost.S01E03.1080p.WEB-DL.x264");
         assert_eq!(titles(&rebuilt), sorted(&want), "the 30 GB and unheld releases stay out");
-        let packed = &listed(&rebuilt)["Fauda.S01E03.1080p.WEB-DL.x264"];
+        let packed = &listed(&rebuilt)["Outpost.S01E03.1080p.WEB-DL.x264"];
         assert!(
             packed["sizeBytes"] == EPISODE && packed["packSizeBytes"] == PACK_HINT,
             "want the episode's own size and the pack's as context: {packed}"
@@ -1244,7 +1244,7 @@ mod size_recovery {
                 hdr(&marked, "server-timing").starts_with("cache;desc=stale"),
                 "{list} was not marked stale"
             );
-            until_listed(&h, list, "Fauda.S01E03.1080p.WEB-DL.x264").await;
+            until_listed(&h, list, "Outpost.S01E03.1080p.WEB-DL.x264").await;
         }
         let other = get(&h, &movie, &[]).await;
         assert!(
@@ -1255,7 +1255,7 @@ mod size_recovery {
 
         let strict = get(&h, &path(&strict, "series", EPISODE_PATH), &[]).await;
         assert!(
-            !listed(&strict).contains_key("Fauda.S01E03.1080p.WEB-DL.x264"),
+            !listed(&strict).contains_key("Outpost.S01E03.1080p.WEB-DL.x264"),
             "a 1.1 GB file is over a 1 GB budget: {:?}",
             titles(&strict)
         );
@@ -1269,9 +1269,9 @@ mod size_recovery {
     async fn a_probe_without_a_size_leaves_the_list_alone() {
         fn seeds() -> Vec<RawStream> {
             vec![
-                release(PACKED, "Fauda.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
-                release(TOO_BIG, "Fauda.S01E03.2160p.WEB-DL.x265", Some(PACK_HINT)),
-                release(SMALL, "Fauda.S01E03.720p.WEB.x264", Some(2 * GIB)),
+                release(PACKED, "Outpost.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
+                release(TOO_BIG, "Outpost.S01E03.2160p.WEB-DL.x265", Some(PACK_HINT)),
+                release(SMALL, "Outpost.S01E03.720p.WEB.x264", Some(2 * GIB)),
             ]
         }
         let account = Account::new(&[PACKED, TOO_BIG, SMALL]);
@@ -1280,7 +1280,7 @@ mod size_recovery {
         let (h, runtime) = handler(&account, files, seeds);
         let list = path(&config(20, 20), "series", EPISODE_PATH);
 
-        assert_eq!(titles(&get(&h, &list, &[]).await), sorted(&["Fauda.S01E03.720p.WEB.x264"]));
+        assert_eq!(titles(&get(&h, &list, &[]).await), sorted(&["Outpost.S01E03.720p.WEB.x264"]));
         settled(&runtime, 2).await;
         assert_eq!((count(&runtime, "failed"), count(&runtime, "unknown")), (1, 1));
 
@@ -1290,10 +1290,10 @@ mod size_recovery {
             "a list was marked stale for a size nobody read: {}",
             hdr(&after, "server-timing")
         );
-        assert_eq!(titles(&after), sorted(&["Fauda.S01E03.720p.WEB.x264"]));
+        assert_eq!(titles(&after), sorted(&["Outpost.S01E03.720p.WEB.x264"]));
 
         let rebuilt = get(&h, &format!("{list}?fresh=1"), &[]).await;
-        assert_eq!(titles(&rebuilt), sorted(&["Fauda.S01E03.720p.WEB.x264"]));
+        assert_eq!(titles(&rebuilt), sorted(&["Outpost.S01E03.720p.WEB.x264"]));
         assert_eq!(count(&runtime, "queued"), 3, "want only the failed probe asked again");
     }
 
@@ -1320,9 +1320,9 @@ mod size_recovery {
     async fn an_unreadable_head_with_a_stated_total_settles_size_recovery() {
         fn seeds() -> Vec<RawStream> {
             vec![
-                release(PACKED, "Fauda.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
-                release(TOO_BIG, "Fauda.S01E03.2160p.WEB-DL.x265", Some(PACK_HINT)),
-                release(SMALL, "Fauda.S01E03.720p.WEB.x264", Some(2 * GIB)),
+                release(PACKED, "Outpost.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
+                release(TOO_BIG, "Outpost.S01E03.2160p.WEB-DL.x265", Some(PACK_HINT)),
+                release(SMALL, "Outpost.S01E03.720p.WEB.x264", Some(2 * GIB)),
             ]
         }
         let account = Account::new(&[PACKED, TOO_BIG, SMALL]);
@@ -1334,18 +1334,18 @@ mod size_recovery {
         let (h, runtime) = handler(&account, files, seeds);
         let list = path(&config(20, 20), "series", EPISODE_PATH);
 
-        assert_eq!(titles(&get(&h, &list, &[]).await), sorted(&["Fauda.S01E03.720p.WEB.x264"]));
+        assert_eq!(titles(&get(&h, &list, &[]).await), sorted(&["Outpost.S01E03.720p.WEB.x264"]));
         assert_eq!(count(&runtime, "queued"), 2);
         settled(&runtime, 2).await;
         assert_eq!((count(&runtime, "fits"), count(&runtime, "oversized")), (1, 1));
 
-        let rebuilt = until_listed(&h, &list, "Fauda.S01E03.1080p.WEB-DL.x264").await;
+        let rebuilt = until_listed(&h, &list, "Outpost.S01E03.1080p.WEB-DL.x264").await;
         assert_eq!(
             titles(&rebuilt),
-            sorted(&["Fauda.S01E03.1080p.WEB-DL.x264", "Fauda.S01E03.720p.WEB.x264"]),
+            sorted(&["Outpost.S01E03.1080p.WEB-DL.x264", "Outpost.S01E03.720p.WEB.x264"]),
             "the 30 GB file stays out"
         );
-        let packed = &listed(&rebuilt)["Fauda.S01E03.1080p.WEB-DL.x264"];
+        let packed = &listed(&rebuilt)["Outpost.S01E03.1080p.WEB-DL.x264"];
         assert!(
             packed["sizeBytes"] == EPISODE && packed["packSizeBytes"] == PACK_HINT,
             "want the episode's own size and the pack's as context: {packed}"
@@ -1356,7 +1356,7 @@ mod size_recovery {
 
         // The rebuilt list put the file in the frontier, and a fresh build lists it again: neither probes it.
         let fresh = get(&h, &format!("{list}?fresh=1"), &[]).await;
-        assert!(listed(&fresh).contains_key("Fauda.S01E03.1080p.WEB-DL.x264"));
+        assert!(listed(&fresh).contains_key("Outpost.S01E03.1080p.WEB-DL.x264"));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
             (account.resolved(PACKED), account.resolved(TOO_BIG)),
@@ -1375,8 +1375,8 @@ mod size_recovery {
         const SERVED: i64 = 2 * GIB - 4096;
         fn seeds() -> Vec<RawStream> {
             vec![
-                release(PACKED, "Fauda.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
-                release(SMALL, "Fauda.S01E03.720p.WEB.x264", Some(LISTED)),
+                release(PACKED, "Outpost.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
+                release(SMALL, "Outpost.S01E03.720p.WEB.x264", Some(LISTED)),
             ]
         }
         let account = Account::new(&[PACKED, SMALL]);
@@ -1388,7 +1388,7 @@ mod size_recovery {
         let list = path(&config(100, 20), "series", EPISODE_PATH);
 
         let cold = get(&h, &list, &[]).await;
-        assert_eq!(listed(&cold)["Fauda.S01E03.1080p.WEB-DL.x264"]["sizeBytes"], PACK_HINT);
+        assert_eq!(listed(&cold)["Outpost.S01E03.1080p.WEB-DL.x264"]["sizeBytes"], PACK_HINT);
         wait_for(
             || account.resolved(PACKED) == 1 && account.resolved(SMALL) == 1,
             "the frontier was never probed",
@@ -1400,8 +1400,8 @@ mod size_recovery {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let rebuilt = loop {
             let rr = get(&h, &format!("{list}?fresh=1"), &[]).await;
-            if listed(&rr)["Fauda.S01E03.720p.WEB.x264"]["sizeBytes"] == SERVED
-                && listed(&rr)["Fauda.S01E03.1080p.WEB-DL.x264"]["sizeBytes"] == EPISODE
+            if listed(&rr)["Outpost.S01E03.720p.WEB.x264"]["sizeBytes"] == SERVED
+                && listed(&rr)["Outpost.S01E03.1080p.WEB-DL.x264"]["sizeBytes"] == EPISODE
             {
                 break rr;
             }
@@ -1414,7 +1414,7 @@ mod size_recovery {
         };
         let rebuilt = listed(&rebuilt);
         let (packed, small) =
-            (&rebuilt["Fauda.S01E03.1080p.WEB-DL.x264"], &rebuilt["Fauda.S01E03.720p.WEB.x264"]);
+            (&rebuilt["Outpost.S01E03.1080p.WEB-DL.x264"], &rebuilt["Outpost.S01E03.720p.WEB.x264"]);
         assert_eq!(packed["packSizeBytes"], PACK_HINT, "the gap is a pack's: {packed}");
         assert!(small.get("packSizeBytes").is_none(), "a rounding difference is not a pack: {small}");
         assert_tracks_unknown(packed);
@@ -1435,8 +1435,8 @@ mod size_recovery {
     async fn an_unreadable_head_without_a_total_is_asked_again() {
         fn seeds() -> Vec<RawStream> {
             vec![
-                release(PACKED, "Fauda.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
-                release(SMALL, "Fauda.S01E03.720p.WEB.x264", Some(2 * GIB)),
+                release(PACKED, "Outpost.S01E03.1080p.WEB-DL.x264", Some(PACK_HINT)),
+                release(SMALL, "Outpost.S01E03.720p.WEB.x264", Some(2 * GIB)),
             ]
         }
         let account = Account::new(&[PACKED, SMALL]);
@@ -1444,7 +1444,7 @@ mod size_recovery {
         let (h, runtime) = handler(&account, files, seeds);
         let list = path(&config(20, 20), "series", EPISODE_PATH);
 
-        assert_eq!(titles(&get(&h, &list, &[]).await), sorted(&["Fauda.S01E03.720p.WEB.x264"]));
+        assert_eq!(titles(&get(&h, &list, &[]).await), sorted(&["Outpost.S01E03.720p.WEB.x264"]));
         settled(&runtime, 1).await;
         assert_eq!(count(&runtime, "failed"), 1);
         wait_for(|| account.resolved(SMALL) == 1, "the frontier was never probed").await;
@@ -1458,8 +1458,8 @@ mod size_recovery {
         );
 
         let rebuilt = get(&h, &format!("{list}?fresh=1"), &[]).await;
-        assert_eq!(titles(&rebuilt), sorted(&["Fauda.S01E03.720p.WEB.x264"]));
-        assert_tracks_unknown(&listed(&rebuilt)["Fauda.S01E03.720p.WEB.x264"]);
+        assert_eq!(titles(&rebuilt), sorted(&["Outpost.S01E03.720p.WEB.x264"]));
+        assert_tracks_unknown(&listed(&rebuilt)["Outpost.S01E03.720p.WEB.x264"]);
         assert_eq!(count(&runtime, "queued"), 2, "want the failed recovery probe asked again");
         wait_for(
             || account.resolved(PACKED) == 2 && account.resolved(SMALL) == 2,

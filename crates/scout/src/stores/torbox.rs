@@ -1455,7 +1455,7 @@ impl TorBoxStore {
                 // Logged per CAUSE, not per torrent: errNoFileList itself is one shared identity for several
                 // branches below, by design (every caller treats them alike), which also means every caller's
                 // own log line reads "mylist gave no usable answer" with no way to tell a transport blip from a
-                // shape TorBox has never sent before. A Fauda S1E3 install hit this repeatedly with nothing
+                // shape TorBox has never sent before. A Outpost S1E3 install hit this repeatedly with nothing
                 // more specific anywhere in the log; these lines are what distinguishes the branch next time.
                 log_limited(
                     "mylist-transport",
