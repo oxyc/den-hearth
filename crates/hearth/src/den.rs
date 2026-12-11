@@ -1064,6 +1064,19 @@ mod tests {
         assert!(page.contains("var remaining = readAddonRecords.filter"));
     }
 
+    /// A link Scout would refuse as too long is refused on the page instead, at Scout's own cap, before it is shown or
+    /// saved.
+    #[test]
+    fn the_page_refuses_a_link_longer_than_scout_opens() {
+        let page = include_str!("den_configure.html");
+        let at = |needle: &str| page.find(needle).unwrap_or_else(|| panic!("missing: {needle}"));
+        assert!(page.contains(&format!("var MAX_SEGMENT = {};", den_scout::config::MAX_CONFIG_BLOB)));
+        let check = at("if (segment.length > MAX_SEGMENT)");
+        assert!(at("var segment = toSegment(install);") < check);
+        assert!(check < at("$(\"url\").value = location.origin"));
+        assert!(check < at("denFetch(DEN_GUEST.saveUrl"));
+    }
+
     #[test]
     fn the_guest_bridge_requires_sealing_before_saving() {
         let page = include_str!("den_configure.html");

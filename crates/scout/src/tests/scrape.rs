@@ -411,8 +411,8 @@ mod beyond_the_go_suite {
     use crate::rank::RawStream;
     use crate::scrape::{
         classify_outcome, keep_answer, kept_answer, make_scrapers, parse_stremio_streams, scrape_all_cached,
-        scrape_covered, DeadlineExceeded, DoError, Doer, HttpStatusError, MintingScraper, ScrapeQuery,
-        Scraper, StremioScraper, UnaskableError,
+        scrape_covered, DeadlineExceeded, DoError, Doer, HttpStatusError, ScrapeQuery, Scraper,
+        StremioScraper, UnaskableError,
     };
     use crate::sources::ERR_NOT_PUBLIC;
     use crate::util::key_hash;
@@ -477,7 +477,7 @@ mod beyond_the_go_suite {
                 OUTCOME_MISCONFIGURED,
             ),
             (
-                "config mint failed",
+                "not addressable just now",
                 Box::new(UnaskableError { indexer: "mediafusion".into(), transient: true }),
                 OUTCOME_UNREACHABLE,
             ),
@@ -937,9 +937,8 @@ mod beyond_the_go_suite {
         }
     }
 
-    // Each indexer is asked at the operator's address as given, one with only a mint address and minting refused
-    // stays in the list as one that cannot answer, so it still counts in the quorum, and a name the operator does not
-    // configure is never asked.
+    // Each indexer is asked at the operator's address as given, and a name the operator gives no address is never
+    // asked.
     #[tokio::test]
     async fn make_scrapers_builds_the_list_the_quorum_counts() {
         let (plain, plain_seen) = recording_doer();
@@ -950,13 +949,12 @@ mod beyond_the_go_suite {
                 (Indexer("torrentio".into()), "https://torrentio.example".to_owned()),
                 (Indexer("mediafusion".into()), "https://mf.self/CONFIG".to_owned()),
             ]),
-            mint_urls: HashMap::from([(Indexer("comet".into()), "https://comet.example".to_owned())]),
             ..Default::default()
         };
         let got = make_scrapers(&cfg, plain, guarded, &indexers);
         let ids: Vec<String> = got.iter().map(|s| s.id().0).collect();
-        assert_eq!(ids, ["own", "torrentio", "mediafusion", "comet"]);
-        for sc in &got[..3] {
+        assert_eq!(ids, ["own", "torrentio", "mediafusion"]);
+        for sc in &got {
             sc.scrape(&movie("tt1")).await.expect("an answer");
         }
         assert_eq!(
@@ -969,53 +967,6 @@ mod beyond_the_go_suite {
                 "https://torrentio.example/stream/movie/tt1.json",
                 "https://mf.self/CONFIG/stream/movie/tt1.json"
             ]
-        );
-        // Minting is off by default, so comet has no config: it cannot be asked, and says why.
-        let err = got[3].scrape(&movie("tt1")).await.expect_err("comet is unconfigured");
-        let unaskable = err.downcast_ref::<UnaskableError>().expect("a typed refusal");
-        assert!(!unaskable.transient, "an unconfigured indexer is not an outage");
-    }
-
-    // With minting on, comet's config is built from the account on the spot, and a mint that cannot be made leaves the
-    // indexer unaskable: transient when the host failed, permanent when there is nothing to mint.
-    #[tokio::test]
-    async fn a_minting_scraper_mints_when_asked_and_says_why_when_it_cannot() {
-        let (client, seen) = recording_doer();
-        let comet = MintingScraper {
-            indexer: Indexer("comet".into()),
-            config: config_with(&[], &[]),
-            mint_base: "https://comet.example".into(),
-            client,
-        };
-        comet.scrape(&movie("tt1")).await.expect("an answer");
-        let url = seen.lock().expect("lock")[0].clone();
-        assert!(
-            url.starts_with("https://comet.example/")
-                && url.ends_with("/stream/movie/tt1.json")
-                && url.len() > 80,
-            "comet was not asked on a minted path: {url}"
-        );
-        assert!(comet.answer_key().is_some());
-
-        let torz = MintingScraper {
-            indexer: Indexer("torz".into()),
-            config: config_with(&[], &[]),
-            mint_base: "https://torz.example".into(),
-            client: failing_doer("never asked"),
-        };
-        let err = torz.scrape(&movie("tt1")).await.expect_err("torz has no minter");
-        assert!(!err.downcast_ref::<UnaskableError>().expect("typed").transient);
-
-        let mediafusion = MintingScraper {
-            indexer: Indexer("mediafusion".into()),
-            config: config_with(&[], &[]),
-            mint_base: "https://mediafusion.example".into(),
-            client: failing_doer("dial tcp: i/o timeout"),
-        };
-        let err = mediafusion.scrape(&movie("tt1")).await.expect_err("the host is down");
-        assert!(
-            err.downcast_ref::<UnaskableError>().expect("typed").transient,
-            "an unreachable host is an outage"
         );
     }
 }
