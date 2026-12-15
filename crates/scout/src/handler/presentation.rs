@@ -213,7 +213,7 @@ pub(super) fn source_presentation_advertisement(
     })
 }
 
-pub(super) fn source_option_id(config_blob: &str, sid: &StreamId, stream: &RawStream) -> String {
+pub(crate) fn source_option_id(config_blob: &str, sid: &StreamId, stream: &RawStream) -> String {
     // The config digest scopes the identifier to this source authority. The release and file identity make it
     // stable across list refreshes without using the freshly minted play URL or creating stored session state. A
     // direct link is its own identity; a source that re-signs its links on every answer gets a new option each time.

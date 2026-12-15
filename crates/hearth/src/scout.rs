@@ -22,6 +22,7 @@ use den_scout::cache::Cache;
 use den_scout::deps::{
     build_deps_shared_with_runtime, shared_http, shared_profile, startup_summary, GuardedClient, Settings,
 };
+use den_scout::direct_native::{DirectNativeOutcome, DirectNativeRequest};
 use den_scout::diskcache::{TieredCache, SWEEP_INTERVAL};
 use den_scout::handler::{new_handler, DebridSignal, Handler};
 use den_scout::managed_hls::{ManagedHlsError, ManagedHlsRequest, ManagedHlsResult};
@@ -196,6 +197,11 @@ impl Scout {
         request: &ManagedHlsRequest,
     ) -> Result<ManagedHlsResult, ManagedHlsError> {
         self.den.managed_hls(config, request).await
+    }
+
+    /// Resolve a release to a verified direct HTTPS media URL for native Apple AetherEngine clients.
+    pub async fn direct_native(&self, config: &str, request: &DirectNativeRequest) -> DirectNativeOutcome {
+        self.den.direct_native(config, request).await
     }
 
     pub fn open_content_ref(&self, config: &str, value: &str) -> Option<(String, Option<i64>, Option<i64>)> {
