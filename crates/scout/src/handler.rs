@@ -1728,11 +1728,12 @@ impl Inner {
                     let service_scoped =
                         matches!(code, Some("debrid_down" | "scout_busy" | "reserved_for_play"))
                             || (code == Some("store_unavailable") && scope == Some("account"));
-                    return if service_scoped {
-                        DirectNativeOutcome::ServiceUnavailable { retry_after }
-                    } else {
-                        DirectNativeOutcome::SourceUnavailable { retry_after }
-                    };
+                    if service_scoped {
+                        return DirectNativeOutcome::ServiceUnavailable { retry_after };
+                    }
+                    if explicit.is_some() {
+                        return DirectNativeOutcome::SourceUnavailable { retry_after };
+                    }
                 }
                 _ => return DirectNativeOutcome::FallbackToRemux,
             }

@@ -51,9 +51,29 @@ const UNSUPPORTED_EXTENSIONS: [&str; 12] =
     [".avi", ".ts", ".m2ts", ".iso", ".wmv", ".mpg", ".mpeg", ".vob", ".webm", ".flv", ".divx", ".m3u8"];
 
 /// Case-insensitive title/filename tokens indicating codecs or formats without Apple hardware decode.
-const UNSUPPORTED_TOKENS: [&str; 15] = [
-    "av1", "vp9", "xvid", "divx", "divx5", "mpeg4", "mpeg2", "vc1", "hi10", "hi10p", "3d", "hsbs", "sbs",
-    "hou", "mvc",
+/// Bare `sbs` is intentionally excluded (Korean/Australian SBS broadcasts); `attrs.three_d` catches
+/// `halfsbs` / `hsbs` / `sbs 3d`.
+const UNSUPPORTED_TOKENS: [&str; 20] = [
+    "av1",
+    "vp9",
+    "vp8",
+    "xvid",
+    "divx",
+    "divx5",
+    "dx50",
+    "mpeg4",
+    "msmpeg4",
+    "mpeg2",
+    "mpeg2video",
+    "h262",
+    "vc1",
+    "wvc1",
+    "hi10",
+    "hi10p",
+    "3d",
+    "hsbs",
+    "hou",
+    "mvc",
 ];
 
 /// Whether `stream` is directly playable on Apple TV / iPhone hardware decode (VideoToolbox H.264 8-bit or
@@ -69,15 +89,22 @@ pub fn is_native_hardware_playable(stream: &RawStream) -> bool {
         return false;
     }
     let attrs = cost_attributes(stream);
+    if attrs.three_d {
+        return false;
+    }
     if let Some(codec) = attrs.codec.as_deref() {
-        if matches!(codec, "av1" | "vp9" | "mpeg4" | "mpeg2" | "vc1") {
+        if matches!(codec, "av1" | "vp9" | "vp8" | "mpeg4" | "mpeg2" | "vc1") {
             return false;
         }
         if codec == "h264" && attrs.bit_depth >= 10 {
             return false;
         }
     }
-    if lower.contains("vc-1") || lower.contains("mpeg-2") {
+    if lower.contains("vc-1")
+        || lower.contains("mpeg-2")
+        || lower.contains("h.262")
+        || (lower.contains("mpeg-4") && attrs.codec.as_deref() != Some("h264"))
+    {
         return false;
     }
     for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -115,20 +142,27 @@ mod tests {
             None
         )));
         assert!(is_native_hardware_playable(&stream("Film.2025.1080p.WEB.x265.mp4", None)));
+        assert!(is_native_hardware_playable(&stream("Show.S01E01.1080p.SBS.WEB-DL.H.264.mkv", None)));
+        assert!(is_native_hardware_playable(&stream("Film.2025.1080p.MPEG-4.AVC.mkv", None)));
     }
 
     #[test]
     fn rejects_software_decode_codecs_and_exotic_containers() {
         assert!(!is_native_hardware_playable(&stream("Film.2025.1080p.AV1.mkv", None)));
         assert!(!is_native_hardware_playable(&stream("Film.2025.1080p.VP9.mkv", None)));
+        assert!(!is_native_hardware_playable(&stream("Film.2025.1080p.VP8.mkv", None)));
         assert!(!is_native_hardware_playable(&stream("Film.2004.DVDRip.XviD-GRP.avi", None)));
         assert!(!is_native_hardware_playable(&stream("Film.2004.DivX.mkv", None)));
+        assert!(!is_native_hardware_playable(&stream("Film.2005.MPEG-4.mkv", None)));
+        assert!(!is_native_hardware_playable(&stream("Film.2004.DX50.mkv", None)));
         assert!(!is_native_hardware_playable(&stream("Anime.01.1080p.Hi10P.x264.mkv", None)));
         assert!(!is_native_hardware_playable(&stream("Film.2008.1080p.VC-1.BluRay.mkv", None)));
         assert!(!is_native_hardware_playable(&stream("Film.2008.MPEG-2.mkv", None)));
+        assert!(!is_native_hardware_playable(&stream("Film.2008.H.262.mkv", None)));
         assert!(!is_native_hardware_playable(&stream("Clip.2025.1080p.webm", None)));
         assert!(!is_native_hardware_playable(&stream("Broadcast.1080p.ts", None)));
         assert!(!is_native_hardware_playable(&stream("Film.2025.3D.HSBS.1080p.mkv", None)));
+        assert!(!is_native_hardware_playable(&stream("Film.2025.HalfSBS.1080p.mkv", None)));
 
         let probed_vp9 =
             Probe { container: "matroska".into(), video_codec: "vp9".into(), ..Default::default() };

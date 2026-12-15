@@ -1049,15 +1049,71 @@ async fn start(
     let (prep_handle, prep_job_id, owner_already_added) = if let Some(handle) =
         input.preparation_handle.as_deref()
     {
-        let mut state = hearth.playback.neutral.lock().await;
-        let Some(prep) = state.preparations.get_mut(handle) else {
-            return error(StatusCode::NOT_FOUND, "not_found");
+        let receiver_reprepare = {
+            let mut state = hearth.playback.neutral.lock().await;
+            let Some(prep) = state.preparations.get_mut(handle) else {
+                return error(StatusCode::NOT_FOUND, "not_found");
+            };
+            if prep.owner != auth.owner || prep.closed {
+                return error(StatusCode::GONE, "preparation_closed");
+            }
+            if receiver.is_some() && is_direct_native(&prep.result) {
+                let mut content = prep.content.clone();
+                content.receiver = receiver;
+                Some((content, prep.selection.clone(), prep.job_id.clone()))
+            } else {
+                prep.session_owners += 1;
+                None
+            }
         };
-        if prep.owner != auth.owner || prep.closed {
-            return error(StatusCode::GONE, "preparation_closed");
+        if let Some((content, selection, job_id)) = receiver_reprepare {
+            // An AirPlay/Cast receiver cannot play a raw MKV/MP4 direct-native preparation; re-run
+            // with receiver intent so it receives an HLS delivery while leaving the original prep intact.
+            let context = RunContext::new(parts);
+            let result = Box::pin(run_accepted_attempt(
+                hearth,
+                sources,
+                &context,
+                &input.request_id,
+                &content,
+                &selection,
+                None,
+                Some(input.delivery.as_str()),
+                false,
+            ))
+            .await;
+            hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+            let new_handle = id("prep");
+            let prep = Preparation {
+                owner: auth.owner.clone(),
+                handle: new_handle.clone(),
+                job_id: job_id.clone(),
+                content,
+                selection,
+                degraded: result_degraded(&result),
+                result,
+                attempt: 1,
+                accepted_rechecks: 0,
+                running: false,
+                standalone_owner: false,
+                session_owners: 1,
+                closed: false,
+            };
+            hearth.playback.neutral.lock().await.preparations.insert(new_handle.clone(), prep);
+            (new_handle, job_id, false)
+        } else {
+            let job_id = hearth
+                .playback
+                .neutral
+                .lock()
+                .await
+                .preparations
+                .get(handle)
+                .expect("preparation checked above")
+                .job_id
+                .clone();
+            (handle.to_string(), job_id, false)
         }
-        prep.session_owners += 1;
-        (handle.to_string(), prep.job_id.clone(), false)
     } else {
         let (Some(content_ref), Some(selection)) = (input.content_ref.as_deref(), input.selection.as_ref())
         else {
@@ -1512,13 +1568,13 @@ async fn tracks(
         Ok(value) => value,
         Err(response) => return *response,
     };
+    if !matches!(prep.result, Prepared::Ready(_)) || is_direct_native(&prep.result) {
+        return error(StatusCode::CONFLICT, "tracks_not_available");
+    }
     let audio = input.audio.as_deref().unwrap_or(&session.requested_audio);
     let subtitle = input.subtitle.as_deref().unwrap_or(&session.requested_subtitle);
     if !track_exists(&prep.result, "audio", audio) || !track_exists(&prep.result, "subtitle", subtitle) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
-    }
-    if !matches!(prep.result, Prepared::Ready(_)) || is_direct_native(&prep.result) {
-        return error(StatusCode::CONFLICT, "tracks_not_available");
     }
     let audio_changed = audio != session.requested_audio;
     let subtitle_changed = subtitle != session.requested_subtitle;
@@ -1710,7 +1766,7 @@ async fn run(
     delivery: Option<&str>,
     fresh: bool,
 ) -> Prepared {
-    run_inner(
+    Box::pin(run_inner(
         hearth,
         sources,
         context,
@@ -1723,8 +1779,9 @@ async fn run(
             subtitle_track: None,
             delivery,
             fresh,
+            allow_direct_native: true,
         },
-    )
+    ))
     .await
 }
 
@@ -1781,6 +1838,7 @@ async fn run_with_tracks(
             subtitle_track: change.subtitle,
             delivery: None,
             fresh: false,
+            allow_direct_native: false,
         },
     )
     .await
@@ -1795,6 +1853,7 @@ struct RunOptions<'a> {
     subtitle_track: Option<i64>,
     delivery: Option<&'a str>,
     fresh: bool,
+    allow_direct_native: bool,
 }
 
 async fn run_inner(
@@ -1803,8 +1862,17 @@ async fn run_inner(
     context: &RunContext,
     options: RunOptions<'_>,
 ) -> Prepared {
-    let RunOptions { request_id, content, selection, replaces, audio_track, subtitle_track, delivery, fresh } =
-        options;
+    let RunOptions {
+        request_id,
+        content,
+        selection,
+        replaces,
+        audio_track,
+        subtitle_track,
+        delivery,
+        fresh,
+        allow_direct_native,
+    } = options;
     let resolved;
     let content = if let Some(addon) = content.addon.as_ref() {
         let source = crate::read::resolve_playback_source(
@@ -1853,7 +1921,8 @@ async fn run_inner(
     let Some(imdb) = content.imdb.as_deref() else {
         return unavailable_result("not_found", "This source is unavailable.");
     };
-    if audio_track.is_none()
+    if allow_direct_native
+        && audio_track.is_none()
         && subtitle_track.is_none()
         && content.receiver.is_none()
         && supports_direct_native(&context.headers)
@@ -1872,14 +1941,18 @@ async fn run_inner(
                 fresh,
             };
             let outcome = scout.direct_native(direct_config, &request).await;
+            let guest_has_host_fallback = sources.guest && sources.remux_scout.is_some();
             if let Some(direct) = direct_native_prepared(outcome) {
-                let client =
-                    context.headers.get("x-den-client").and_then(|v| v.to_str().ok()).unwrap_or("apple");
-                eprintln!(
-                    "playback route: native direct file client={client} delivery={delivery_kind} fresh={fresh} outcome={}",
-                    direct_outcome_label(&direct)
-                );
-                return direct;
+                let is_failure = matches!(direct, Prepared::Failed(_) | Prepared::Unavailable(_));
+                if !(is_failure && guest_has_host_fallback) {
+                    let client =
+                        context.headers.get("x-den-client").and_then(|v| v.to_str().ok()).unwrap_or("apple");
+                    eprintln!(
+                        "playback route: native direct file client={client} delivery={delivery_kind} fresh={fresh} outcome={}",
+                        direct_outcome_label(&direct)
+                    );
+                    return direct;
+                }
             }
             let client = context.headers.get("x-den-client").and_then(|v| v.to_str().ok()).unwrap_or("apple");
             eprintln!(
