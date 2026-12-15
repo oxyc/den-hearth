@@ -112,6 +112,7 @@ struct Content {
     addon: Option<AddonContent>,
     languages: LanguagePreferences,
     receiver: Option<Receiver>,
+    start_at: Option<f64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -253,6 +254,8 @@ struct PrepareRequest {
     subtitle_languages: Option<Vec<String>>,
     #[serde(default)]
     original_language: Option<String>,
+    #[serde(default)]
+    start_at: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -272,12 +275,22 @@ struct StartRequest {
     original_language: Option<String>,
     #[serde(default)]
     player: Option<Value>,
+    #[serde(default)]
+    start_at: Option<f64>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RequestId {
     request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenewRequest {
+    request_id: String,
+    #[serde(default)]
+    start_at: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +307,8 @@ struct ReplaceRequest {
     original_language: Option<String>,
     #[serde(default)]
     player: Option<Value>,
+    #[serde(default)]
+    start_at: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +317,8 @@ struct TrackRequest {
     request_id: String,
     audio: Option<String>,
     subtitle: Option<String>,
+    #[serde(default)]
+    start_at: Option<f64>,
 }
 
 pub async fn handle<B>(hearth: &Arc<Hearth>, config: &str, path: &str, req: Request<B>) -> Response<Body>
@@ -428,7 +445,7 @@ where
             start(hearth, sources, &parts, &auth, input, value).await
         }
         (Method::POST, ["sessions", session, "renew"]) => {
-            let Ok(input) = serde_json::from_value::<RequestId>(value.clone()) else {
+            let Ok(input) = serde_json::from_value::<RenewRequest>(value.clone()) else {
                 return error(StatusCode::BAD_REQUEST, "bad_request");
             };
             renew(hearth, sources, &parts, &auth, session, input, value).await
@@ -663,6 +680,7 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
             addon: None,
             languages: LanguagePreferences::default(),
             receiver: None,
+            start_at: None,
         });
     }
     let addon = open_addon_content_ref(&hearth.playback, owner, sources.scope_config, value)?;
@@ -674,6 +692,7 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
         addon: Some(addon),
         languages: LanguagePreferences::default(),
         receiver: None,
+        start_at: None,
     })
 }
 
@@ -689,6 +708,7 @@ async fn retain_managed_identity(
     let Some(addon) = content.addon.clone() else { return content };
     let languages = content.languages.clone();
     let receiver = content.receiver;
+    let start_at = content.start_at;
     let unresolved = || Content {
         imdb: None,
         season: None,
@@ -697,6 +717,7 @@ async fn retain_managed_identity(
         addon: Some(addon.clone()),
         languages: languages.clone(),
         receiver,
+        start_at,
     };
     let Some(source) = crate::read::resolve_playback_source(
         hearth,
@@ -724,6 +745,7 @@ async fn retain_managed_identity(
         addon: Some(addon),
         languages,
         receiver,
+        start_at,
     }
 }
 
@@ -805,13 +827,14 @@ async fn prepare(
         subtitle_languages: input.subtitle_languages,
         original_language: input.original_language,
     };
-    if !valid_language_preferences(&languages) {
+    if !valid_language_preferences(&languages) || !valid_start_at(input.start_at) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
     let Some(mut content) = open_content(hearth, sources, &auth.owner, &input.content_ref) else {
         return unavailable("not_found", "source");
     };
     content.languages = languages;
+    content.start_at = input.start_at;
     let op = match begin(hearth, auth, "prepare", &input.request_id, &raw).await {
         Ok(op) => op,
         Err(response) => return *response,
@@ -996,7 +1019,7 @@ async fn start(
         subtitle_languages: input.subtitle_languages,
         original_language: input.original_language,
     };
-    if !valid_language_preferences(&languages) {
+    if !valid_language_preferences(&languages) || !valid_start_at(input.start_at) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
     let receiver = Receiver::from_member(input.player.as_ref());
@@ -1041,6 +1064,7 @@ async fn start(
         };
         content.languages = languages;
         content.receiver = receiver;
+        content.start_at = input.start_at;
         let context = RunContext::new(parts);
         let content = retain_managed_identity(hearth, content, selection, &context).await;
         let job_id =
@@ -1246,11 +1270,14 @@ async fn renew(
     parts: &hyper::http::request::Parts,
     auth: &Auth,
     session_id: &str,
-    input: RequestId,
+    input: RenewRequest,
     raw: Value,
 ) -> Response<Body> {
     if !auth.grant("renew") || !valid_id(&input.request_id) {
         return error(StatusCode::FORBIDDEN, "not_allowed");
+    }
+    if !valid_start_at(input.start_at) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
     }
     let op = match begin(hearth, auth, "renew", &input.request_id, &raw).await {
         Ok(op) => op,
@@ -1268,8 +1295,9 @@ async fn renew(
         return error(StatusCode::CONFLICT, "renew_not_available");
     }
     let context = RunContext::new(parts);
-    let content =
-        retain_managed_identity(hearth, session_content(&prep, &session), &prep.selection, &context).await;
+    let mut base_content = session_content(&prep, &session);
+    base_content.start_at = input.start_at;
+    let content = retain_managed_identity(hearth, base_content, &prep.selection, &context).await;
     let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
         .await
         .unwrap_or_else(|| prep.job_id.clone());
@@ -1315,7 +1343,7 @@ async fn replace(
         subtitle_languages: input.subtitle_languages,
         original_language: input.original_language,
     };
-    if !valid_language_preferences(&languages) {
+    if !valid_language_preferences(&languages) || !valid_start_at(input.start_at) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
     let op = match begin(hearth, auth, "replace", &input.request_id, &raw).await {
@@ -1340,6 +1368,13 @@ async fn replace(
     let mut base_content = old.content.clone();
     base_content.languages.merge_from(languages);
     base_content.receiver = receiver;
+    base_content.start_at = if input.start_at.is_some() {
+        input.start_at
+    } else if matches!(old.result, Prepared::Ready(_)) {
+        None
+    } else {
+        old.content.start_at
+    };
     let content = retain_managed_identity(hearth, base_content, &input.selection, &context).await;
     let claimed = content
         .managed_ref
@@ -1422,6 +1457,9 @@ async fn tracks(
     if !auth.grant("select_tracks") || !valid_id(&input.request_id) {
         return error(StatusCode::FORBIDDEN, "not_allowed");
     }
+    if !valid_start_at(input.start_at) {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    }
     let op = match begin(hearth, auth, "tracks", &input.request_id, &raw).await {
         Ok(op) => op,
         Err(response) => return *response,
@@ -1447,9 +1485,9 @@ async fn tracks(
     let managed = underlying_sid(&prep.result).is_none();
     if audio_changed || (subtitle_changed && managed) {
         let context = RunContext::new(parts);
-        let content =
-            retain_managed_identity(hearth, session_content(&prep, &session), &prep.selection, &context)
-                .await;
+        let mut base_content = session_content(&prep, &session);
+        base_content.start_at = input.start_at;
+        let content = retain_managed_identity(hearth, base_content, &prep.selection, &context).await;
         let job_id = transfer_managed_ownership(hearth, sources, &session.preparation, &content)
             .await
             .unwrap_or_else(|| prep.job_id.clone());
@@ -1740,6 +1778,7 @@ async fn run_inner(
                 addon: None,
                 languages: content.languages.clone(),
                 receiver: content.receiver,
+                start_at: content.start_at,
             };
             &resolved
         } else {
@@ -1814,6 +1853,9 @@ fn legacy_playback_body(
     }
     if let Some(subtitle_track) = subtitle_track {
         body["subtitleTrack"] = json!(subtitle_track);
+    }
+    if let Some(start_at) = content.start_at.filter(|seconds| seconds.is_finite() && *seconds > 0.0) {
+        body["startAt"] = json!(start_at);
     }
     if let Some(audio) = content.languages.audio.as_ref() {
         let filtered: Vec<&str> = audio.iter().map(String::as_str).filter(|tag| !tag.is_empty()).collect();
@@ -2154,7 +2196,7 @@ fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) ->
         if failure.scope == "source" && session.is_some() {
             actions.push("replace");
         }
-        if failure.retry_at.is_none_or(|at| at <= now_ms()) {
+        if failure.code != "not_found" && failure.retry_at.is_none_or(|at| at <= now_ms()) {
             actions.push("retry");
         }
     }
@@ -2378,6 +2420,10 @@ fn valid_language_preferences(prefs: &LanguagePreferences) -> bool {
         && prefs.original_language.as_ref().is_none_or(|value| value.len() <= 35)
 }
 
+fn valid_start_at(value: Option<f64>) -> bool {
+    value.is_none_or(|seconds| seconds.is_finite() && seconds >= 0.0)
+}
+
 fn default_subtitle_languages(headers: &hyper::HeaderMap) -> Vec<String> {
     let mut languages = Vec::new();
     if let Some(primary) = headers
@@ -2533,6 +2579,7 @@ mod tests {
                 addon: None,
                 languages: LanguagePreferences::default(),
                 receiver: None,
+                start_at: None,
             },
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
@@ -2802,6 +2849,7 @@ mod tests {
             addon: None,
             languages: LanguagePreferences::default(),
             receiver: None,
+            start_at: None,
         };
         let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
 
@@ -2846,6 +2894,7 @@ mod tests {
                 addon: None,
                 languages: LanguagePreferences::default(),
                 receiver: Receiver::from_member(Some(&member)),
+                start_at: None,
             };
             for product in ["web", "apple-tv", "apple-mobile"] {
                 let mut headers = hyper::HeaderMap::new();
@@ -2890,6 +2939,7 @@ mod tests {
             addon: None,
             languages: LanguagePreferences::default(),
             receiver: None,
+            start_at: None,
         };
         let body = legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, true);
         assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));
@@ -3021,5 +3071,64 @@ mod tests {
 
         let no_grant = Auth { grants: CLOSE, ..auth() };
         assert_eq!(heartbeat(&hearth, &no_grant, "session-one").await.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn start_at_validates_and_forwards_positive_resume_seconds() {
+        assert!(valid_start_at(None));
+        assert!(valid_start_at(Some(0.0)));
+        assert!(valid_start_at(Some(417.5)));
+        assert!(!valid_start_at(Some(-1.0)));
+        assert!(!valid_start_at(Some(f64::NAN)));
+        assert!(!valid_start_at(Some(f64::INFINITY)));
+
+        let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-den-client", HeaderValue::from_static("apple-tv"));
+        let base = Content {
+            imdb: Some("tt33043892".into()),
+            season: Some(2),
+            episode: Some(7),
+            managed_ref: None,
+            addon: None,
+            languages: LanguagePreferences::default(),
+            receiver: None,
+            start_at: Some(0.0),
+        };
+        let zero = legacy_playback_body(&headers, "tt33043892", &base, &selection, None, None, None, false);
+        assert!(zero.get("startAt").is_none());
+
+        let resumed = Content { start_at: Some(417.0), ..base };
+        let body =
+            legacy_playback_body(&headers, "tt33043892", &resumed, &selection, None, None, None, false);
+        assert_eq!(body["startAt"], json!(417.0));
+        assert!(crate::playback::validate_request(body).is_ok());
+    }
+
+    #[test]
+    fn not_found_source_failure_offers_replace_without_retry() {
+        let session = session();
+        let dead = preparation(Prepared::Unavailable(Failure {
+            code: "not_found",
+            scope: "source",
+            display: "This source is unavailable.",
+            retry_at: None,
+        }));
+        assert_eq!(
+            representation(&dead, &auth(), Some(&session))["allowedActions"],
+            json!(["close", "replace"])
+        );
+        assert_eq!(representation(&dead, &auth(), None)["allowedActions"], json!(["close"]));
+
+        let transient = preparation(Prepared::Failed(Failure {
+            code: "temporarily_unavailable",
+            scope: "source",
+            display: "This source is temporarily unavailable.",
+            retry_at: None,
+        }));
+        assert_eq!(
+            representation(&transient, &auth(), Some(&session))["allowedActions"],
+            json!(["close", "replace", "retry"])
+        );
     }
 }
