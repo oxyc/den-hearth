@@ -50,9 +50,7 @@ use crate::coverage::{
 };
 use crate::decisionlog::{decision_line, log_rank_decision, play_decision, title_class, title_identity};
 use crate::deps::{Deps, ReqwestDoer};
-use crate::direct_native::{
-    is_native_hardware_playable, DirectNativeOutcome, DirectNativeRequest, DirectNativeResult,
-};
+use crate::direct_native::{DirectNativeOutcome, DirectNativeRequest, DirectNativeResult};
 use crate::hostlimit::{new_host_limiter, HostLimiter};
 use crate::id::{parse_stream_id, StreamId};
 use crate::indexerconfig::Flight;
@@ -1637,10 +1635,7 @@ impl Inner {
             let mut list_candidates: Vec<&RawStream> = list
                 .ranked
                 .iter()
-                .filter(|candidate| {
-                    (candidate.cached || candidate.locator.direct().is_some())
-                        && is_native_hardware_playable(candidate)
-                })
+                .filter(|candidate| candidate.cached || candidate.locator.direct().is_some())
                 .collect();
             if !request.audio.is_empty() {
                 list_candidates.sort_by_key(|candidate| managed_audio_rank(candidate, &request.audio));
@@ -1649,9 +1644,6 @@ impl Inner {
             list_candidates
         };
         if candidates.is_empty() {
-            return DirectNativeOutcome::FallbackToRemux;
-        }
-        if explicit.is_some() && !is_native_hardware_playable(candidates[0]) {
             return DirectNativeOutcome::FallbackToRemux;
         }
         let uri = if request.fresh { "/?fresh=1" } else { "/" };
