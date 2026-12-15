@@ -23,6 +23,12 @@ const SOURCE_REF_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 // Stock addon URLs carry no expiry metadata. A short delivery lease makes renewal re-resolve them while the
 // opaque source reference is still live, instead of claiming an unknown signed URL is good for that full window.
 const ADDON_DELIVERY_FOR: Duration = Duration::from_secs(5 * 60);
+// Direct TorBox CDN links stay valid for hours; a two-hour delivery lease matches the managed/sidecar
+// window so clients renew proactively on long pauses without churning mid-movie.
+const DIRECT_NATIVE_DELIVERY_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+// Minimum Apple client build that supports client-owned embedded tracks + external subtitles on direct file
+// deliveries (older 1533 builds expect server-populated tracks from Remux HLS).
+const DIRECT_NATIVE_MIN_APPLE_VERSION: u64 = 1534;
 const MAX_SOURCE_REFS: usize = 1024;
 const MAX_MUTATIONS: usize = 512;
 const MUTATION_REPLAY_FOR: Duration = Duration::from_secs(120);
@@ -881,7 +887,8 @@ async fn prepare(
     let request_id = input.request_id;
     tokio::spawn(async move {
         let result =
-            run(&hearth, sources.borrowed(), &context, &request_id, &content, &selection, None).await;
+            run(&hearth, sources.borrowed(), &context, &request_id, &content, &selection, None, None, false)
+                .await;
         hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         let degraded = result_degraded(&result);
         let mut state = hearth.playback.neutral.lock().await;
@@ -930,7 +937,7 @@ async fn recheck_accepted_preparation(
             .map(|preparation| preparation.job_id.clone()),
     };
     let result = accepted_recheck_result(
-        run(hearth, sources, &context, request_id, &content, &recheck.selection, None).await,
+        run(hearth, sources, &context, request_id, &content, &recheck.selection, None, None, false).await,
     );
     if let Some(job_id) = job_id {
         hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
@@ -1042,15 +1049,71 @@ async fn start(
     let (prep_handle, prep_job_id, owner_already_added) = if let Some(handle) =
         input.preparation_handle.as_deref()
     {
-        let mut state = hearth.playback.neutral.lock().await;
-        let Some(prep) = state.preparations.get_mut(handle) else {
-            return error(StatusCode::NOT_FOUND, "not_found");
+        let receiver_reprepare = {
+            let mut state = hearth.playback.neutral.lock().await;
+            let Some(prep) = state.preparations.get_mut(handle) else {
+                return error(StatusCode::NOT_FOUND, "not_found");
+            };
+            if prep.owner != auth.owner || prep.closed {
+                return error(StatusCode::GONE, "preparation_closed");
+            }
+            if receiver.is_some() && is_direct_native(&prep.result) {
+                let mut content = prep.content.clone();
+                content.receiver = receiver;
+                Some((content, prep.selection.clone(), prep.job_id.clone()))
+            } else {
+                prep.session_owners += 1;
+                None
+            }
         };
-        if prep.owner != auth.owner || prep.closed {
-            return error(StatusCode::GONE, "preparation_closed");
+        if let Some((content, selection, job_id)) = receiver_reprepare {
+            // An AirPlay/Cast receiver cannot play a raw MKV/MP4 direct-native preparation; re-run
+            // with receiver intent so it receives an HLS delivery while leaving the original prep intact.
+            let context = RunContext::new(parts);
+            let result = Box::pin(run_accepted_attempt(
+                hearth,
+                sources,
+                &context,
+                &input.request_id,
+                &content,
+                &selection,
+                None,
+                Some(input.delivery.as_str()),
+                false,
+            ))
+            .await;
+            hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+            let new_handle = id("prep");
+            let prep = Preparation {
+                owner: auth.owner.clone(),
+                handle: new_handle.clone(),
+                job_id: job_id.clone(),
+                content,
+                selection,
+                degraded: result_degraded(&result),
+                result,
+                attempt: 1,
+                accepted_rechecks: 0,
+                running: false,
+                standalone_owner: false,
+                session_owners: 1,
+                closed: false,
+            };
+            hearth.playback.neutral.lock().await.preparations.insert(new_handle.clone(), prep);
+            (new_handle, job_id, false)
+        } else {
+            let job_id = hearth
+                .playback
+                .neutral
+                .lock()
+                .await
+                .preparations
+                .get(handle)
+                .expect("preparation checked above")
+                .job_id
+                .clone();
+            (handle.to_string(), job_id, false)
         }
-        prep.session_owners += 1;
-        (handle.to_string(), prep.job_id.clone(), false)
     } else {
         let (Some(content_ref), Some(selection)) = (input.content_ref.as_deref(), input.selection.as_ref())
         else {
@@ -1070,9 +1133,18 @@ async fn start(
         let job_id =
             claim_playback_job(hearth, sources, content_ref, &content, &format!("session:{session_id}"))
                 .unwrap_or_else(|| id("job"));
-        let result =
-            run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, selection, None)
-                .await;
+        let result = run_accepted_attempt(
+            hearth,
+            sources,
+            &context,
+            &input.request_id,
+            &content,
+            selection,
+            None,
+            Some(input.delivery.as_str()),
+            false,
+        )
+        .await;
         hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         let handle = id("prep");
         let prep = Preparation {
@@ -1182,9 +1254,18 @@ async fn retry_preparation(
     let job_id = transfer_managed_ownership(hearth, sources, handle, &content)
         .await
         .unwrap_or_else(|| prep.job_id.clone());
-    let result =
-        run_accepted_attempt(hearth, sources, &context, &input.request_id, &content, &prep.selection, None)
-            .await;
+    let result = run_accepted_attempt(
+        hearth,
+        sources,
+        &context,
+        &input.request_id,
+        &content,
+        &prep.selection,
+        None,
+        None,
+        false,
+    )
+    .await;
     hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     let mut state = hearth.playback.neutral.lock().await;
     let prep = state.preparations.get_mut(handle).expect("preparation retained while its operation runs");
@@ -1251,6 +1332,8 @@ async fn retry_session(
         &content,
         &prep.selection,
         underlying_sid(&prep.result).as_deref(),
+        Some(session.delivery.as_str()),
+        false,
     )
     .await;
     hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
@@ -1309,16 +1392,25 @@ async fn renew(
         &content,
         &prep.selection,
         underlying_sid(&prep.result).as_deref(),
+        Some(session.delivery.as_str()),
+        true,
     )
     .await;
     hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+    let end_old = (underlying_sid(&prep.result).is_some() && underlying_sid(&result).is_none())
+        .then(|| prep.result.clone());
     let mut state = hearth.playback.neutral.lock().await;
     let current = state.preparations.get_mut(&session.preparation).expect("session owns its preparation");
     current.content = content;
     current.degraded = result_degraded(&result);
     current.result = result;
     complete(&mut state, auth, "renew", &input.request_id, Outcome::Session(session_id.into()));
-    session_response(&state, auth, session_id)
+    let response = session_response(&state, auth, session_id);
+    drop(state);
+    if let Some(old) = end_old {
+        end_underlying(hearth, &old);
+    }
+    response
 }
 
 async fn replace(
@@ -1395,6 +1487,8 @@ async fn replace(
         &content,
         &input.selection,
         underlying_sid(&old.result).as_deref(),
+        Some(input.delivery.as_str()),
+        false,
     )
     .await;
     if !matches!(result, Prepared::Ready(_) | Prepared::External(_)) {
@@ -1407,6 +1501,8 @@ async fn replace(
         return session_response(&state, auth, session_id);
     }
     hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
+    let end_old_remux =
+        direct_adoption || (underlying_sid(&old.result).is_some() && underlying_sid(&result).is_none());
     let new = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
@@ -1426,7 +1522,7 @@ async fn replace(
     let mut state = hearth.playback.neutral.lock().await;
     let end_old = state.preparations.get_mut(&session.preparation).and_then(|old| {
         old.session_owners = old.session_owners.saturating_sub(1);
-        (direct_adoption && !old.standalone_owner && old.session_owners == 0).then(|| old.result.clone())
+        (end_old_remux && !old.standalone_owner && old.session_owners == 0).then(|| old.result.clone())
     });
     state.preparations.insert(new_handle.clone(), new);
     let current = state.sessions.get_mut(session_id).expect("session retained while replacement runs");
@@ -1472,13 +1568,13 @@ async fn tracks(
         Ok(value) => value,
         Err(response) => return *response,
     };
+    if !matches!(prep.result, Prepared::Ready(_)) || is_direct_native(&prep.result) {
+        return error(StatusCode::CONFLICT, "tracks_not_available");
+    }
     let audio = input.audio.as_deref().unwrap_or(&session.requested_audio);
     let subtitle = input.subtitle.as_deref().unwrap_or(&session.requested_subtitle);
     if !track_exists(&prep.result, "audio", audio) || !track_exists(&prep.result, "subtitle", subtitle) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
-    }
-    if !matches!(prep.result, Prepared::Ready(_)) {
-        return error(StatusCode::CONFLICT, "tracks_not_available");
     }
     let audio_changed = audio != session.requested_audio;
     let subtitle_changed = subtitle != session.requested_subtitle;
@@ -1658,6 +1754,7 @@ async fn close_session(
     reply(StatusCode::OK, value)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     hearth: &Arc<Hearth>,
     sources: Sources<'_>,
@@ -1666,16 +1763,29 @@ async fn run(
     content: &Content,
     selection: &Selection,
     replaces: Option<&str>,
+    delivery: Option<&str>,
+    fresh: bool,
 ) -> Prepared {
-    run_inner(
+    Box::pin(run_inner(
         hearth,
         sources,
         context,
-        RunOptions { request_id, content, selection, replaces, audio_track: None, subtitle_track: None },
-    )
+        RunOptions {
+            request_id,
+            content,
+            selection,
+            replaces,
+            audio_track: None,
+            subtitle_track: None,
+            delivery,
+            fresh,
+            allow_direct_native: true,
+        },
+    ))
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_accepted_attempt(
     hearth: &Arc<Hearth>,
     sources: Sources<'_>,
@@ -1684,8 +1794,11 @@ async fn run_accepted_attempt(
     content: &Content,
     selection: &Selection,
     replaces: Option<&str>,
+    delivery: Option<&str>,
+    fresh: bool,
 ) -> Prepared {
-    let result = run(hearth, sources, context, request_id, content, selection, replaces).await;
+    let result =
+        run(hearth, sources, context, request_id, content, selection, replaces, delivery, fresh).await;
     if !matches!(result, Prepared::Preparing { .. }) {
         return result;
     }
@@ -1693,7 +1806,9 @@ async fn run_accepted_attempt(
     // The legacy facade has no status URL. Its idempotency key is the only safe way to recheck an accepted
     // operation without creating another job or session. Bound that recheck to one call; a second accepted answer
     // becomes an immediately retryable neutral failure instead of leaving this attempt permanently preparing.
-    accepted_recheck_result(run(hearth, sources, context, request_id, content, selection, replaces).await)
+    accepted_recheck_result(
+        run(hearth, sources, context, request_id, content, selection, replaces, delivery, false).await,
+    )
 }
 
 struct TrackChange<'a> {
@@ -1721,6 +1836,9 @@ async fn run_with_tracks(
             replaces: change.replaces,
             audio_track: change.audio,
             subtitle_track: change.subtitle,
+            delivery: None,
+            fresh: false,
+            allow_direct_native: false,
         },
     )
     .await
@@ -1733,6 +1851,9 @@ struct RunOptions<'a> {
     replaces: Option<&'a str>,
     audio_track: Option<u64>,
     subtitle_track: Option<i64>,
+    delivery: Option<&'a str>,
+    fresh: bool,
+    allow_direct_native: bool,
 }
 
 async fn run_inner(
@@ -1741,7 +1862,17 @@ async fn run_inner(
     context: &RunContext,
     options: RunOptions<'_>,
 ) -> Prepared {
-    let RunOptions { request_id, content, selection, replaces, audio_track, subtitle_track } = options;
+    let RunOptions {
+        request_id,
+        content,
+        selection,
+        replaces,
+        audio_track,
+        subtitle_track,
+        delivery,
+        fresh,
+        allow_direct_native,
+    } = options;
     let resolved;
     let content = if let Some(addon) = content.addon.as_ref() {
         let source = crate::read::resolve_playback_source(
@@ -1790,6 +1921,45 @@ async fn run_inner(
     let Some(imdb) = content.imdb.as_deref() else {
         return unavailable_result("not_found", "This source is unavailable.");
     };
+    if allow_direct_native
+        && audio_track.is_none()
+        && subtitle_track.is_none()
+        && content.receiver.is_none()
+        && supports_direct_native(&context.headers)
+    {
+        if let (Some(direct_config), Some(scout)) = (sources.direct_config, hearth.scout.as_ref()) {
+            let delivery_kind = delivery.unwrap_or("remote");
+            let request = den_scout::direct_native::DirectNativeRequest {
+                imdb: imdb.to_owned(),
+                season: content.season,
+                episode: content.episode,
+                source_option_id: (selection.mode == "explicit")
+                    .then(|| selection.source_option_id.clone())
+                    .flatten(),
+                audio: content.languages.audio.clone().unwrap_or_default(),
+                delivery: delivery_kind.to_owned(),
+                fresh,
+            };
+            let outcome = scout.direct_native(direct_config, &request).await;
+            let guest_has_host_fallback = sources.guest && sources.remux_scout.is_some();
+            if let Some(direct) = direct_native_prepared(outcome) {
+                let is_failure = matches!(direct, Prepared::Failed(_) | Prepared::Unavailable(_));
+                if !(is_failure && guest_has_host_fallback) {
+                    let client =
+                        context.headers.get("x-den-client").and_then(|v| v.to_str().ok()).unwrap_or("apple");
+                    eprintln!(
+                        "playback route: native direct file client={client} delivery={delivery_kind} fresh={fresh} outcome={}",
+                        direct_outcome_label(&direct)
+                    );
+                    return direct;
+                }
+            }
+            let client = context.headers.get("x-den-client").and_then(|v| v.to_str().ok()).unwrap_or("apple");
+            eprintln!(
+                "playback route: native direct file fallback=remux client={client} delivery={delivery_kind}"
+            );
+        }
+    }
     let body = legacy_playback_body(
         &context.headers,
         imdb,
@@ -2190,7 +2360,10 @@ fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) ->
     };
     let mut actions = if handle_closed { Vec::new() } else { vec!["close"] };
     if session.is_some() && matches!(prep.result, Prepared::Ready(_)) {
-        actions.extend(["renew", "replace", "select_tracks"]);
+        actions.extend(["renew", "replace"]);
+        if !is_direct_native(&prep.result) {
+            actions.push("select_tracks");
+        }
     }
     if let Some(failure) = failure {
         if failure.scope == "source" && session.is_some() {
@@ -2422,6 +2595,79 @@ fn valid_language_preferences(prefs: &LanguagePreferences) -> bool {
 
 fn valid_start_at(value: Option<f64>) -> bool {
     value.is_none_or(|seconds| seconds.is_finite() && seconds >= 0.0)
+}
+
+fn supports_direct_native(headers: &hyper::HeaderMap) -> bool {
+    let client = headers.get("x-den-client").and_then(|value| value.to_str().ok());
+    let version = headers
+        .get("x-den-client-version")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    matches!(client, Some("apple-tv" | "apple-mobile"))
+        && version.is_some_and(|v| v >= DIRECT_NATIVE_MIN_APPLE_VERSION)
+}
+
+fn is_direct_native(result: &Prepared) -> bool {
+    match result {
+        Prepared::Ready(value) => value.get("_neutralDirectNative").and_then(Value::as_bool) == Some(true),
+        _ => false,
+    }
+}
+
+fn direct_outcome_label(result: &Prepared) -> &'static str {
+    match result {
+        Prepared::Ready(_) => "ready",
+        Prepared::Preparing { .. } => "preparing",
+        Prepared::Unavailable(_) => "unavailable",
+        Prepared::Failed(_) => "failed",
+        Prepared::External(_) => "external",
+    }
+}
+
+fn direct_native_prepared(outcome: den_scout::direct_native::DirectNativeOutcome) -> Option<Prepared> {
+    use den_scout::direct_native::DirectNativeOutcome;
+
+    match outcome {
+        DirectNativeOutcome::Ready(result) => {
+            let expires = now_ms()
+                .saturating_add(DIRECT_NATIVE_DELIVERY_FOR.as_millis().min(u128::from(u64::MAX)) as u64);
+            let mut release = json!({"filename": result.filename});
+            if let Some(size) = result.size {
+                release["size"] = json!(size);
+            }
+            let mut value = json!({
+                "url": result.url,
+                "audioTracks": [],
+                "subtitles": [],
+                "_neutralExpiresAt": expires,
+                "_neutralDirectNative": true,
+                "release": release,
+            });
+            if let Some(group) = result.binge_group {
+                value["_neutralBingeGroup"] = json!(group);
+            }
+            Some(Prepared::Ready(value))
+        }
+        DirectNativeOutcome::Preparing { percent } => Some(Prepared::Preparing { percent }),
+        DirectNativeOutcome::NotFound => Some(unavailable_result("not_found", "This source is unavailable.")),
+        DirectNativeOutcome::SourceUnavailable { retry_after } => Some(Prepared::Failed(Failure {
+            code: "temporarily_unavailable",
+            scope: "source",
+            display: "This source is temporarily unavailable.",
+            retry_at: Some(now_ms().saturating_add(
+                retry_after.map_or(5_000, |d| d.as_millis().min(u128::from(u64::MAX)) as u64),
+            )),
+        })),
+        DirectNativeOutcome::ServiceUnavailable { retry_after } => Some(Prepared::Failed(Failure {
+            code: "service_unavailable",
+            scope: "service",
+            display: "Playback is temporarily unavailable.",
+            retry_at: Some(now_ms().saturating_add(
+                retry_after.map_or(5_000, |d| d.as_millis().min(u128::from(u64::MAX)) as u64),
+            )),
+        })),
+        DirectNativeOutcome::FallbackToRemux => None,
+    }
 }
 
 fn default_subtitle_languages(headers: &hyper::HeaderMap) -> Vec<String> {
@@ -3129,6 +3375,48 @@ mod tests {
         assert_eq!(
             representation(&transient, &auth(), Some(&session))["allowedActions"],
             json!(["close", "replace", "retry"])
+        );
+    }
+
+    #[test]
+    fn direct_native_gate_and_representation() {
+        let headers = |client: &str, version: &str| {
+            let mut map = hyper::HeaderMap::new();
+            map.insert("x-den-client", HeaderValue::from_str(client).unwrap());
+            map.insert("x-den-client-version", HeaderValue::from_str(version).unwrap());
+            map
+        };
+        assert!(!supports_direct_native(&headers("apple-tv", "1533")));
+        assert!(!supports_direct_native(&headers("apple-mobile", "1533")));
+        assert!(!supports_direct_native(&headers("web", "9999")));
+        assert!(supports_direct_native(&headers("apple-tv", "1534")));
+        assert!(supports_direct_native(&headers("apple-mobile", "1534")));
+
+        let ready = direct_native_prepared(den_scout::direct_native::DirectNativeOutcome::Ready(
+            den_scout::direct_native::DirectNativeResult {
+                url: "https://cdn.example/video.mkv".into(),
+                filename: "Show.S02E07.1080p.H.264.mkv".into(),
+                size: Some(1_500_000_000),
+                binge_group: Some("1080p-web-sdr-k83".into()),
+            },
+        ))
+        .expect("ready direct native");
+        assert!(is_direct_native(&ready));
+        let prep = preparation(ready);
+        let value = representation(&prep, &auth(), Some(&session()));
+        assert_eq!(value["availability"], "ready");
+        assert_eq!(value["delivery"]["url"], "https://cdn.example/video.mkv");
+        assert_eq!(value["allowedActions"], json!(["close", "renew", "replace"]));
+        assert_eq!(value["tracks"]["audio"], json!([]));
+        assert_eq!(value["tracks"]["subtitles"], json!([]));
+
+        let dead = direct_native_prepared(den_scout::direct_native::DirectNativeOutcome::NotFound)
+            .expect("not found");
+        let dead_rep = representation(&preparation(dead), &auth(), Some(&session()));
+        assert_eq!(dead_rep["allowedActions"], json!(["close", "replace"]));
+        assert_eq!(dead_rep["failure"]["code"], "not_found");
+        assert!(
+            direct_native_prepared(den_scout::direct_native::DirectNativeOutcome::FallbackToRemux).is_none()
         );
     }
 }

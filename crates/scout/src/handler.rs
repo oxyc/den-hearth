@@ -9,7 +9,7 @@
 mod discovery;
 mod playback;
 pub(crate) mod presentation;
-use discovery::{managed_audio_choice, managed_candidates};
+use discovery::{managed_audio_choice, managed_audio_rank, managed_candidates};
 #[cfg(test)]
 pub(crate) use presentation::queued_body;
 use presentation::{
@@ -50,6 +50,9 @@ use crate::coverage::{
 };
 use crate::decisionlog::{decision_line, log_rank_decision, play_decision, title_class, title_identity};
 use crate::deps::{Deps, ReqwestDoer};
+use crate::direct_native::{
+    is_native_hardware_playable, DirectNativeOutcome, DirectNativeRequest, DirectNativeResult,
+};
 use crate::hostlimit::{new_host_limiter, HostLimiter};
 use crate::id::{parse_stream_id, StreamId};
 use crate::indexerconfig::Flight;
@@ -1102,6 +1105,27 @@ impl Handler {
         .await
     }
 
+    /// Resolve one title to a verified direct HTTPS file URL for native Apple AetherEngine playback.
+    /// Falls back to Remux when the release requires software decode/exotic demuxing or remote single-IP
+    /// debrid protection applies.
+    pub async fn direct_native(
+        &self,
+        config_blob: &str,
+        request: &DirectNativeRequest,
+    ) -> DirectNativeOutcome {
+        let Some(config) = self.inner.open_config(config_blob) else {
+            return DirectNativeOutcome::FallbackToRemux;
+        };
+        if !config.scope.is_empty() {
+            return DirectNativeOutcome::FallbackToRemux;
+        }
+        crate::runtime::scope(
+            self.inner.deps.runtime.clone(),
+            self.inner.direct_native(config_blob, &config, request),
+        )
+        .await
+    }
+
     /// How TorBox stands for one install, in the terms Scout's play and probe routes answer in, for a caller that
     /// answers playback outside those routes (Hearth's `/playback`). Reads the same health the routes' gate does,
     /// without taking a due recovery probe: that stays with the play the caller goes on to make. `None` when the
@@ -1564,6 +1588,157 @@ impl Inner {
             }
         }
         Err(ManagedHlsError::NotFound)
+    }
+
+    async fn direct_native(
+        self: &Arc<Self>,
+        config_blob: &str,
+        config: &Config,
+        request: &DirectNativeRequest,
+    ) -> DirectNativeOutcome {
+        if request.delivery != "lan"
+            && (config.debrid.is_empty() || !config.debrid.iter().all(|a| a.service == DebridService::TorBox))
+        {
+            return DirectNativeOutcome::FallbackToRemux;
+        }
+        let (kind, raw_id) = match (request.season, request.episode) {
+            (None, None) => ("movie", format!("{}.json", request.imdb)),
+            (Some(season), Some(episode)) => ("series", format!("{}:{season}:{episode}.json", request.imdb)),
+            _ => return DirectNativeOutcome::NotFound,
+        };
+        let Some(sid) = parse_stream_id(kind, &raw_id) else {
+            return DirectNativeOutcome::NotFound;
+        };
+        let deadline = Self::deadline_in(self.deps.scrape_timeout + LIST_BUILD_SLACK);
+        let list = self
+            .rank_list(
+                deadline,
+                config,
+                &sid,
+                None,
+                RankOpts {
+                    client: None,
+                    check_cache: true,
+                    rid: "",
+                    audio: &request.audio,
+                    fresh: false,
+                    answer_early: false,
+                    allow_cinema_recordings: false,
+                },
+            )
+            .await;
+        let explicit = request.source_option_id.as_deref();
+        let mut candidates: Vec<&RawStream> = if let Some(wanted) = explicit {
+            list.ranked
+                .iter()
+                .filter(|candidate| source_option_id(config_blob, &sid, candidate) == wanted)
+                .collect()
+        } else {
+            let mut list_candidates: Vec<&RawStream> = list
+                .ranked
+                .iter()
+                .filter(|candidate| {
+                    (candidate.cached || candidate.locator.direct().is_some())
+                        && is_native_hardware_playable(candidate)
+                })
+                .collect();
+            if !request.audio.is_empty() {
+                list_candidates.sort_by_key(|candidate| managed_audio_rank(candidate, &request.audio));
+            }
+            list_candidates.truncate(5);
+            list_candidates
+        };
+        if candidates.is_empty() {
+            return DirectNativeOutcome::FallbackToRemux;
+        }
+        if explicit.is_some() && !is_native_hardware_playable(candidates[0]) {
+            return DirectNativeOutcome::FallbackToRemux;
+        }
+        let uri = if request.fresh { "/?fresh=1" } else { "/" };
+        for candidate in candidates.drain(..) {
+            let mut target = PlayTarget {
+                locator: candidate.locator.clone(),
+                season: season_ptr(&sid),
+                episode: episode_ptr(&sid),
+                title: candidate.title.clone(),
+                imdb: sid.imdb.clone(),
+                ..Default::default()
+            };
+            if let Some(size) = candidate.size_bytes.filter(|size| *size > 0) {
+                target.release_size = size;
+            }
+            let req = Request::builder().method(Method::GET).uri(uri).body(Bytes::new()).expect("static req");
+            let mut phases = String::new();
+            let resp = self.resolve_play(&req, config, &target, &mut phases).await;
+            match resp.status() {
+                StatusCode::FOUND => {
+                    let Some(location) =
+                        resp.headers().get(http::header::LOCATION).and_then(|v| v.to_str().ok())
+                    else {
+                        return DirectNativeOutcome::FallbackToRemux;
+                    };
+                    if !location.starts_with("https://") {
+                        return DirectNativeOutcome::FallbackToRemux;
+                    }
+                    let group = crate::label::binge_group_of(candidate);
+                    return DirectNativeOutcome::Ready(DirectNativeResult {
+                        url: location.to_owned(),
+                        filename: candidate.title.clone(),
+                        size: candidate.size_bytes.filter(|size| *size > 0),
+                        binge_group: (!group.is_empty()).then_some(group),
+                    });
+                }
+                StatusCode::ACCEPTED => {
+                    let body = http_body_util::BodyExt::collect(resp.into_body())
+                        .await
+                        .ok()
+                        .map(|collected| collected.to_bytes())
+                        .unwrap_or_default();
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok();
+                    let percent = parsed
+                        .as_ref()
+                        .and_then(|v| v.get("progress"))
+                        .and_then(serde_json::Value::as_f64)
+                        .filter(|p| p.is_finite())
+                        .map(|p| (p.clamp(0.0, 1.0) * 100.0).round() as u64);
+                    return DirectNativeOutcome::Preparing { percent };
+                }
+                StatusCode::NOT_FOUND => {
+                    if explicit.is_some() {
+                        return DirectNativeOutcome::NotFound;
+                    }
+                }
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    let retry_after = resp
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .map(Duration::from_secs);
+                    let body = http_body_util::BodyExt::collect(resp.into_body())
+                        .await
+                        .ok()
+                        .map(|collected| collected.to_bytes())
+                        .unwrap_or_default();
+                    let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok();
+                    let code =
+                        parsed.as_ref().and_then(|v| v.get("error")).and_then(serde_json::Value::as_str);
+                    let scope =
+                        parsed.as_ref().and_then(|v| v.get("scope")).and_then(serde_json::Value::as_str);
+                    let service_scoped =
+                        matches!(code, Some("debrid_down" | "scout_busy" | "reserved_for_play"))
+                            || (code == Some("store_unavailable") && scope == Some("account"));
+                    if service_scoped {
+                        return DirectNativeOutcome::ServiceUnavailable { retry_after };
+                    }
+                    if explicit.is_some() {
+                        return DirectNativeOutcome::SourceUnavailable { retry_after };
+                    }
+                }
+                _ => return DirectNativeOutcome::FallbackToRemux,
+            }
+        }
+        DirectNativeOutcome::FallbackToRemux
     }
 
     // --- routing ----------------------------------------------------------------------------------------

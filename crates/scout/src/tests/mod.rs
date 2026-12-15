@@ -19,6 +19,7 @@ mod dead_swarm;
 mod debrid_health;
 mod decisionlog;
 mod deps;
+mod direct_native;
 mod diskcache;
 mod early_answer;
 mod extra;

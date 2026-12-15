@@ -83,7 +83,7 @@ fn wanted_language(language: &str, wanted: &[String]) -> bool {
         && wanted.iter().any(|wanted| crate::probe::clean_lang(wanted.as_bytes()) == language)
 }
 
-fn managed_audio_rank(stream: &RawStream, wanted: &[String]) -> u8 {
+pub(super) fn managed_audio_rank(stream: &RawStream, wanted: &[String]) -> u8 {
     if let Some(probe) = &stream.probe {
         if probe.audio.iter().any(|language| wanted_language(language, wanted)) {
             return 0;

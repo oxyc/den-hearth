@@ -14,6 +14,7 @@ mod continuity;
 pub mod coverage;
 pub mod decisionlog;
 pub mod deps;
+pub mod direct_native;
 pub mod diskcache;
 pub mod handler;
 pub mod hostlimit;
