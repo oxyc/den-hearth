@@ -26,11 +26,11 @@ fn mock_stream(hash_char: &str, title: &str) -> RawStream {
 }
 
 #[tokio::test]
-async fn direct_native_resolves_caches_renews_and_falls_back_for_unsupported_codecs() {
+async fn direct_native_resolves_caches_renews_and_delivers_all_aether_formats() {
     let good = mock_stream("a", "Show.S02E07.1080p.WEB-DL.H.264-K83.mkv");
-    let av1 = mock_stream("b", "Show.S02E07.1080p.WEB-DL.AV1-GRP.mkv");
-    let dead = mock_stream("c", "Show.S02E07.1080p.WEB-DL.H.264-DEAD.mkv");
-    let streams = vec![good.clone(), av1.clone(), dead.clone()];
+    let avi = mock_stream("b", "Show.S02E07.DVDRip.XviD-GRP.avi");
+    let av1 = mock_stream("c", "Show.S02E07.1080p.WEB-DL.AV1-GRP.mkv");
+    let streams = vec![good.clone(), avi.clone(), av1.clone()];
 
     let store = Arc::new(TallyStore {
         svc: DebridService::TorBox,
@@ -43,6 +43,7 @@ async fn direct_native_resolves_caches_renews_and_falls_back_for_unsupported_cod
     let cfg = valid_blob();
     let sid = parse_stream_id("series", "tt33043892:2:7.json").unwrap();
     let good_id = source_option_id(&cfg, &sid, &good);
+    let avi_id = source_option_id(&cfg, &sid, &avi);
     let av1_id = source_option_id(&cfg, &sid, &av1);
 
     let doer = Arc::new(MockDoer(|_| Ok(resp(206, "x"))));
@@ -97,10 +98,20 @@ async fn direct_native_resolves_caches_renews_and_falls_back_for_unsupported_cod
     assert_eq!(renewed_res.url, "https://cdn.example/minted-2.mkv");
     assert_eq!(store.resolves.load(Ordering::SeqCst), 2);
 
-    // AV1 release falls back to Remux HLS instead of direct native delivery.
+    // AVI and AV1 releases deliver directly to AetherEngine instead of failing on Remux.
+    let avi_out =
+        h.direct_native(&cfg, &DirectNativeRequest { source_option_id: Some(avi_id), ..req.clone() }).await;
+    let DirectNativeOutcome::Ready(avi_res) = avi_out else {
+        panic!("expected Ready for AVI, got {avi_out:?}")
+    };
+    assert_eq!(avi_res.filename, "Show.S02E07.DVDRip.XviD-GRP.avi");
+
     let av1_out =
         h.direct_native(&cfg, &DirectNativeRequest { source_option_id: Some(av1_id), ..req.clone() }).await;
-    assert_eq!(av1_out, DirectNativeOutcome::FallbackToRemux);
+    let DirectNativeOutcome::Ready(av1_res) = av1_out else {
+        panic!("expected Ready for AV1, got {av1_out:?}")
+    };
+    assert_eq!(av1_res.filename, "Show.S02E07.1080p.WEB-DL.AV1-GRP.mkv");
 }
 
 #[tokio::test]
