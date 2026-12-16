@@ -76,7 +76,7 @@ async fn den_source_list_is_localized_stable_additive_and_read_only() {
     );
     let first = &english["streams"][0];
     assert_eq!(first["name"], "4K • WEB-DL • HDR • 18 GB");
-    assert_eq!(first["description"], "TorBox · 100 seeders · Ready");
+    assert_eq!(first["description"], "TorBox · Ready");
     assert_eq!(first["denSource"]["readiness"], "ready");
     assert_eq!(first["denSource"]["actions"], serde_json::json!(["play"]));
     assert_eq!(first["denSource"]["media"]["sizeBytes"], 18 * (1_i64 << 30));
@@ -102,7 +102,7 @@ async fn den_source_list_is_localized_stable_additive_and_read_only() {
     let swedish = get(&h, &den_path(&config, "sv-SE", 1), &[]).await;
     let swedish: serde_json::Value = serde_json::from_str(&body_str(&swedish)).expect("Swedish source list");
     assert_eq!(swedish["denSourcePresentation"]["interfaceLocale"], "sv-SE");
-    assert_eq!(swedish["streams"][0]["description"], "TorBox · 100 seedare · Klar");
+    assert_eq!(swedish["streams"][0]["description"], "TorBox · Klar");
     assert_eq!(swedish["streams"][0]["denSource"]["sourceOptionId"], source_id);
 
     assert!(counters.cache_checks.load(Ordering::SeqCst) >= 3, "the existing read-only cache check ran");

@@ -94,6 +94,9 @@ struct TicketWire<'a> {
     rt: Cow<'a, str>,
     #[serde(skip_serializing_if = "is_empty")]
     tt: Cow<'a, str>,
+    /// The seeders the indexer listed, absent when it listed none. A play reads a listed 0 as a dead swarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sd: Option<i64>,
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -105,7 +108,7 @@ fn is_empty(v: &str) -> bool {
 }
 
 /// `TicketWire`'s field names, as the JSON spells them.
-const WIRE_KEYS: [&str; 13] = ["h", "u", "f", "s", "e", "d", "x", "i", "p", "scope", "z", "rt", "tt"];
+const WIRE_KEYS: [&str; 14] = ["h", "u", "f", "s", "e", "d", "x", "i", "p", "scope", "z", "rt", "tt", "sd"];
 
 /// Whether `json` is an object whose every key is one of `WIRE_KEYS`, spelled exactly, and none repeats. Anything
 /// else (another spelling, an unknown key, a duplicate, not an object, not JSON) answers false and is left to the
@@ -233,6 +236,7 @@ impl TicketKeys {
             z: target.release_size,
             rt: Cow::Borrowed(&target.title),
             tt: Cow::Borrowed(&target.imdb),
+            sd: target.seeders,
         };
         // Tickets are minted with the first key, as Go's aeads[0].
         let aead = XChaCha20Poly1305::new(&self.keys[0].into());
@@ -284,6 +288,7 @@ impl TicketKeys {
             ("z", &LEAF),
             ("rt", &LEAF),
             ("tt", &LEAF),
+            ("sd", &LEAF),
         ]);
         // A ticket this process minted spells every key exactly, once, and then folding changes nothing: it reads
         // straight into the struct, where the folding path builds a `Value` of 20-odd allocations first.
@@ -338,6 +343,7 @@ impl TicketKeys {
             release_size: w.z.max(0),
             title: w.rt.into_owned(),
             imdb: w.tt.into_owned(),
+            seeders: w.sd,
         };
         Ok((config, target))
     }

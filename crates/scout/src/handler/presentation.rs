@@ -249,16 +249,6 @@ pub(crate) fn source_presentation_fields(
     if let Some(service) = truth.held_by(stream.locator.dedupe_key()).first().copied() {
         description.push(service.display_name().to_owned());
     }
-    if let Some(seeders) = stream.seeders {
-        let seeders = if swedish {
-            format!("{seeders} seedare")
-        } else if seeders == 1 {
-            "1 seeder".to_owned()
-        } else {
-            format!("{seeders} seeders")
-        };
-        description.push(seeders);
-    }
     description.push(readiness_text(readiness, swedish).to_owned());
 
     PresentedSource {

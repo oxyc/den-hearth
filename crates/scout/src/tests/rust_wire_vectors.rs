@@ -238,6 +238,7 @@ fn mint() -> Vec<Line> {
                 release_size: 8_589_934_592,
                 title: "Some.Movie.2160p.REMUX-GRP".to_owned(),
                 imdb: "tt0111161".to_owned(),
+                seeders: None,
             },
         ),
         ("availability_scope", &rotated, cfg(1, "", 0, "availability"), t(H40)),

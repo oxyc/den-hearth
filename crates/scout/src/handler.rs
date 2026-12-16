@@ -731,6 +731,7 @@ fn to_stremio_stream(
         // the release instead of keying on shortHash(InfoHash) alone.
         title: s.title.clone(),
         imdb: sid.imdb.clone(),
+        seeders: s.seeders,
         ..Default::default()
     };
     if let Some(n) = s.size_bytes.filter(|n| *n > 0) {
@@ -1019,6 +1020,8 @@ pub(crate) struct Inner {
     /// Playback links minted in the last few minutes, so /play can serve a repeat without asking the
     /// debrid again. Filled by /play and by the probe fan-out, which mints one per probed release anyway.
     pub(crate) links: LinkMemo,
+    /// When a viewer first waited on each release, for the dead-swarm rule (`deadswarm`).
+    pub(crate) play_waits: crate::deadswarm::PlayWaits,
     /// The play-ticket keys (ticket.go). None when no CONFIG_KEY is set, which leaves stream lists on the
     /// legacy /<config>/play URLs.
     tickets: Option<TicketKeys>,
@@ -1060,6 +1063,12 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl Handler {
+    /// The handler's state, for a test that stands at a point of a wait.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
+    }
+
     /// Open the opaque content locator emitted by this combined-addon handler, scoped to the same config.
     pub fn open_content_ref(
         &self,
@@ -1417,6 +1426,7 @@ impl Inner {
             fresh: Mutex::new(FreshGate::default()),
             avail_in_flight: Mutex::new(HashSet::new()),
             links: LinkMemo::default(),
+            play_waits: crate::deadswarm::PlayWaits::default(),
             legacy_play_noted: AtomicBool::new(false),
             list_cache,
             partial_list_cache,
@@ -1654,6 +1664,7 @@ impl Inner {
                 episode: episode_ptr(&sid),
                 title: candidate.title.clone(),
                 imdb: sid.imdb.clone(),
+                seeders: candidate.seeders,
                 ..Default::default()
             };
             if let Some(size) = candidate.size_bytes.filter(|size| *size > 0) {

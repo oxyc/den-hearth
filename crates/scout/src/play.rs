@@ -22,6 +22,9 @@ pub struct PlayTarget {
     /// decision line simply omits (see decisionlog.go) rather than asserting an identity it does not have.
     pub title: String,
     pub imdb: String,
+    /// The seeders the indexer listed for this release, None when it reported none. Only a ticket carries it;
+    /// a viewer's play uses a listed 0 to answer a dead swarm without the usual grace (see `deadswarm`).
+    pub seeders: Option<i64>,
 }
 
 /// The only shape an infohash may take on the way in: 32 characters for base32, 40 for hex, lower-cased
