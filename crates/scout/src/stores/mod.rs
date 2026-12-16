@@ -74,6 +74,9 @@ pub struct ResolveTarget {
     /// release it is about instead of keying on shortHash(InfoHash) alone.
     pub title: String,
     pub imdb: String,
+    /// The seeders the indexer listed for the release, from the play ticket. Stores never read it; /play does,
+    /// to tell a swarm the indexer already knew was empty from one still being found.
+    pub listed_seeders: Option<i64>,
 }
 
 /// The complete answer to a store status enquiry.

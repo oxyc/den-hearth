@@ -12,6 +12,7 @@ pub mod client_names;
 pub mod config;
 mod continuity;
 pub mod coverage;
+pub mod deadswarm;
 pub mod decisionlog;
 pub mod deps;
 pub mod direct_native;

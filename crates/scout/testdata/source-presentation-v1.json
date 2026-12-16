@@ -16,7 +16,7 @@
       "holder": "torbox",
       "expected": {
         "name": "4K • WEB-DL • HDR • 12 GB",
-        "description": "TorBox · 37 seeders · Ready",
+        "description": "TorBox · Ready",
         "readiness": "ready",
         "actions": ["play"]
       }
@@ -27,7 +27,7 @@
       "stream": {"cached": false, "held": true, "cacheKnown": true, "seeders": 1},
       "expected": {
         "name": "4K • WEB-DL • HDR • 12 GB",
-        "description": "1 seedare · Förbereder källan",
+        "description": "Förbereder källan",
         "readiness": "preparing",
         "actions": []
       }
@@ -49,7 +49,7 @@
       "stream": {"cached": false, "held": false, "cacheKnown": true, "seeders": 0},
       "expected": {
         "name": "4K • WEB-DL • HDR • 12 GB",
-        "description": "0 seeders · Not available yet",
+        "description": "Not available yet",
         "readiness": "unavailable",
         "actions": []
       }

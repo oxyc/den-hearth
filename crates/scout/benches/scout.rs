@@ -201,6 +201,7 @@ fn ticket_inputs() -> (TicketKeys, Config, PlayTarget) {
         release_size: 4 << 30,
         title: "Show.S01E05.1080p.WEB-DL.DDP5.1.H.264-NTb".to_owned(),
         imdb: "tt0944947".to_owned(),
+        seeders: None,
     };
     (keys, config, target)
 }
