@@ -77,11 +77,11 @@ RUN set -eux; \
 # PyInstaller build and its second bundled Python alongside the system Python the resolver needs.
 # Bump YTDLP_VERSION to update (YouTube changes often — that's the whole maintenance burden, and
 # it's yt-dlp's, not ours).
-ARG YTDLP_VERSION=2026.12.06
+ARG YTDLP_VERSION=2026.12.12
 # SHA256 from the release's SHA2-256SUMS. Verifying the download is the supply-chain guard — there
 # is no package-manager advisory database involved. Kept in lockstep with YTDLP_VERSION by
 # .github/workflows/ytdlp-update.yml.
-ARG YTDLP_SHA256_ZIPAPP=72dc239eb5d7706361f166198753981d5353ef2d44672d0a5034a57ce595b26d
+ARG YTDLP_SHA256_ZIPAPP=64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf
 RUN set -eux; \
     curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" \
       -o /usr/local/bin/yt-dlp; \
