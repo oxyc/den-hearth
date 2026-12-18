@@ -4,7 +4,7 @@
 //! probed file lives under. Go also hangs `hydrateKnownSizes`, `probeTop` and `probeBehind` on the handler (they read
 //! its singleflight, link memo and store factory); those belong to handler.rs, and take these as their parts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -114,31 +114,69 @@ pub(crate) fn apply_known_size(s: &mut RawStream, known: i64) {
 /// Go `hydratePackOnlySizes` runs last of the three size passes, for whatever hydrateProbeFacts and
 /// hydrateKnownSizes left untouched: a release whose declared size has NOT been shown to be the episode's
 /// own by either a probe or a store's file list. Most such releases are a genuine single-episode file and
-/// the indexer's number for them is correct, as it always was — this only acts on the ones whose own
+/// the indexer's number for them is correct, as it always was. It acts first on the ones whose own
 /// title says otherwise (unresolvedSeasonPack, season.go): a season named with no episode at all, or a
 /// multi-episode range that merely spans this one. For those, the number is demonstrably the PACK's, not
 /// the episode's, and showing it as a plain "68 GB" states something false. SizeBytes becomes unknown
 /// (None) — which rank.go already treats as "don't know", earning no size bonus and never tripping a
 /// MaxSizeGB budget — rather than wrong, and PackSizeBytes keeps the number as what it actually is.
+///
+/// A title that names exactly this episode does not make the number the episode's either: some indexers and debrid
+/// addons name a stream by the file it plays and still send the whole torrent's byte count as
+/// `behaviorHints.videoSize`. Two facts catch that without a guess. When the same release (the same file name)
+/// was measured elsewhere in the list and this number is a pack's multiple of it, the measured size is this file's
+/// too and the number is the pack's. Otherwise a direct link whose number is big enough to be a pack's
+/// (`CACHED_FILES_MIN_BYTES`) keeps no size: nothing can measure a link before it is played (it has no hash to list
+/// files for and is never probed), so its source's number is all there is, and that number has been the torrent's.
 pub(crate) fn hydrate_pack_only_sizes(
     streams: &mut [RawStream],
     sid: Option<&StreamId>,
     known: &HashSet<usize>,
 ) {
     let Some(sid) = sid.filter(|sid| sid.has_ep) else { return };
-    for (i, s) in streams.iter_mut().enumerate() {
-        if s.size_bytes.is_none() || s.pack_size_bytes.is_some() {
-            continue; // nothing to demote, or already named a pack by an earlier pass
+    let is_measured = |i: usize, s: &RawStream| {
+        s.probe.as_ref().is_some_and(|p| p.size_bytes > 0) || s.size_only_probe || known.contains(&i)
+    };
+    let mut measured_by_name: HashMap<String, i64> = HashMap::new();
+    for (i, s) in streams.iter().enumerate() {
+        if let Some(size) = s.size_bytes.filter(|_| is_measured(i, s)) {
+            measured_by_name.entry(release_name_key(&s.title)).or_insert(size);
         }
-        let measured =
-            s.probe.as_ref().is_some_and(|p| p.size_bytes > 0) || s.size_only_probe || known.contains(&i);
-        if measured {
-            continue; // a probe or a store's file list read this file's own size, whatever the title names
+    }
+    for (i, s) in streams.iter_mut().enumerate() {
+        let Some(size) = s.size_bytes else { continue };
+        if s.pack_size_bytes.is_some() || is_measured(i, s) {
+            // already named a pack by an earlier pass, or a probe or a store's file list read this file's own
+            // size, whatever the title names
+            continue;
         }
         if crate::season::unresolved_season_pack(&s.title, sid.season, sid.episode) {
             s.pack_size_bytes = s.size_bytes.take();
+        } else if let Some(&file) = measured_by_name
+            .get(&release_name_key(&s.title))
+            .filter(|&&file| size as f64 >= file as f64 * PACK_SIZE_RATIO)
+        {
+            s.pack_size_bytes = Some(size);
+            s.size_bytes = Some(file);
+        } else if s.locator.direct().is_some() && size >= CACHED_FILES_MIN_BYTES {
+            s.size_bytes = None;
         }
     }
+}
+
+/// A release's file name with its spelling folded away: `Show.S01E01.H.265-GRP.mkv` and `Show S01E01 H 265-GRP.mkv`
+/// name the same file. Lowercased alphanumeric runs, and no trailing video extension.
+fn release_name_key(title: &str) -> String {
+    let lower = title.to_lowercase();
+    let mut words: Vec<&str> =
+        lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words
+        .last()
+        .is_some_and(|w| matches!(*w, "mkv" | "mp4" | "m4v" | "avi" | "ts" | "m2ts" | "webm" | "mov"))
+    {
+        words.pop();
+    }
+    words.join(" ")
 }
 
 /// How many releases one list build may ask TorBox's cache check to list the files of: the ones a viewer is
