@@ -1253,7 +1253,9 @@ pub(crate) async fn scrape_covered_until(
 }
 
 /// Go `dedupe` by infohash (or by link, `SourceLocator::dedupe_key`), merging the richest facts (fill missing
-/// fileIdx/size, max seeders); first-seen order preserved.
+/// fileIdx, max seeders, the smaller size); first-seen order preserved. Two sources that name the same torrent with
+/// different sizes disagree because one counted the file and the other the whole torrent, and a file is never
+/// larger than the torrent holding it: the smaller number is the file's.
 pub(crate) fn dedupe(seeds: Vec<RawStream>) -> Vec<RawStream> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<RawStream> = Vec::new();
@@ -1265,8 +1267,8 @@ pub(crate) fn dedupe(seeds: Vec<RawStream>) -> Vec<RawStream> {
             {
                 *kept = Some(idx);
             }
-            if e.size_bytes.is_none() && s.size_bytes.is_some() {
-                e.size_bytes = s.size_bytes;
+            if let Some(size) = s.size_bytes.filter(|&n| e.size_bytes.is_none_or(|kept| n < kept)) {
+                e.size_bytes = Some(size);
             }
             if s.seeders.unwrap_or(0) > e.seeders.unwrap_or(0) {
                 e.seeders = s.seeders;

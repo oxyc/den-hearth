@@ -2283,7 +2283,7 @@ const CACHED_FILES_EMPTY_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Where `learn_cached_files` remembers a hash's file list. Not scoped by account: it describes the torrent, which
 /// is the same for every account, and holds nothing of the account's.
-fn cached_files_key(info_hash: &str) -> String {
+pub(crate) fn cached_files_key(info_hash: &str) -> String {
     format!("torbox:cachedfiles:v1:{info_hash}")
 }
 
