@@ -987,14 +987,17 @@ fn project_streams(
         let link = rank.map(|rank| &links[rank]);
         let executable = link.is_some() || source_executable(raw_stream, dispatch);
         dispatchable |= executable;
-        let (readiness, actions) = if executable && stream.get("denSource").is_some() {
+        // `availability` travels with the readiness it was stated beside, exactly as given.
+        let (readiness, availability, actions) = if executable && stream.get("denSource").is_some() {
             (
                 stream["denSource"]["readiness"].as_str().unwrap_or("unknown"),
+                stream["denSource"].get("availability"),
                 stream["denSource"]["actions"].as_array().cloned().unwrap_or_default(),
             )
         } else if let Some(link) = link {
             (
                 link.den_source["readiness"].as_str().unwrap_or("unknown"),
+                link.den_source.get("availability"),
                 link.den_source["actions"].as_array().cloned().unwrap_or_default(),
             )
         } else if stream.get("denSource").is_some()
@@ -1003,17 +1006,24 @@ fn project_streams(
                 .as_array()
                 .is_some_and(|actions| actions.iter().any(|action| action == "play"))
         {
-            (stream["denSource"]["readiness"].as_str().unwrap_or("unknown"), Vec::new())
+            (
+                stream["denSource"]["readiness"].as_str().unwrap_or("unknown"),
+                stream["denSource"].get("availability"),
+                Vec::new(),
+            )
         } else if !executable {
-            ("unavailable", Vec::new())
+            ("unavailable", None, Vec::new())
         } else {
-            ("ready", vec![json!("play")])
+            ("ready", None, vec![json!("play")])
         };
         let mut source = json!({
             "sourceOptionId":id,
             "readiness":readiness,
             "actions":actions
         });
+        if let Some(availability) = availability {
+            source["availability"] = availability.clone();
+        }
         for key in ["name", "description"] {
             if let Some(value) = stream.get(key) {
                 source[key] = value.clone();
@@ -1793,7 +1803,7 @@ mod tests {
             &addon(),
             &request,
             &json!({"streams":[{
-            "name":"1080p","description":"Preparing","denSource":{"sourceOptionId":"src_provider","readiness":"preparing","actions":[],"media":{"container":"mp4"}},
+            "name":"1080p","description":"Preparing","denSource":{"sourceOptionId":"src_provider","readiness":"preparing","availability":"weak","actions":[],"media":{"container":"mp4"}},
             "subtitles":[{"id":"embedded-es","lang":"spa","url":"https://media.invalid/es.vtt"}],
             "behaviorHints":{"bingeGroup":"stock-1080p","videoSize":734003200,"countryWhitelist":["ury"]}
         },{"title":"Legacy","url":"https://media.invalid/episode.m3u8"},{"name":"Watch","externalUrl":"https://watch.invalid/title/7"}]}),
@@ -1801,6 +1811,11 @@ mod tests {
             None,
         );
         assert_eq!(streams["sources"][0]["readiness"], "preparing");
+        assert_eq!(streams["sources"][0]["availability"], "weak", "the tier is preserved exactly");
+        assert_eq!(
+            streams["sources"][1]["availability"], "instant",
+            "Scout's facts for a direct link: {streams}"
+        );
         assert_eq!(streams["sources"][0]["media"]["sizeBytes"], 734003200);
         assert_eq!(streams["sources"][0]["subtitles"][0]["language"], "spa");
         assert_eq!(streams["sources"][0]["behavior"]["bingeGroup"], "stock-1080p");
