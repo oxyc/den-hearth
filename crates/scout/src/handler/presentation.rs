@@ -8,6 +8,10 @@ use serde::Deserialize;
 const SOURCE_PRESENTATION_VERSION: i64 = 1;
 const MINIMUM_SOURCE_PRESENTATION_CLIENT: i64 = 1;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+/// Listed seeders from which a release that needs preparing is `strong`: it fetches quickly and reliably.
+const STRONG_SEEDERS: i64 = 50;
+/// Listed seeders from which it is `fair`. Fewer than this, but at least one, is `weak`; none is `unavailable`.
+const FAIR_SEEDERS: i64 = 10;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SourcePresentationRequest {
@@ -28,6 +32,8 @@ pub(crate) struct DenSource {
     source_option_id: String,
     content_ref: String,
     readiness: Readiness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    availability: Option<Availability>,
     actions: Vec<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
     media: Option<SourceMedia>,
@@ -40,6 +46,18 @@ enum Readiness {
     Preparing,
     Unavailable,
     Unknown,
+}
+
+/// How readily a source plays (den-spec source-presentation-v1): the client's neutral tier, which says nothing of
+/// how Scout knows.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Availability {
+    Instant,
+    Strong,
+    Fair,
+    Weak,
+    Unavailable,
 }
 
 #[derive(Serialize)]
@@ -238,6 +256,7 @@ pub(crate) fn source_presentation_fields(
     content_ref: String,
 ) -> PresentedSource {
     let readiness = readiness(stream);
+    let availability = availability(readiness, stream);
     let swedish =
         request.interface_locale.split('-').next().is_some_and(|tag| tag.eq_ignore_ascii_case("sv"));
     let name = if attributes.label == "Stream" {
@@ -258,32 +277,53 @@ pub(crate) fn source_presentation_fields(
             source_option_id,
             content_ref,
             readiness,
-            actions: actions(readiness, stream),
+            availability,
+            actions: actions(readiness, availability),
             media: source_media(stream, attributes),
         },
     }
 }
 
 /// The `denSource` facts Scout states about a release listed outside its own stream list: `readiness`, the
-/// `actions` it allows and, when anything is known, `media`. No `sourceOptionId` or `contentRef`: those name a place
-/// in Scout's own lists, and the caller's list names its own.
+/// `actions` it allows and, when known, `availability` and `media`. No `sourceOptionId` or `contentRef`: those name
+/// a place in Scout's own lists, and the caller's list names its own.
 pub(crate) fn den_source_facts(stream: &RawStream) -> serde_json::Value {
     let readiness = readiness(stream);
-    let mut facts = json!({"readiness": readiness, "actions": actions(readiness, stream)});
+    let availability = availability(readiness, stream);
+    let mut facts = json!({"readiness": readiness, "actions": actions(readiness, availability)});
+    if let Some(availability) = availability {
+        facts["availability"] = json!(availability);
+    }
     if let Some(media) = source_media(stream, &crate::attributes::stream_attributes_ref(stream)) {
         facts["media"] = json!(media);
     }
     facts
 }
 
-/// A release the upstream reports with zero seeders stays `unavailable` but is not offered `prepare`: nothing can
-/// download it, so the preparation could never finish. Unreported seeders keep `prepare`.
-fn actions(readiness: Readiness, stream: &RawStream) -> Vec<Action> {
+/// A release that cannot be fetched (`Availability::Unavailable`) stays `unavailable` but is not offered `prepare`:
+/// the preparation could never finish. Unreported seeders keep `prepare`.
+fn actions(readiness: Readiness, availability: Option<Availability>) -> Vec<Action> {
     match readiness {
         Readiness::Ready => vec![Action::Play],
-        Readiness::Unavailable if stream.seeders == Some(0) => Vec::new(),
+        Readiness::Unavailable if availability == Some(Availability::Unavailable) => Vec::new(),
         Readiness::Unavailable => vec![Action::Prepare],
         Readiness::Preparing | Readiness::Unknown => Vec::new(),
+    }
+}
+
+/// The one place a source's tier is decided. A ready source (a debrid cache hit, or a direct link, which `claim`
+/// always marks ready) is `instant`. A release that needs preparing is tiered by the seeders its indexer listed:
+/// none means nothing can fetch it. Unreported seeders, or readiness nobody could check, give no tier.
+fn availability(readiness: Readiness, stream: &RawStream) -> Option<Availability> {
+    match readiness {
+        Readiness::Ready => Some(Availability::Instant),
+        Readiness::Unknown => None,
+        Readiness::Preparing | Readiness::Unavailable => Some(match stream.seeders? {
+            seeders if seeders >= STRONG_SEEDERS => Availability::Strong,
+            seeders if seeders >= FAIR_SEEDERS => Availability::Fair,
+            seeders if seeders >= 1 => Availability::Weak,
+            _ => Availability::Unavailable,
+        }),
     }
 }
 
