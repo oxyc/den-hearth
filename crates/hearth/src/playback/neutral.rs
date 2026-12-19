@@ -141,6 +141,7 @@ struct Content {
     playable: Option<Value>,
     max_bitrate: Option<u64>,
     delivery_mode: Option<DeliveryMode>,
+    native_player: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -725,6 +726,7 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
             playable: None,
             max_bitrate: None,
             delivery_mode: None,
+            native_player: false,
         });
     }
     let addon = open_addon_content_ref(&hearth.playback, owner, sources.scope_config, value)?;
@@ -740,6 +742,7 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
         playable: None,
         max_bitrate: None,
         delivery_mode: None,
+        native_player: false,
     })
 }
 
@@ -759,6 +762,7 @@ async fn retain_managed_identity(
     let playable = content.playable.clone();
     let max_bitrate = content.max_bitrate;
     let delivery_mode = content.delivery_mode;
+    let native_player = content.native_player;
     let unresolved = || Content {
         imdb: None,
         season: None,
@@ -771,6 +775,7 @@ async fn retain_managed_identity(
         playable: playable.clone(),
         max_bitrate,
         delivery_mode,
+        native_player,
     };
     let Some(source) = crate::read::resolve_playback_source(
         hearth,
@@ -802,6 +807,7 @@ async fn retain_managed_identity(
         playable,
         max_bitrate,
         delivery_mode,
+        native_player,
     }
 }
 
@@ -1093,6 +1099,7 @@ async fn start(
         other => other,
     };
     let receiver = Receiver::from_member(input.player.as_ref());
+    let native_player = input.player.as_ref().and_then(Value::as_str) == Some("native");
     if input.continuity_id.as_deref().is_some_and(|id| !valid_id(id))
         || (input.preparation_handle.is_some() && (input.content_ref.is_some() || input.selection.is_some()))
         || (input.preparation_handle.is_none() && (input.content_ref.is_none() || input.selection.is_none()))
@@ -1208,6 +1215,7 @@ async fn start(
         content.playable = input.playable;
         content.max_bitrate = input.max_bitrate;
         content.delivery_mode = requested_delivery_mode;
+        content.native_player = native_player;
         let context = RunContext::new(parts);
         let content = retain_managed_identity(hearth, content, selection, &context).await;
         let job_id =
@@ -1557,6 +1565,9 @@ async fn replace(
     let mut base_content = old.content.clone();
     base_content.languages.merge_from(languages);
     base_content.receiver = receiver;
+    if let Some(player) = input.player.as_ref().and_then(Value::as_str) {
+        base_content.native_player = player == "native";
+    }
     if input.playable.is_some() {
         base_content.playable = input.playable;
     }
@@ -2024,6 +2035,7 @@ async fn run_inner(
                 playable: content.playable.clone(),
                 max_bitrate: content.max_bitrate,
                 delivery_mode: content.delivery_mode,
+                native_player: content.native_player,
             };
             &resolved
         } else {
@@ -2181,10 +2193,11 @@ fn legacy_playback_body(
         Some("apple-tv" | "apple-mobile")
     );
     // A receiver fetches the delivery itself: naming it lets the managed path keep to what that device plays (Scout's
-    // receiver-safe selection), or leave the release to Remux.
+    // receiver-safe selection), or leave the release to Remux. Native HLS web clients (iOS Safari/Brave) also pass
+    // `player: "native"` so Remux pre-generates `init.mp4` before returning the playlist.
     if let Some(receiver) = content.receiver {
         body["player"] = json!(receiver.as_str());
-    } else if native {
+    } else if native || content.native_player {
         body["player"] = json!("native");
     }
     if let Some(playable) = content.playable.as_ref() {
@@ -2553,6 +2566,9 @@ fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) ->
             value["delivery"] = delivery;
         }
         value["tracks"] = tracks_of(&prep.result, session);
+        if let Some(release) = release_of(&prep.result) {
+            value["release"] = release;
+        }
     }
     if let Prepared::External(external) = &prep.result {
         value["externalAction"] = json!({"url":external.get("externalUrl")});
@@ -2798,6 +2814,21 @@ fn is_managed_hls(result: &Prepared) -> bool {
     }
 }
 
+fn release_of(result: &Prepared) -> Option<Value> {
+    let Prepared::Ready(value) = result else { return None };
+    let release = value.get("release")?.as_object()?;
+    let filename = release.get("filename")?.as_str().filter(|name| !name.is_empty())?;
+    let mut out = serde_json::Map::new();
+    out.insert("filename".into(), json!(filename));
+    if let Some(label) = release.get("label").and_then(Value::as_str).filter(|label| !label.is_empty()) {
+        out.insert("label".into(), json!(label));
+    }
+    if let Some(size) = release.get("size").and_then(Value::as_u64) {
+        out.insert("size".into(), json!(size));
+    }
+    Some(Value::Object(out))
+}
+
 fn supports_direct_native(headers: &hyper::HeaderMap) -> bool {
     let client = headers.get("x-den-client").and_then(|value| value.to_str().ok());
     let version = headers
@@ -3030,6 +3061,7 @@ mod tests {
                 playable: None,
                 max_bitrate: None,
                 delivery_mode: None,
+                native_player: false,
             },
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
@@ -3304,6 +3336,7 @@ mod tests {
             playable: None,
             max_bitrate: None,
             delivery_mode: None,
+            native_player: false,
         };
         let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
 
@@ -3370,6 +3403,7 @@ mod tests {
                 playable: None,
                 max_bitrate: None,
                 delivery_mode: None,
+                native_player: false,
             };
             for product in ["web", "apple-tv", "apple-mobile"] {
                 let mut headers = hyper::HeaderMap::new();
@@ -3423,6 +3457,7 @@ mod tests {
             playable: None,
             max_bitrate: None,
             delivery_mode: None,
+            native_player: false,
         };
         let body =
             legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, true, true);
@@ -3583,6 +3618,7 @@ mod tests {
             playable: None,
             max_bitrate: None,
             delivery_mode: None,
+            native_player: false,
         };
         let zero =
             legacy_playback_body(&headers, "tt33043892", &base, &selection, None, None, None, false, true);
@@ -3693,6 +3729,7 @@ mod tests {
             playable: Some(web_playable.clone()),
             max_bitrate: Some(8_000_000),
             delivery_mode: Some(DeliveryMode::Converted),
+            native_player: false,
         };
         let member_body = legacy_playback_body(
             &headers,
@@ -3733,6 +3770,24 @@ mod tests {
         let (_, direct_failed, direct_only, _, _) =
             crate::playback::validate_request(direct_body).expect("direct web body passes validation");
         assert!(!direct_failed && direct_only);
+
+        let ios_native = Content { receiver: None, native_player: true, ..direct };
+        let ios_body = legacy_playback_body(
+            &headers,
+            "tt33043892",
+            &ios_native,
+            &selection,
+            None,
+            None,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(ios_body["player"], json!("native"));
+        let (validated, _, _, _, _) =
+            crate::playback::validate_request(ios_body).expect("ios native web body passes validation");
+        let managed = crate::playback::managed_request(&validated, None).expect("managed request");
+        assert!(!managed.receiver, "native web HLS must not be misclassified as a remote receiver");
     }
 
     #[test]
@@ -3762,6 +3817,11 @@ mod tests {
 
         let managed = preparation(Prepared::Ready(json!({
             "url": "https://cdn.example/stream.m3u8",
+            "release": {
+                "filename": "Show.S01E02.MULTi.2160p.WEB.H265-SUPPLY.mkv",
+                "label": "4K • WEB • 6.0 GB",
+                "size": 6_396_402_813u64
+            },
             "subtitleResync": { "supported": false, "reason": "managed_delivery" },
             "audioTrack": 0,
             "audioTracks": [{ "language": "en" }],
@@ -3771,6 +3831,14 @@ mod tests {
         assert_eq!(managed_rep["delivery"]["mode"], "direct");
         assert_eq!(managed_rep["delivery"]["canConvert"], true);
         assert_eq!(managed_rep["delivery"]["segmentFormat"], "ts");
+        assert_eq!(
+            managed_rep["release"],
+            json!({
+                "filename": "Show.S01E02.MULTi.2160p.WEB.H265-SUPPLY.mkv",
+                "label": "4K • WEB • 6.0 GB",
+                "size": 6_396_402_813u64
+            })
+        );
 
         let guest_managed = Preparation { can_convert: false, ..managed };
         let guest_rep = representation(&guest_managed, &auth(), Some(&session));
