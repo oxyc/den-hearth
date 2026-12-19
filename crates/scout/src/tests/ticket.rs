@@ -564,6 +564,153 @@ async fn play_ticket_head_resolves_a_held_release_read_only_once() {
     assert_eq!(*plays.lock().unwrap(), ["tt2309405:1:3"], "only the GET is a play");
 }
 
+/// A store whose release is being fetched, as the debrid reports it, and which never has a link.
+struct FetchingStore {
+    status: Arc<std::sync::Mutex<crate::stores::StoreStatus>>,
+}
+
+#[async_trait::async_trait]
+impl crate::stores::Store for FetchingStore {
+    fn service(&self) -> DebridService {
+        DebridService::TorBox
+    }
+
+    async fn cache_check(
+        &self,
+        _hashes: &[String],
+    ) -> Result<HashMap<String, bool>, crate::stores::StoreError> {
+        Ok(HashMap::new())
+    }
+
+    async fn resolve(&self, _t: &crate::stores::ResolveTarget) -> Result<String, crate::stores::StoreError> {
+        Err(crate::stores::dead_link("no link yet"))
+    }
+
+    async fn provider_status(&self, _t: &crate::stores::ResolveTarget) -> crate::stores::ProviderStatus {
+        crate::stores::ProviderStatus::Downloading(self.status.lock().unwrap().clone())
+    }
+}
+
+fn fetch_status(
+    state: &str,
+    progress: f64,
+    rate: Option<i64>,
+    seeds: i64,
+    peers: i64,
+) -> crate::stores::StoreStatus {
+    crate::stores::StoreStatus {
+        state: state.to_owned(),
+        progress,
+        bytes_per_second: rate,
+        seeds: Some(seeds),
+        peers: Some(peers),
+        ..Default::default()
+    }
+}
+
+/// A handler whose debrid reports `status` for the release, and a ticket for it whose indexer listed `seeders`.
+fn swarm_handler(
+    status: crate::stores::StoreStatus,
+    seeders: Option<i64>,
+) -> (Handler, Arc<std::sync::Mutex<crate::stores::StoreStatus>>, String) {
+    let kr = ticket_keyring();
+    let config =
+        decode_config(Some(&kr), &sealed_config(&kr, &format!("{TICKET_CFG}}}"))).unwrap_or_default();
+    let ticket = ticket_keys(&kr).mint(
+        &config,
+        &PlayTarget {
+            locator: crate::locator::SourceLocator::torrent("a".repeat(40), Some(0)),
+            seeders,
+            ..Default::default()
+        },
+        SystemTime::now() + Duration::from_secs(3600),
+    );
+    let status = Arc::new(std::sync::Mutex::new(status));
+    let shared = status.clone();
+    let h = with_keyring(move |d| {
+        d.make_stores = Arc::new(move |_| {
+            vec![Box::new(FetchingStore { status: shared.clone() }) as Box<dyn crate::stores::Store>]
+        });
+    });
+    (h, status, ticket)
+}
+
+// A healthy torrent reports no seeds for its first moments: the play keeps answering 202 until the grace passes,
+// then answers the ordinary dead answer so the client moves to the next source. The debrid's download is not touched.
+#[tokio::test]
+async fn play_ticket_a_swarm_with_no_seeds_is_dead_after_the_grace() {
+    let (h, _, ticket) = swarm_handler(fetch_status("fetching", 0.0, Some(0), 0, 1), None);
+    let play = format!("/p/{ticket}");
+
+    let first = get(&h, &play, &[]).await;
+    assert_eq!(first.status(), 202, "a new download with no seeds yet: {}", body_str(&first));
+    let again = get(&h, &play, &[]).await;
+    assert_eq!(again.status(), 202, "the next poll, still inside the grace");
+
+    h.inner().play_waits.age_all(crate::deadswarm::EMPTY_SWARM_GRACE + Duration::from_secs(1));
+    let dead = get(&h, &play, &[]).await;
+    assert_eq!(dead.status(), 404, "after the grace: {}", body_str(&dead));
+    assert_eq!(body_str(&dead), r#"{"error":"dead_link"}"#, "the answer a dead release always gets");
+}
+
+// The indexer already listed the release with no seeders, so there is nothing to wait for.
+#[tokio::test]
+async fn play_ticket_an_indexer_listed_zero_seeders_is_dead_at_once() {
+    let (h, _, ticket) = swarm_handler(fetch_status("fetching", 0.0, None, 0, 0), Some(0));
+    let rr = get(&h, &format!("/p/{ticket}"), &[]).await;
+    assert_eq!(rr.status(), 404, "{}", body_str(&rr));
+    assert_eq!(body_str(&rr), r#"{"error":"dead_link"}"#);
+}
+
+#[tokio::test]
+async fn play_ticket_a_stalled_empty_swarm_and_a_failed_fetch_are_dead_at_once() {
+    for (name, status) in [
+        ("stalled, no seeds, no peers", fetch_status("stalled", 0.3, Some(0), 0, 0)),
+        ("failed", fetch_status("failed", 0.0, None, 0, 0)),
+    ] {
+        let (h, _, ticket) = swarm_handler(status, Some(25));
+        let rr = get(&h, &format!("/p/{ticket}"), &[]).await;
+        assert_eq!(rr.status(), 404, "{name}: {}", body_str(&rr));
+        assert_eq!(body_str(&rr), r#"{"error":"dead_link"}"#, "{name}");
+    }
+}
+
+// Anything still moving, or with a swarm, keeps waiting however long it has been.
+#[tokio::test]
+async fn play_ticket_a_download_with_progress_or_a_swarm_stays_202() {
+    for (name, status) in [
+        ("progress above zero", fetch_status("fetching", 0.04, Some(0), 0, 0)),
+        ("a rate", fetch_status("fetching", 0.0, Some(800_000), 0, 0)),
+        ("seeds", fetch_status("fetching", 0.0, Some(0), 6, 3)),
+        ("stalled with peers", fetch_status("stalled", 0.3, Some(0), 0, 2)),
+    ] {
+        let (h, _, ticket) = swarm_handler(status, Some(0));
+        let play = format!("/p/{ticket}");
+        assert_eq!(get(&h, &play, &[]).await.status(), 202, "{name}");
+        h.inner().play_waits.age_all(Duration::from_secs(60));
+        assert_eq!(get(&h, &play, &[]).await.status(), 202, "{name}, after the grace");
+    }
+}
+
+// Only a viewer's play fails fast. The probe the library polls, a prefetch (a queued download's add) and a service's
+// own read keep the 202 and the download's own stall clock, however dead the swarm.
+#[tokio::test]
+async fn play_ticket_a_dead_swarm_still_answers_202_to_a_probe_prefetch_and_service_read() {
+    let (h, _, ticket) = swarm_handler(fetch_status("stalled", 0.0, Some(0), 0, 0), Some(0));
+    for (path, headers) in [
+        (format!("/p/{ticket}?probe=1"), vec![]),
+        (format!("/p/{ticket}?prefetch=1"), vec![]),
+        (format!("/p/{ticket}"), vec![(den_http::X_DEN_SERVICE_READ, "1")]),
+    ] {
+        let rr = get(&h, &path, &headers).await;
+        assert_eq!(rr.status(), 202, "{path}: {}", body_str(&rr));
+        let body: serde_json::Value = serde_json::from_slice(rr.body()).expect("a queued body");
+        assert_eq!(body["state"], "stalled", "{path}: the debrid's own state rides unchanged");
+    }
+    let viewer = get(&h, &format!("/p/{ticket}"), &[]).await;
+    assert_eq!(viewer.status(), 404, "the viewer's own play on the same release");
+}
+
 // With a key set, every play URL in a list is a ticket, carries neither the config nor the token, and plays.
 #[tokio::test]
 async fn play_ticket_a_stream_list_names_tickets_that_play() {

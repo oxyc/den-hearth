@@ -25,6 +25,15 @@ fn write_head_unresolved() -> Resp {
 #[derive(Clone, Copy)]
 struct HeadUnresolved;
 
+/// Whether a person is waiting on this request's answer, as opposed to a probe, a prefetch, a HEAD or a service's
+/// own read (a library download polling its release).
+fn is_viewer_play(req: &Request<Bytes>) -> bool {
+    req.method() != Method::HEAD
+        && !query_is(req, "probe", "1")
+        && !query_is(req, "prefetch", "1")
+        && !req.headers().contains_key(den_http::X_DEN_SERVICE_READ)
+}
+
 impl Inner {
     // --- probing ----------------------------------------------------------------------------------------
 
@@ -444,6 +453,7 @@ impl Inner {
             imdb: target.imdb.clone(),
             // ?prefetch=1 — nobody is waiting on this add, so it may not spend the adds kept for Play.
             prefetch: query_is(req, "prefetch", "1"),
+            listed_seeders: target.seeders,
             ..Default::default()
         };
         let trace = crate::calltrace::new_trace();
@@ -471,11 +481,7 @@ impl Inner {
     /// redirect is the only sign of it there is. A probe, a prefetch, a HEAD and a service's own read play nothing. A
     /// legacy `/<config>/play` token names no title, so only a ticket's play is reported.
     fn report_viewer_play(&self, req: &Request<Bytes>, target: &PlayTarget, resp: &Resp) {
-        let viewer = req.method() != Method::HEAD
-            && !query_is(req, "probe", "1")
-            && !query_is(req, "prefetch", "1")
-            && !req.headers().contains_key(den_http::X_DEN_SERVICE_READ);
-        if viewer && !target.imdb.is_empty() && resp.status().is_redirection() {
+        if is_viewer_play(req) && !target.imdb.is_empty() && resp.status().is_redirection() {
             if let (Some(season), Some(episode)) = (target.season, target.episode) {
                 if let (Ok(season), Ok(episode)) = (u32::try_from(season), u32::try_from(episode)) {
                     self.deps.runtime.played(&target.imdb, season, episode);
@@ -498,6 +504,7 @@ impl Inner {
         let pool = StorePool { stores: (self.deps.make_stores)(config) };
         let resolve_deadline = Self::deadline_in(RESOLVE_BUDGET);
         let status_budget = self.status_budget();
+        let viewer = is_viewer_play(req);
 
         // ?probe=1 — answer, don't act. Asking /play for an uncached release is what QUEUES it, so a client
         // polling this URL to render a progress bar was adding the torrent again on every poll. TorBox allows
@@ -665,7 +672,7 @@ impl Inner {
         let outcome = pool.status_outcome(&rt, Some(status_deadline)).await;
         push_phase(phases, &den_http::timing("status", status_start.elapsed()));
         if let ProviderStatus::Downloading(status) = &outcome.result {
-            return self.write_play_queued(&pending_key, &rt, &rid, start.elapsed(), status);
+            return self.write_play_queued(&pending_key, viewer, &rt, &rid, start.elapsed(), status);
         }
         let unknown = outcome.unresolved;
 
@@ -720,7 +727,7 @@ impl Inner {
                             &rt,
                         ),
                     );
-                    return self.write_play_queued(&pending_key, &rt, &rid, start.elapsed(), status);
+                    return self.write_play_queued(&pending_key, viewer, &rt, &rid, start.elapsed(), status);
                 }
                 let still_unknown = outcome.unresolved;
                 if held_unresolved {
@@ -859,7 +866,7 @@ impl Inner {
         // wait into a 404.
         let outcome = pool.status_outcome(&rt, Some(Self::deadline_in(status_budget))).await;
         if let ProviderStatus::Downloading(status) = &outcome.result {
-            return self.write_play_queued(&pending_key, &rt, &rid, start.elapsed(), status);
+            return self.write_play_queued(&pending_key, viewer, &rt, &rid, start.elapsed(), status);
         }
         // An add scout already sent is not a refusal at all — the release is being fetched, by us, right
         // now. Answering 503 made the client tell the viewer their debrid was refusing AND stop trying
@@ -869,7 +876,14 @@ impl Inner {
                 "play-add-in-flight",
                 &play_decision("play", "fallback", "add already in flight", "", start.elapsed(), &rid, &rt),
             );
-            return self.write_play_queued(&pending_key, &rt, &rid, start.elapsed(), &StoreStatus::default());
+            return self.write_play_queued(
+                &pending_key,
+                viewer,
+                &rt,
+                &rid,
+                start.elapsed(),
+                &StoreStatus::default(),
+            );
         }
         // TorBox parked the add in its own queue (queued_id, not torrent_id — see errAddQueued). Also
         // "coming", not dead: before this decode existed, the same answer fell through to the final 404
@@ -895,7 +909,7 @@ impl Inner {
                 service: Some(DebridService::TorBox),
                 ..StoreStatus::default()
             };
-            return self.write_play_queued(&pending_key, &rt, &rid, start.elapsed(), &queued);
+            return self.write_play_queued(&pending_key, viewer, &rt, &rid, start.elapsed(), &queued);
         }
         // A refusal SCOUT made — its hourly allowance — is not the debrid refusing, and must not be
         // reported as one. errScoutSide was added to keep these apart in the refusal memory, and then the
