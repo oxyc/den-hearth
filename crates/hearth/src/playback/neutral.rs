@@ -2791,10 +2791,7 @@ fn can_convert(hearth: &Hearth, sources: Sources<'_>) -> bool {
 fn is_managed_hls(result: &Prepared) -> bool {
     match result {
         Prepared::Ready(value) => {
-            value
-                .get("subtitleResync")
-                .and_then(|resync| resync.get("reason"))
-                .and_then(Value::as_str)
+            value.get("subtitleResync").and_then(|resync| resync.get("reason")).and_then(Value::as_str)
                 == Some("managed_delivery")
         }
         _ => false,
@@ -3731,17 +3728,8 @@ mod tests {
         assert!(guest_body.get("directFailed").is_none());
 
         let direct = Content { delivery_mode: Some(DeliveryMode::Direct), ..converted };
-        let direct_body = legacy_playback_body(
-            &headers,
-            "tt33043892",
-            &direct,
-            &selection,
-            None,
-            None,
-            None,
-            true,
-            true,
-        );
+        let direct_body =
+            legacy_playback_body(&headers, "tt33043892", &direct, &selection, None, None, None, true, true);
         let (_, direct_failed, direct_only, _, _) =
             crate::playback::validate_request(direct_body).expect("direct web body passes validation");
         assert!(!direct_failed && direct_only);
@@ -3768,8 +3756,7 @@ mod tests {
         assert_eq!(remux_rep["delivery"]["canConvert"], true);
         assert_eq!(remux_rep["delivery"]["segmentFormat"], "fmp4");
         assert_eq!(
-            remux_rep["tracks"]["selection"]["audio"]["active"],
-            remux_rep["tracks"]["audio"][1]["handle"],
+            remux_rep["tracks"]["selection"]["audio"]["active"], remux_rep["tracks"]["audio"][1]["handle"],
             "automatic selection reports the track index Remux actually picked, not audio[0]"
         );
 
