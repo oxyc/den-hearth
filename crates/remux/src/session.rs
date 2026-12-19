@@ -720,6 +720,7 @@ impl Session {
     ///
     /// Segment 0 starts at 0 whatever the file's first keyframe says, and a job for it starts at that keyframe
     /// (`restart_point`), so `first_keyframe` is where "at or before" is counted from there.
+    #[cfg(test)]
     fn heads_for(
         segments: &[Segment],
         n: usize,
@@ -729,31 +730,67 @@ impl Session {
         next_start: f64,
         gops: &[Gop],
     ) -> bool {
+        Self::heads_for_with_gap(
+            segments,
+            n,
+            first_keyframe,
+            job,
+            start,
+            next_start,
+            gops,
+            RESTART_GAP_SEGMENTS,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn heads_for_with_gap(
+        segments: &[Segment],
+        n: usize,
+        first_keyframe: f64,
+        job: u32,
+        start: f64,
+        next_start: f64,
+        gops: &[Gop],
+        max_gap: usize,
+    ) -> bool {
         let seg = segments[n];
         let passed = next_start >= seg.end - SNAP;
         let kept = gops
             .iter()
             .any(|g| g.job == job && g.start < seg.end - SNAP && g.start + g.dur > seg.start + SNAP);
         start <= seg.start.max(first_keyframe) + SNAP
-            && n <= seg_at(segments, next_start) + RESTART_GAP_SEGMENTS
+            && n <= seg_at(segments, next_start) + max_gap
             && (!passed || kept)
     }
 
-    /// Whether the session's current job already heads for `n` (`heads_for`) — shared by `producer_needed` and
-    /// `ensure_job`, which both need the same answer for different reasons.
-    fn job_heads_for(&self, i: &Inner, n: usize) -> bool {
+    /// Whether the session's current job already heads for `n` (`heads_for_with_gap`) — shared by
+    /// `producer_needed_with_gap` and `ensure_job`, which both need the same answer for different reasons.
+    fn job_heads_for_with_gap(&self, i: &Inner, n: usize, max_gap: usize) -> bool {
         let first_keyframe = self.info.keyframes.first().copied().unwrap_or(0.0);
         i.job.as_ref().is_some_and(|j| {
             j.exit.is_none()
-                && Self::heads_for(&self.segments, n, first_keyframe, j.id, j.start, j.next_start, &i.gops)
+                && Self::heads_for_with_gap(
+                    &self.segments,
+                    n,
+                    first_keyframe,
+                    j.id,
+                    j.start,
+                    j.next_start,
+                    &i.gops,
+                    max_gap,
+                )
         })
     }
 
     fn producer_needed(&self, i: &Inner, n: usize) -> Result<bool, ()> {
+        self.producer_needed_with_gap(i, n, RESTART_GAP_SEGMENTS)
+    }
+
+    fn producer_needed_with_gap(&self, i: &Inner, n: usize, max_gap: usize) -> Result<bool, ()> {
         if i.ended {
             return Err(());
         }
-        if self.job_heads_for(i, n) {
+        if self.job_heads_for_with_gap(i, n, max_gap) {
             // Running, it is only a matter of time. Stopped, it gave its permit back when it paused
             // (`Job::pause`) and needs one again before it can produce any further — not a restart, `gate`'s
             // own best-effort resume may already be racing this, but "needed" all the same so a request this
@@ -776,17 +813,18 @@ impl Session {
         &self,
         i: &mut Inner,
         n: usize,
+        max_gap: usize,
         st: &Arc<AppState>,
         permit: crate::state::ProducerPermit,
     ) -> Result<(), ()> {
-        if !self.producer_needed(i, n)? {
+        if !self.producer_needed_with_gap(i, n, max_gap)? {
             return Ok(());
         }
         // Already heads for it, only stopped for want of a permit: a SIGCONT, not a seek into the source and a
         // fresh ffmpeg. `gate`'s own best-effort resume may have already won this race while the permit above
         // was being waited for — in which case the job is running again and this permit simply isn't used,
         // dropped back to the pool for whoever is next.
-        if self.job_heads_for(i, n) {
+        if self.job_heads_for_with_gap(i, n, max_gap) {
             if let Some(job) = i.job.as_mut().filter(|j| j.resumable()) {
                 job.resume(permit);
             }
@@ -913,6 +951,16 @@ impl Session {
     }
 
     async fn start_producer(&self, st: &Arc<AppState>, n: usize, deadline: Instant) -> Result<(), ()> {
+        self.start_producer_with_gap(st, n, RESTART_GAP_SEGMENTS, deadline).await
+    }
+
+    async fn start_producer_with_gap(
+        &self,
+        st: &Arc<AppState>,
+        n: usize,
+        max_gap: usize,
+        deadline: Instant,
+    ) -> Result<(), ()> {
         let started = Instant::now();
         tokio::time::timeout_at(deadline.into(), self.ensure_resolved(st)).await.map_err(|_| ())??;
         let gate =
@@ -921,8 +969,13 @@ impl Session {
             let taken = {
                 let mut i = self.lock();
                 self.refresh(&mut i, st);
-                if !self.producer_needed(&i, n)? {
+                if !self.producer_needed_with_gap(&i, n, max_gap)? {
                     return Ok(());
+                }
+                if self.job_heads_for_with_gap(&i, n, max_gap)
+                    && i.job.as_ref().is_some_and(|job| job.resumable())
+                {
+                    break None;
                 }
                 match i.job.as_ref().is_some_and(|job| job.starting(STARTING_JOB_GRACE)) {
                     true => None,
@@ -960,7 +1013,7 @@ impl Session {
         let result = {
             let mut i = self.lock();
             self.refresh(&mut i, st);
-            self.ensure_job(&mut i, n, st, permit)
+            self.ensure_job(&mut i, n, max_gap, st, permit)
         };
         drop(gate);
         self.wake.notify_one();
@@ -1009,7 +1062,9 @@ impl Session {
     fn prune(&self, i: &mut Inner, n: usize, st: &AppState) {
         let last = self.segments.len() - 1;
         let lo = self.segments[n.saturating_sub(1)].start - SNAP;
-        let hi = self.segments[(n + AHEAD_SEGMENTS + 1).min(last)].end + SNAP;
+        let hi = pause_edge(&self.segments, n, i.sub_want, !self.text_tracks.is_empty())
+            .max(self.segments[(n + AHEAD_SEGMENTS + 1).min(last)].end)
+            + SNAP;
         let current = i.job.as_ref().map(|j| j.id);
         let mut freed = 0;
         i.gops.retain(|g| {
@@ -1281,7 +1336,13 @@ impl Session {
                 self.refresh(&mut i, st);
                 let start = self.subtitle_run_for(&i, track, w).and_then(|m| {
                     i.sub_want = i.sub_want.max(w);
-                    self.producer_needed(&i, m).ok().filter(|needed| *needed).map(|_| m)
+                    if !self.producer_needed_with_gap(&i, m, SUBTITLE_LEAD_SEGMENTS).ok().unwrap_or(false) {
+                        return None;
+                    }
+                    // Never jump a new producer ahead of an unready video segment: starting at the earliest
+                    // unready video segment in `i.want..m` serves both video and subtitles in one pass.
+                    let target = (i.want..m).find(|&seg| self.ready(&i, seg).is_none()).unwrap_or(m);
+                    Some(target)
                 });
                 self.gate(&mut i, st);
                 start
@@ -1299,7 +1360,7 @@ impl Session {
                 return busy();
             }
             if let Some(m) = start {
-                let _ = self.start_producer(st, m, deadline).await;
+                let _ = self.start_producer_with_gap(st, m, SUBTITLE_LEAD_SEGMENTS, deadline).await;
             }
             tokio::time::sleep(POLL).await;
         }
@@ -3341,5 +3402,41 @@ mod tests {
             assert_eq!(pause_edge(&segs, 225, stale, true), video_only, "sub_want {stale}");
         }
         assert_eq!(pause_edge(&segs, 598, 599, true), segs[599].end, "the last segment's end bounds it");
+    }
+
+    /// A subtitle window requested up to `SUBTITLE_LEAD_SEGMENTS` ahead of a running video job must treat that job
+    /// as already heading for it rather than killing and restarting ffmpeg in a ping-pong livelock.
+    #[test]
+    fn subtitle_lead_gap_does_not_replace_a_running_video_job() {
+        let keyframes: Vec<f64> = (0..60).map(|k| f64::from(k) * 6.0).collect();
+        let segs = playlist::segments(&keyframes, 360.0, 6.0);
+        // Video job running at seg 33 (198s) while iOS requests sub0_39 (6 segments ahead > RESTART_GAP_SEGMENTS=3).
+        assert!(!Session::heads_for(&segs, 39, 0.0, 3, segs[33].start, segs[33].start, &[]));
+        assert!(
+            Session::heads_for_with_gap(
+                &segs,
+                39,
+                0.0,
+                3,
+                segs[33].start,
+                segs[33].start,
+                &[],
+                SUBTITLE_LEAD_SEGMENTS
+            ),
+            "subtitle lead allows the running video job to advance through seg 39 without replacing it"
+        );
+        assert!(
+            !Session::heads_for_with_gap(
+                &segs,
+                39,
+                0.0,
+                3,
+                segs[40].start,
+                segs[40].start,
+                &[],
+                SUBTITLE_LEAD_SEGMENTS
+            ),
+            "a job that started past seg 39 still does not cover it"
+        );
     }
 }
