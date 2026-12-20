@@ -1348,13 +1348,16 @@ impl Session {
                 start
             };
             self.wake.notify_one();
-            {
+            // Drop `self.own` before acquiring `self.inner` (`self.lock()`): `refresh()` and `subtitle_run_for()`
+            // lock `self.inner` -> `self.own`, so holding `self.own` across `self.lock()` causes an AB-BA deadlock
+            // against `supervise()` (just woken above) or concurrent segment/subtitle requests.
+            let doc = {
                 let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
-                if own.covers(track, from, seg.end) {
-                    let doc = own.window(track, seg.start, seg.end);
-                    self.lock().subtitle_used = Some((n, "embedded"));
-                    return httputil::text("text/vtt; charset=utf-8", &self.cache_control(), doc);
-                }
+                own.covers(track, from, seg.end).then(|| own.window(track, seg.start, seg.end))
+            };
+            if let Some(doc) = doc {
+                self.lock().subtitle_used = Some((n, "embedded"));
+                return httputil::text("text/vtt; charset=utf-8", &self.cache_control(), doc);
             }
             if Instant::now() >= deadline {
                 return busy();
