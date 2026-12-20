@@ -1698,7 +1698,7 @@ async fn tracks(
     if !track_exists(&prep.result, "audio", audio) || !track_exists(&prep.result, "subtitle", subtitle) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
-    let audio_changed = audio != session.requested_audio;
+    let audio_changed = audio_selection_changed(&prep.result, &session, audio);
     let subtitle_changed = subtitle != session.requested_subtitle;
     let managed = underlying_sid(&prep.result).is_none();
     if audio_changed || (subtitle_changed && managed) {
@@ -1724,6 +1724,7 @@ async fn tracks(
                 audio: audio_index,
                 subtitle: subtitle_index,
                 replaces: underlying_sid(&prep.result).as_deref(),
+                filename: release_filename_of(&prep.result),
             },
         )
         .await;
@@ -1899,6 +1900,7 @@ async fn run(
             replaces,
             audio_track: None,
             subtitle_track: None,
+            pinned_filename: None,
             delivery,
             fresh,
             allow_direct_native: true,
@@ -1937,6 +1939,7 @@ struct TrackChange<'a> {
     audio: Option<u64>,
     subtitle: Option<i64>,
     replaces: Option<&'a str>,
+    filename: Option<&'a str>,
 }
 
 async fn run_with_tracks(
@@ -1958,6 +1961,7 @@ async fn run_with_tracks(
             replaces: change.replaces,
             audio_track: change.audio,
             subtitle_track: change.subtitle,
+            pinned_filename: change.filename,
             delivery: None,
             fresh: false,
             allow_direct_native: false,
@@ -1973,6 +1977,7 @@ struct RunOptions<'a> {
     replaces: Option<&'a str>,
     audio_track: Option<u64>,
     subtitle_track: Option<i64>,
+    pinned_filename: Option<&'a str>,
     delivery: Option<&'a str>,
     fresh: bool,
     allow_direct_native: bool,
@@ -1991,6 +1996,7 @@ async fn run_inner(
         replaces,
         audio_track,
         subtitle_track,
+        pinned_filename,
         delivery,
         fresh,
         allow_direct_native,
@@ -2090,7 +2096,7 @@ async fn run_inner(
     }
     let effective_replaces =
         if content.delivery_mode == Some(DeliveryMode::Direct) { None } else { replaces };
-    let body = legacy_playback_body(
+    let mut body = legacy_playback_body(
         &context.headers,
         imdb,
         content,
@@ -2101,6 +2107,7 @@ async fn run_inner(
         sources.remux_subtitles.is_some(),
         allow_convert,
     );
+    pin_release_filename(&mut body, selection, pinned_filename);
     let bytes = Bytes::from(serde_json::to_vec(&body).expect("legacy playback request serializes"));
     let mut request =
         Request::builder().method(Method::POST).uri("/playback").body(Full::new(bytes)).unwrap();
@@ -2814,9 +2821,43 @@ fn is_managed_hls(result: &Prepared) -> bool {
     }
 }
 
+fn release_filename_of(result: &Prepared) -> Option<&str> {
+    let Prepared::Ready(value) = result else { return None };
+    value
+        .get("release")
+        .or_else(|| value.get("session").and_then(|session| session.get("release")))
+        .and_then(|release| release.get("filename"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+fn pin_release_filename(body: &mut Value, selection: &Selection, filename: Option<&str>) {
+    if selection.mode != "explicit" {
+        if let Some(filename) = filename.filter(|name| !name.is_empty()) {
+            body["filename"] = json!(filename);
+        }
+    }
+}
+
+fn audio_selection_changed(result: &Prepared, session: &Session, requested: &str) -> bool {
+    if requested == session.requested_audio {
+        return false;
+    }
+    let active = tracks_of(result, session)
+        .get("selection")
+        .and_then(|selection| selection.get("audio"))
+        .and_then(|audio| audio.get("active"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    active.as_deref() != Some(requested)
+}
+
 fn release_of(result: &Prepared) -> Option<Value> {
     let Prepared::Ready(value) = result else { return None };
-    let release = value.get("release")?.as_object()?;
+    let release = value
+        .get("release")
+        .or_else(|| value.get("session").and_then(|session| session.get("release")))?
+        .as_object()?;
     let filename = release.get("filename")?.as_str().filter(|name| !name.is_empty())?;
     let mut out = serde_json::Map::new();
     out.insert("filename".into(), json!(filename));
@@ -3852,5 +3893,42 @@ mod tests {
         assert_eq!(addon_rep["delivery"]["mode"], "direct");
         assert_eq!(addon_rep["delivery"]["canConvert"], false);
         assert!(addon_rep["delivery"].get("segmentFormat").is_none());
+    }
+
+    #[test]
+    fn subtitle_toggle_with_active_audio_does_not_mark_audio_changed_and_track_changes_pin_filename() {
+        let ready = Prepared::Ready(json!({
+            "url": "/remux/s/session1/sig/master.m3u8",
+            "release": { "filename": "Crystal.Lake.S01E04.2160p.WEB-DL.mkv", "label": "4K • WEB-DL", "size": 3_300_000_000u64 },
+            "session": {
+                "sid": "session1",
+                "audioTrack": 1,
+                "audioTracks": [{ "language": "it" }, { "language": "en" }],
+                "subtitles": [{ "language": "en", "name": "English" }]
+            }
+        }));
+        let session = session();
+        let tracks = tracks_of(&ready, &session);
+        let active_audio = tracks["selection"]["audio"]["active"].as_str().expect("active audio handle");
+        let other_audio = tracks["audio"][0]["handle"].as_str().expect("italian audio handle");
+
+        assert!(
+            !audio_selection_changed(&ready, &session, active_audio),
+            "sending the already-active audio handle during a subtitle toggle must not rebuild the session"
+        );
+        assert!(
+            audio_selection_changed(&ready, &session, other_audio),
+            "explicitly picking a different audio track must still trigger a track change"
+        );
+
+        let mut body = json!({ "imdb": "tt23148340", "audioTrack": 1 });
+        let auto = Selection { mode: "automatic".into(), source_option_id: None };
+        pin_release_filename(&mut body, &auto, release_filename_of(&ready));
+        assert_eq!(body["filename"], json!("Crystal.Lake.S01E04.2160p.WEB-DL.mkv"));
+
+        let mut explicit_body = json!({ "imdb": "tt23148340", "sourceOptionId": "src_1", "audioTrack": 1 });
+        let explicit = Selection { mode: "explicit".into(), source_option_id: Some("src_1".into()) };
+        pin_release_filename(&mut explicit_body, &explicit, release_filename_of(&ready));
+        assert!(explicit_body.get("filename").is_none());
     }
 }
