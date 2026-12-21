@@ -202,6 +202,9 @@ pub struct Inner {
     /// Jobs that ran to the end of the file, so their last GOP ends the last segment.
     finished: Vec<u32>,
     init: Option<PathBuf>,
+    /// What the runs have written of the release's own subtitle tracks. Lives inside `Inner` so `Session` has a
+    /// single synchronous mutex and cannot form an AB-BA lock cycle across `refresh()` and subtitle requests.
+    own: crate::subs::OwnCues,
     last_seen: Instant,
     /// The last `POST …/heartbeat`, a paused viewer's own "still here" — distinct from `last_seen`, which
     /// playback itself keeps fresh. `None` until the first one arrives.
@@ -288,8 +291,6 @@ pub struct Session {
     pub renditions: Vec<crate::subs::Rendition>,
     /// The release's own tracks the runs write, as ffmpeg numbers its subtitle streams.
     text_tracks: Vec<usize>,
-    /// What the runs have written of them.
-    own: Mutex<crate::subs::OwnCues>,
     /// What a copy does with the video's Dolby Vision: kept for a player that shows it, else stripped.
     pub dovi: job::Dovi,
     /// The HEVC is transcoded to H.264 on the GPU, for a player that cannot take it.
@@ -594,7 +595,7 @@ impl Session {
 
     /// Take what the job has finished since the last look: its exit, and the GOPs in its playlist.
     fn refresh(&self, i: &mut Inner, st: &AppState) {
-        let Inner { job, gops, finished, init, bytes, failures, input, play_url, .. } = i;
+        let Inner { job, gops, finished, init, own, bytes, failures, input, play_url, .. } = i;
         let Some(job) = job.as_mut() else { return };
         let newly_exited = job.exit.is_none() && job.poll_exit().is_some();
         // After the exit check, so everything written before the exit is read.
@@ -627,7 +628,6 @@ impl Session {
                 Some(true) => self.info.duration,
                 _ => job.next_start - crate::subs::TRAIL,
             };
-            let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
             for &t in &job.text {
                 own.take(job.id, t, &job::text_file(&job.dir, t), job.start, upto);
             }
@@ -1327,7 +1327,7 @@ impl Session {
         let from = seg.start.max(self.info.keyframes.first().copied().unwrap_or(0.0));
         let deadline = Instant::now() + SEGMENT_WAIT;
         loop {
-            let start = {
+            let (start, doc) = {
                 let mut i = self.lock();
                 if i.ended {
                     return gone();
@@ -1345,18 +1345,14 @@ impl Session {
                     Some(target)
                 });
                 self.gate(&mut i, st);
-                start
+                let doc = i.own.covers(track, from, seg.end).then(|| i.own.window(track, seg.start, seg.end));
+                if doc.is_some() {
+                    i.subtitle_used = Some((n, "embedded"));
+                }
+                (start, doc)
             };
             self.wake.notify_one();
-            // Drop `self.own` before acquiring `self.inner` (`self.lock()`): `refresh()` and `subtitle_run_for()`
-            // lock `self.inner` -> `self.own`, so holding `self.own` across `self.lock()` causes an AB-BA deadlock
-            // against `supervise()` (just woken above) or concurrent segment/subtitle requests.
-            let doc = {
-                let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
-                own.covers(track, from, seg.end).then(|| own.window(track, seg.start, seg.end))
-            };
             if let Some(doc) = doc {
-                self.lock().subtitle_used = Some((n, "embedded"));
                 return httputil::text("text/vtt; charset=utf-8", &self.cache_control(), doc);
             }
             if Instant::now() >= deadline {
@@ -1377,10 +1373,9 @@ impl Session {
             return None;
         }
         let first_keyframe = self.info.keyframes.first().copied().unwrap_or(0.0);
-        let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
         (i.want + 1..=w).find(|&m| {
             let seg = self.segments[m];
-            !own.covers(track, seg.start.max(first_keyframe), seg.end)
+            !i.own.covers(track, seg.start.max(first_keyframe), seg.end)
         })
     }
 
@@ -1754,7 +1749,6 @@ impl Session {
             }),
             renditions: rec.renditions,
             text_tracks,
-            own: Mutex::new(own),
             dovi: rec.dovi,
             transcoded: rec.transcoded,
             transcode_reason: rec.transcode_reason,
@@ -1785,6 +1779,7 @@ impl Session {
                 gops: adopted.gops,
                 finished: adopted.finished,
                 init: adopted.init,
+                own,
                 last_seen: Instant::now(),
                 last_heartbeat: None,
                 want: 0,
@@ -1806,6 +1801,16 @@ impl Session {
             wake: Notify::new(),
             resync: Default::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_own_cues_for_test(&self, job: u32, track: usize, path: &Path, start: f64, upto: f64) {
+        self.lock().own.take(job, track, path, start, upto);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wake_for_test(&self) {
+        self.wake.notify_one();
     }
 }
 
@@ -3060,6 +3065,7 @@ mod tests {
             gops: Vec::new(),
             finished: Vec::new(),
             init: None,
+            own: Default::default(),
             last_seen,
             last_heartbeat,
             want: 0,
