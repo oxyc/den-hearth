@@ -247,7 +247,7 @@ jobs:
             den-hearth
             den-edge
           key: stack-e2e
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
@@ -500,7 +500,7 @@ jobs:
         continue-on-error: true
         run: trivy convert --format sarif --output trivy.sarif trivy.json
       - name: Upload scan to code scanning
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         # A code-scanning outage must not hold a release.
         continue-on-error: true
         with:
@@ -510,7 +510,7 @@ jobs:
         continue-on-error: true
         run: trivy convert --format sarif --output trivy-controller.sarif trivy-controller.json
       - name: Upload controller scan to code scanning
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         continue-on-error: true
         with:
           sarif_file: trivy-controller.sarif
