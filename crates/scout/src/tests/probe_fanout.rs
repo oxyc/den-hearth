@@ -13,7 +13,7 @@ use crate::attributes::with_probe;
 use crate::attributes::StreamAttributes;
 use crate::cache::{Cache, MemoryCache};
 use crate::client::ClientPlayable;
-use crate::config::{Config, DebridService};
+use crate::config::{Config, DebridAccount, DebridService};
 use crate::handler::{new_handler, Handler};
 use crate::id::StreamId;
 use crate::probe::Probe;
@@ -21,9 +21,11 @@ use crate::probe_fanout::{
     apply_probed_size, browser_probe_candidates, hydrate_pack_only_sizes, probe_cache_key,
     BROWSER_PROBE_FRONTIER, PROBE_TTL,
 };
-use crate::rank::RawStream;
+use crate::rank::{rank_streams_debug, RankFilters, RawStream, GIB};
+use crate::resolver::claim;
+use crate::scrape::{parse_size, parse_stremio_streams};
 use crate::stores::refusal::resolve_key;
-use crate::stores::torbox::{TorBoxStore, RESOLVE_CACHE_TTL, TORBOX_API};
+use crate::stores::torbox::{cached_files_key, TorBoxStore, RESOLVE_CACHE_TTL, TORBOX_API};
 use crate::stores::{CacheTruth, ResolveTarget, Store, StoreError, StoreUnavailableError};
 
 use super::handler::test_deps;
@@ -380,6 +382,101 @@ async fn hydrate_pack_only_sizes_still_demotes_an_unprobed_season_release() {
     let got = run_size_passes(cache, &sid, vec![season_named(Some(68 << 30))]).await;
     assert_eq!(got[0].size_bytes, None);
     assert_eq!(got[0].pack_size_bytes, Some(68 << 30));
+}
+
+// One episode's list in the shapes three sources answer it with, every stream named by the S01E01 file it plays.
+// A household debrid addon answers with direct links and puts the whole torrent's byte count in `videoSize`; a
+// second indexer does the same for a torrent the first names with the file's own size; one pack's size is in the
+// description, and TorBox's cache check has listed that pack's files. Each size the list reports and ranks with is
+// the episode file's or unknown, and the top pick is not one that ranked on a season's weight.
+#[tokio::test]
+async fn an_episode_list_never_reports_or_ranks_a_season_packs_total() {
+    const BTM: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const FLUX: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const SDR: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const FLUX_FILE: i64 = 6_582_239_549;
+    const SDR_FILE: i64 = 7_430_623_691;
+    const SDR_PACK: i64 = 52_926_329_207;
+    let household = r#"{"streams":[
+        {"name":"Own","title":"Synthetic.Show.S01E01.Pilot.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv","url":"https://cdn.example/dl/1","behaviorHints":{"filename":"Synthetic.Show.S01E01.Pilot.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv","videoSize":46883202350}},
+        {"name":"Own","title":"Synthetic.Show.S01E01.MULTi.2160p.WEB.H265-OTHER.mkv","url":"https://cdn.example/dl/2","behaviorHints":{"filename":"Synthetic.Show.S01E01.MULTi.2160p.WEB.H265-OTHER.mkv","videoSize":49705309323}}
+    ]}"#;
+    let second = format!(
+        r#"{{"streams":[{{"name":"Two","title":"Synthetic.Show.S01E01.2160p.WEB-DL.DV.HDR[GRP].mp4\n👤 311","infoHash":"{BTM}","behaviorHints":{{"filename":"Synthetic.Show.S01E01.2160p.WEB-DL.DV.HDR[GRP].mp4","videoSize":49823676829}}}}]}}"#
+    );
+    let first = format!(
+        r#"{{"streams":[
+        {{"name":"One","title":"Synthetic.Show.S01.2160p.WEB-DL.DV.HDR.H265.MP4-GRP\nSynthetic.Show.S01E01.2160p.WEB-DL.DV.HDR[GRP].mp4\n👤 64 💾 6.51 GB","infoHash":"{BTM}","fileIdx":0,"behaviorHints":{{"filename":"Synthetic.Show.S01E01.2160p.WEB-DL.DV.HDR[GRP].mp4"}}}},
+        {{"name":"One","title":"Synthetic Show S01E01 Pilot 2160p WEB-DL DDP5 1 Atmos DV HDR H 265-FLUX\n👤 6 💾 6.13 GB","infoHash":"{FLUX}","fileIdx":0,"behaviorHints":{{"filename":"Synthetic Show S01E01 Pilot 2160p WEB-DL DDP5 1 Atmos DV HDR H 265-FLUX.mkv"}}}},
+        {{"name":"One","title":"Synthetic.Show.S01.2160p.SDR\nSynthetic.Show.S01E01.2160p.SDR.mkv\n👤 9 💾 49.29 GB","infoHash":"{SDR}","fileIdx":0,"behaviorHints":{{"filename":"Synthetic.Show.S01E01.2160p.SDR.mkv"}}}}
+    ]}}"#
+    );
+    // Household sources are scraped first, then the indexers.
+    let mut seeds = parse_stremio_streams(household.as_bytes(), "own");
+    seeds.extend(parse_stremio_streams(second.as_bytes(), "two"));
+    seeds.extend(parse_stremio_streams(first.as_bytes(), "one"));
+    let config = Config {
+        debrid: vec![DebridAccount { service: DebridService::TorBox, token: "t".into() }],
+        ..Default::default()
+    };
+    let mut seeds = claim(&config, seeds);
+    for s in &mut seeds {
+        s.cached = true;
+        s.cache_known = true;
+    }
+
+    // What TorBox's cache check listed for two of the torrents, as `learn_cached_files` remembers it.
+    let cache: Arc<dyn Cache> = Arc::new(MemoryCache::new(1 << 20));
+    let listed = |files: &[(&str, i64)]| {
+        let files: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (name, size))| serde_json::json!({"Index": i, "Name": name, "SizeBytes": size}))
+            .collect();
+        serde_json::Value::from(files).to_string()
+    };
+    cache.put(
+        &cached_files_key(FLUX),
+        &listed(&[(
+            "Synthetic Show S01E01 Pilot 2160p WEB-DL DDP5 1 Atmos DV HDR H 265-FLUX.mkv",
+            FLUX_FILE,
+        )]),
+        PROBE_TTL,
+    );
+    let sdr_files: Vec<(String, i64)> = (1..=8)
+        .map(|e| {
+            let size = if e == 1 { SDR_FILE } else { (SDR_PACK - SDR_FILE) / 7 };
+            (format!("Synthetic.Show.S01.2160p.SDR/Synthetic.Show.S01E0{e}.2160p.SDR.mkv"), size)
+        })
+        .collect();
+    let sdr_files: Vec<(&str, i64)> = sdr_files.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    cache.put(&cached_files_key(SDR), &listed(&sdr_files), PROBE_TTL);
+
+    let sid = sid_series(1, 1);
+    let seeds = run_size_passes(cache, &sid, seeds).await;
+    let size_of = |title: &str| {
+        let s = seeds.iter().find(|s| s.title == title).unwrap_or_else(|| panic!("no {title} in {seeds:?}"));
+        (s.size_bytes, s.pack_size_bytes)
+    };
+
+    // The same torrent from two sources: the file's size, not the torrent's.
+    assert_eq!(size_of("Synthetic.Show.S01E01.2160p.WEB-DL.DV.HDR[GRP].mp4").0, parse_size("6.51 GB"));
+    // A direct link to a file TorBox listed under the same release name: that file's measured size.
+    assert_eq!(
+        size_of("Synthetic.Show.S01E01.Pilot.2160p.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-FLUX.mkv"),
+        (Some(FLUX_FILE), Some(46_883_202_350))
+    );
+    // A direct link nothing could measure: no size, rather than its source's number.
+    assert_eq!(size_of("Synthetic.Show.S01E01.MULTi.2160p.WEB.H265-OTHER.mkv"), (None, None));
+    // A pack whose description carries the season's total, read from TorBox's file list.
+    assert_eq!(size_of("Synthetic.Show.S01E01.2160p.SDR.mkv").0, Some(SDR_FILE));
+
+    let filters = RankFilters { episode: Some([1, 1]), result_cap: 20, ..Default::default() };
+    let ranked = rank_streams_debug(&seeds, filters, None);
+    assert_eq!(ranked.len(), 5, "{ranked:?}");
+    for s in &ranked {
+        assert!(s.size_bytes.is_none_or(|n| n < 8 * GIB), "{} ranked as {:?} bytes", s.title, s.size_bytes);
+    }
 }
 
 // The frontier is decision-directed: it carries the current winner and what could displace it, never more

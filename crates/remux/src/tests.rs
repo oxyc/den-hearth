@@ -3945,6 +3945,54 @@ async fn a_release_offers_its_own_subtitles_where_den_subtitles_has_none() {
     state.end_all("test").await;
 }
 
+/// Concurrent embedded subtitle window requests and supervisor wakeups must never deadlock.
+#[tokio::test]
+async fn concurrent_embedded_subtitle_windows_never_deadlock_with_supervisor() {
+    let origin = origin().await;
+    let state = test_state(&origin, 2, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    let base = j["playlist"].as_str().unwrap().trim_end_matches("master.m3u8").to_string();
+    let session = state.sessions().values().next().cloned().expect("session");
+    let track = session.renditions[0].own.expect("embedded track");
+    let vtt = session.dir.join("seeded.vtt");
+    std::fs::write(&vtt, "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nHello concurrent\n").unwrap();
+    session.seed_own_cues_for_test(0, track, &vtt, 0.0, 60.0);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let state = state.clone();
+            let path = format!("{base}sub0_0.vtt");
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..40 {
+                    let resp = call(&state, "GET", &path, None, "").await;
+                    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+                    assert!(resp.text().contains("Hello concurrent"), "{}", resp.text());
+                }
+            }));
+        }
+        let s = session.clone();
+        let vtt_thread = vtt.clone();
+        let waker = std::thread::spawn(move || {
+            for _ in 0..80 {
+                s.seed_own_cues_for_test(0, track, &vtt_thread, 0.0, 60.0);
+                s.wake_for_test();
+                std::thread::yield_now();
+            }
+        });
+        for task in tasks {
+            task.await.unwrap();
+        }
+        waker.join().unwrap();
+    })
+    .await
+    .expect("concurrent embedded subtitle windows timed out (possible deadlock)");
+    state.end_all("test").await;
+}
+
 /// Which subtitle a rendition is, for every audio/original/download situation, is den-core's `subtitle_pick` — the rule
 /// the Apple TV, the iPhone and Den Web pick with. The lists are the shapes releases come in: `forced-first.mkv`
 /// as probed (The Evening Programme), the same release with its SDH track, a Blu-ray with a commentary, a release whose

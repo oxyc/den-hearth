@@ -67,10 +67,6 @@ pub async fn create(
     let sid = crate::auth::random_id();
     let short = sid[..6].to_string();
     let rid_suffix = want.rid.map(|r| format!(" rid={r}")).unwrap_or_default();
-    // Narrowed by the box's own uplink budget, where one is configured, so a copy's fit-check below weighs
-    // every other remote session's own need off the same link rather than judging this one in isolation.
-    let max_bitrate =
-        budgeted_max_bitrate(want.max_bitrate, st.cfg.uplink_bps, other_remote_bps(&st.sessions(), &sid));
     let base = scout_base(st, want.scout)?;
     let by_install = !matches!(admission, Admission::Browser(_));
     let guest = matches!(admission, Admission::Guest(_));
@@ -128,6 +124,14 @@ pub async fn create(
             "A replacement is already starting for this browser or install.",
         ),
     })?;
+    // Narrowed by the box's own uplink budget, where one is configured, after `reserve` has evicted any replaced
+    // session of this owner and excluding `slot.replaces` (the outgoing session kept open during the replacement
+    // grace window) so a mid-film replacement never subtracts its own bitrate from the shared uplink.
+    let max_bitrate = budgeted_max_bitrate(
+        want.max_bitrate,
+        st.cfg.uplink_bps,
+        other_remote_bps(&st.sessions(), slot.replaces.as_deref().unwrap_or(&sid)),
+    );
     let secrets = [source.base.as_str()];
     // Timed for the `Server-Timing` header on the 201 (den-edge#234's step 0): how long scout's list took
     // ("resolve"), and how long picking a release from it took ("open", with how many were tried).
@@ -754,7 +758,6 @@ pub async fn create(
         subs,
         renditions,
         text_tracks,
-        own: Default::default(),
         transcoded: transcode,
         transcode_reason: transcode_reason.clone(),
         preset,
@@ -764,6 +767,7 @@ pub async fn create(
             gops: Vec::new(),
             finished: Vec::new(),
             init: None,
+            own: Default::default(),
             last_seen: Instant::now(),
             last_heartbeat: None,
             want: first_segment,

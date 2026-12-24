@@ -109,6 +109,25 @@ impl Receiver {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryMode {
+    Auto,
+    Converted,
+    Direct,
+}
+
+impl DeliveryMode {
+    fn parse(value: Option<&str>) -> Option<Option<Self>> {
+        match value {
+            None => Some(None),
+            Some("auto") => Some(Some(Self::Auto)),
+            Some("converted") => Some(Some(Self::Converted)),
+            Some("direct") => Some(Some(Self::Direct)),
+            Some(_) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Content {
     imdb: Option<String>,
@@ -119,6 +138,10 @@ struct Content {
     languages: LanguagePreferences,
     receiver: Option<Receiver>,
     start_at: Option<f64>,
+    playable: Option<Value>,
+    max_bitrate: Option<u64>,
+    delivery_mode: Option<DeliveryMode>,
+    native_player: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -172,6 +195,7 @@ struct Preparation {
     session_owners: usize,
     closed: bool,
     degraded: bool,
+    can_convert: bool,
 }
 
 #[derive(Clone)]
@@ -283,6 +307,12 @@ struct StartRequest {
     player: Option<Value>,
     #[serde(default)]
     start_at: Option<f64>,
+    #[serde(default)]
+    playable: Option<Value>,
+    #[serde(default)]
+    max_bitrate: Option<u64>,
+    #[serde(default)]
+    delivery_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -315,6 +345,12 @@ struct ReplaceRequest {
     player: Option<Value>,
     #[serde(default)]
     start_at: Option<f64>,
+    #[serde(default)]
+    playable: Option<Value>,
+    #[serde(default)]
+    max_bitrate: Option<u64>,
+    #[serde(default)]
+    delivery_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -687,6 +723,10 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
             languages: LanguagePreferences::default(),
             receiver: None,
             start_at: None,
+            playable: None,
+            max_bitrate: None,
+            delivery_mode: None,
+            native_player: false,
         });
     }
     let addon = open_addon_content_ref(&hearth.playback, owner, sources.scope_config, value)?;
@@ -699,6 +739,10 @@ fn open_content(hearth: &Hearth, sources: Sources<'_>, owner: &str, value: &str)
         languages: LanguagePreferences::default(),
         receiver: None,
         start_at: None,
+        playable: None,
+        max_bitrate: None,
+        delivery_mode: None,
+        native_player: false,
     })
 }
 
@@ -715,6 +759,10 @@ async fn retain_managed_identity(
     let languages = content.languages.clone();
     let receiver = content.receiver;
     let start_at = content.start_at;
+    let playable = content.playable.clone();
+    let max_bitrate = content.max_bitrate;
+    let delivery_mode = content.delivery_mode;
+    let native_player = content.native_player;
     let unresolved = || Content {
         imdb: None,
         season: None,
@@ -724,6 +772,10 @@ async fn retain_managed_identity(
         languages: languages.clone(),
         receiver,
         start_at,
+        playable: playable.clone(),
+        max_bitrate,
+        delivery_mode,
+        native_player,
     };
     let Some(source) = crate::read::resolve_playback_source(
         hearth,
@@ -752,6 +804,10 @@ async fn retain_managed_identity(
         languages,
         receiver,
         start_at,
+        playable,
+        max_bitrate,
+        delivery_mode,
+        native_player,
     }
 }
 
@@ -875,6 +931,7 @@ async fn prepare(
         standalone_owner: true,
         session_owners: 0,
         closed: false,
+        can_convert: can_convert(hearth, sources),
     };
     let mut state = hearth.playback.neutral.lock().await;
     state.preparations.insert(handle.clone(), preparation);
@@ -1026,10 +1083,23 @@ async fn start(
         subtitle_languages: input.subtitle_languages,
         original_language: input.original_language,
     };
-    if !valid_language_preferences(&languages) || !valid_start_at(input.start_at) {
+    let Some(parsed_delivery_mode) = DeliveryMode::parse(input.delivery_mode.as_deref()) else {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    };
+    if !valid_language_preferences(&languages)
+        || !valid_start_at(input.start_at)
+        || !valid_playable(input.playable.as_ref())
+        || !valid_max_bitrate(input.max_bitrate)
+    {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
+    let allow_convert = can_convert(hearth, sources);
+    let requested_delivery_mode = match parsed_delivery_mode {
+        Some(DeliveryMode::Converted) if !allow_convert => Some(DeliveryMode::Auto),
+        other => other,
+    };
     let receiver = Receiver::from_member(input.player.as_ref());
+    let native_player = input.player.as_ref().and_then(Value::as_str) == Some("native");
     if input.continuity_id.as_deref().is_some_and(|id| !valid_id(id))
         || (input.preparation_handle.is_some() && (input.content_ref.is_some() || input.selection.is_some()))
         || (input.preparation_handle.is_none() && (input.content_ref.is_none() || input.selection.is_none()))
@@ -1060,6 +1130,15 @@ async fn start(
             if receiver.is_some() && is_direct_native(&prep.result) {
                 let mut content = prep.content.clone();
                 content.receiver = receiver;
+                if input.playable.is_some() {
+                    content.playable = input.playable.clone();
+                }
+                if input.max_bitrate.is_some() {
+                    content.max_bitrate = input.max_bitrate;
+                }
+                if requested_delivery_mode.is_some() {
+                    content.delivery_mode = requested_delivery_mode;
+                }
                 Some((content, prep.selection.clone(), prep.job_id.clone()))
             } else {
                 prep.session_owners += 1;
@@ -1084,11 +1163,15 @@ async fn start(
             .await;
             hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
             let new_handle = id("prep");
+            let mut stored_content = content;
+            if stored_content.delivery_mode == Some(DeliveryMode::Direct) {
+                stored_content.delivery_mode = None;
+            }
             let prep = Preparation {
                 owner: auth.owner.clone(),
                 handle: new_handle.clone(),
                 job_id: job_id.clone(),
-                content,
+                content: stored_content,
                 selection,
                 degraded: result_degraded(&result),
                 result,
@@ -1098,6 +1181,7 @@ async fn start(
                 standalone_owner: false,
                 session_owners: 1,
                 closed: false,
+                can_convert: allow_convert,
             };
             hearth.playback.neutral.lock().await.preparations.insert(new_handle.clone(), prep);
             (new_handle, job_id, false)
@@ -1128,6 +1212,10 @@ async fn start(
         content.languages = languages;
         content.receiver = receiver;
         content.start_at = input.start_at;
+        content.playable = input.playable;
+        content.max_bitrate = input.max_bitrate;
+        content.delivery_mode = requested_delivery_mode;
+        content.native_player = native_player;
         let context = RunContext::new(parts);
         let content = retain_managed_identity(hearth, content, selection, &context).await;
         let job_id =
@@ -1147,11 +1235,15 @@ async fn start(
         .await;
         hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
         let handle = id("prep");
+        let mut stored_content = content;
+        if stored_content.delivery_mode == Some(DeliveryMode::Direct) {
+            stored_content.delivery_mode = None;
+        }
         let prep = Preparation {
             owner: auth.owner.clone(),
             handle: handle.clone(),
             job_id: job_id.clone(),
-            content,
+            content: stored_content,
             selection: selection.clone(),
             degraded: result_degraded(&result),
             result,
@@ -1161,6 +1253,7 @@ async fn start(
             standalone_owner: false,
             session_owners: 1,
             closed: false,
+            can_convert: allow_convert,
         };
         hearth.playback.neutral.lock().await.preparations.insert(handle.clone(), prep);
         (handle, job_id, true)
@@ -1435,9 +1528,21 @@ async fn replace(
         subtitle_languages: input.subtitle_languages,
         original_language: input.original_language,
     };
-    if !valid_language_preferences(&languages) || !valid_start_at(input.start_at) {
+    let Some(parsed_delivery_mode) = DeliveryMode::parse(input.delivery_mode.as_deref()) else {
+        return error(StatusCode::BAD_REQUEST, "bad_request");
+    };
+    if !valid_language_preferences(&languages)
+        || !valid_start_at(input.start_at)
+        || !valid_playable(input.playable.as_ref())
+        || !valid_max_bitrate(input.max_bitrate)
+    {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
+    let allow_convert = can_convert(hearth, sources);
+    let requested_delivery_mode = match parsed_delivery_mode {
+        Some(DeliveryMode::Converted) if !allow_convert => Some(DeliveryMode::Auto),
+        other => other,
+    };
     let op = match begin(hearth, auth, "replace", &input.request_id, &raw).await {
         Ok(op) => op,
         Err(response) => return *response,
@@ -1460,6 +1565,18 @@ async fn replace(
     let mut base_content = old.content.clone();
     base_content.languages.merge_from(languages);
     base_content.receiver = receiver;
+    if let Some(player) = input.player.as_ref().and_then(Value::as_str) {
+        base_content.native_player = player == "native";
+    }
+    if input.playable.is_some() {
+        base_content.playable = input.playable;
+    }
+    if input.max_bitrate.is_some() {
+        base_content.max_bitrate = input.max_bitrate;
+    }
+    if requested_delivery_mode.is_some() {
+        base_content.delivery_mode = requested_delivery_mode;
+    }
     base_content.start_at = if input.start_at.is_some() {
         input.start_at
     } else if matches!(old.result, Prepared::Ready(_)) {
@@ -1503,11 +1620,15 @@ async fn replace(
     hearth.jobs.settle_playback(&job_id, durable_job_outcome(&result), now_ms() as i64);
     let end_old_remux =
         direct_adoption || (underlying_sid(&old.result).is_some() && underlying_sid(&result).is_none());
+    let mut stored_content = content;
+    if stored_content.delivery_mode == Some(DeliveryMode::Direct) {
+        stored_content.delivery_mode = None;
+    }
     let new = Preparation {
         owner: auth.owner.clone(),
         handle: id("prep"),
         job_id: job_id.clone(),
-        content,
+        content: stored_content,
         selection: input.selection,
         degraded: result_degraded(&result),
         result,
@@ -1517,6 +1638,7 @@ async fn replace(
         standalone_owner: false,
         session_owners: 1,
         closed: false,
+        can_convert: allow_convert,
     };
     let new_handle = new.handle.clone();
     let mut state = hearth.playback.neutral.lock().await;
@@ -1576,7 +1698,7 @@ async fn tracks(
     if !track_exists(&prep.result, "audio", audio) || !track_exists(&prep.result, "subtitle", subtitle) {
         return error(StatusCode::BAD_REQUEST, "bad_request");
     }
-    let audio_changed = audio != session.requested_audio;
+    let audio_changed = audio_selection_changed(&prep.result, &session, audio);
     let subtitle_changed = subtitle != session.requested_subtitle;
     let managed = underlying_sid(&prep.result).is_none();
     if audio_changed || (subtitle_changed && managed) {
@@ -1602,6 +1724,7 @@ async fn tracks(
                 audio: audio_index,
                 subtitle: subtitle_index,
                 replaces: underlying_sid(&prep.result).as_deref(),
+                filename: release_filename_of(&prep.result),
             },
         )
         .await;
@@ -1777,6 +1900,7 @@ async fn run(
             replaces,
             audio_track: None,
             subtitle_track: None,
+            pinned_filename: None,
             delivery,
             fresh,
             allow_direct_native: true,
@@ -1815,6 +1939,7 @@ struct TrackChange<'a> {
     audio: Option<u64>,
     subtitle: Option<i64>,
     replaces: Option<&'a str>,
+    filename: Option<&'a str>,
 }
 
 async fn run_with_tracks(
@@ -1836,6 +1961,7 @@ async fn run_with_tracks(
             replaces: change.replaces,
             audio_track: change.audio,
             subtitle_track: change.subtitle,
+            pinned_filename: change.filename,
             delivery: None,
             fresh: false,
             allow_direct_native: false,
@@ -1851,6 +1977,7 @@ struct RunOptions<'a> {
     replaces: Option<&'a str>,
     audio_track: Option<u64>,
     subtitle_track: Option<i64>,
+    pinned_filename: Option<&'a str>,
     delivery: Option<&'a str>,
     fresh: bool,
     allow_direct_native: bool,
@@ -1869,6 +1996,7 @@ async fn run_inner(
         replaces,
         audio_track,
         subtitle_track,
+        pinned_filename,
         delivery,
         fresh,
         allow_direct_native,
@@ -1910,6 +2038,10 @@ async fn run_inner(
                 languages: content.languages.clone(),
                 receiver: content.receiver,
                 start_at: content.start_at,
+                playable: content.playable.clone(),
+                max_bitrate: content.max_bitrate,
+                delivery_mode: content.delivery_mode,
+                native_player: content.native_player,
             };
             &resolved
         } else {
@@ -1921,10 +2053,12 @@ async fn run_inner(
     let Some(imdb) = content.imdb.as_deref() else {
         return unavailable_result("not_found", "This source is unavailable.");
     };
+    let allow_convert = can_convert(hearth, sources);
     if allow_direct_native
         && audio_track.is_none()
         && subtitle_track.is_none()
         && content.receiver.is_none()
+        && content.delivery_mode != Some(DeliveryMode::Converted)
         && supports_direct_native(&context.headers)
     {
         if let (Some(direct_config), Some(scout)) = (sources.direct_config, hearth.scout.as_ref()) {
@@ -1960,16 +2094,20 @@ async fn run_inner(
             );
         }
     }
-    let body = legacy_playback_body(
+    let effective_replaces =
+        if content.delivery_mode == Some(DeliveryMode::Direct) { None } else { replaces };
+    let mut body = legacy_playback_body(
         &context.headers,
         imdb,
         content,
         selection,
-        replaces,
+        effective_replaces,
         audio_track,
         subtitle_track,
         sources.remux_subtitles.is_some(),
+        allow_convert,
     );
+    pin_release_filename(&mut body, selection, pinned_filename);
     let bytes = Bytes::from(serde_json::to_vec(&body).expect("legacy playback request serializes"));
     let mut request =
         Request::builder().method(Method::POST).uri("/playback").body(Full::new(bytes)).unwrap();
@@ -2004,6 +2142,7 @@ fn legacy_playback_body(
     audio_track: Option<u64>,
     subtitle_track: Option<i64>,
     has_subtitles: bool,
+    allow_convert: bool,
 ) -> Value {
     let mut body = json!({"imdb": imdb});
     if let Some(season) = content.season {
@@ -2027,6 +2166,18 @@ fn legacy_playback_body(
     if let Some(start_at) = content.start_at.filter(|seconds| seconds.is_finite() && *seconds > 0.0) {
         body["startAt"] = json!(start_at);
     }
+    if let Some(max_bitrate) = content.max_bitrate.filter(|rate| *rate > 0) {
+        body["maxBitrate"] = json!(max_bitrate);
+    }
+    match content.delivery_mode {
+        Some(DeliveryMode::Converted) if allow_convert => {
+            body["directFailed"] = json!(true);
+        }
+        Some(DeliveryMode::Direct) => {
+            body["directOnly"] = json!(true);
+        }
+        _ => {}
+    }
     if let Some(audio) = content.languages.audio.as_ref() {
         let filtered: Vec<&str> = audio.iter().map(String::as_str).filter(|tag| !tag.is_empty()).collect();
         if !filtered.is_empty() {
@@ -2049,14 +2200,16 @@ fn legacy_playback_body(
         Some("apple-tv" | "apple-mobile")
     );
     // A receiver fetches the delivery itself: naming it lets the managed path keep to what that device plays (Scout's
-    // receiver-safe selection), or leave the release to Remux. `playable` still describes the client, as the legacy
-    // route's own receiver requests do.
+    // receiver-safe selection), or leave the release to Remux. Native HLS web clients (iOS Safari/Brave) also pass
+    // `player: "native"` so Remux pre-generates `init.mp4` before returning the playlist.
     if let Some(receiver) = content.receiver {
         body["player"] = json!(receiver.as_str());
-    } else if native {
+    } else if native || content.native_player {
         body["player"] = json!("native");
     }
-    if native {
+    if let Some(playable) = content.playable.as_ref() {
+        body["playable"] = playable.clone();
+    } else if native {
         body["playable"] = json!({
             "h264": 51,
             "hevcMain": 153,
@@ -2069,6 +2222,9 @@ fn legacy_playback_body(
             "flac": true,
             "dolbyVision": { "p5": true, "p8": true }
         });
+    } else if content.receiver == Some(Receiver::Cast) {
+        // An older client that asks for Cast without a capability report still must not receive raw 4K 10-bit HEVC HDR.
+        body["playable"] = json!({ "h264": 42 });
     }
     body
 }
@@ -2398,9 +2554,28 @@ fn representation(prep: &Preparation, auth: &Auth, session: Option<&Session>) ->
     }
     if let Some(session) = session {
         if let Some((url, expires)) = delivery_of(&prep.result) {
-            value["delivery"] = json!({"expiresAt":expires,"kind":session.delivery,"url":url});
+            let converted = underlying_sid(&prep.result).is_some();
+            let managed_hls = is_managed_hls(&prep.result);
+            let can_switch_to_converted =
+                prep.can_convert && (converted || managed_hls || is_direct_native(&prep.result));
+            let mut delivery = json!({
+                "canConvert": can_switch_to_converted,
+                "expiresAt": expires,
+                "kind": session.delivery,
+                "mode": if converted { "converted" } else { "direct" },
+                "url": url,
+            });
+            if converted {
+                delivery["segmentFormat"] = json!("fmp4");
+            } else if managed_hls {
+                delivery["segmentFormat"] = json!("ts");
+            }
+            value["delivery"] = delivery;
         }
         value["tracks"] = tracks_of(&prep.result, session);
+        if let Some(release) = release_of(&prep.result) {
+            value["release"] = release;
+        }
     }
     if let Prepared::External(external) = &prep.result {
         value["externalAction"] = json!({"url":external.get("externalUrl")});
@@ -2461,7 +2636,13 @@ fn tracks_of(result: &Prepared, session: &Session) -> Value {
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let active_audio = active_handle(&audio, &session.requested_audio, "automatic");
+    let selected_audio_index = value
+        .get("session")
+        .and_then(|session| session.get("audioTrack"))
+        .or_else(|| value.get("audioTrack"))
+        .and_then(Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok());
+    let active_audio = active_audio_handle(&audio, &session.requested_audio, selected_audio_index);
     let active_subtitle = active_handle(&subtitles, &session.requested_subtitle, "off");
     json!({
         "audio":audio,
@@ -2475,6 +2656,20 @@ fn tracks_of(result: &Prepared, session: &Session) -> Value {
 
 fn empty_tracks(session: &Session) -> Value {
     json!({"audio":[],"selection":{"audio":{"active":null,"fallback":false,"requested":session.requested_audio},"subtitle":{"active":null,"fallback":false,"requested":session.requested_subtitle}},"subtitles":[]})
+}
+
+fn active_audio_handle(tracks: &[Value], requested: &str, selected_index: Option<usize>) -> Option<String> {
+    if requested != "automatic"
+        && tracks.iter().any(|track| track.get("handle").and_then(Value::as_str) == Some(requested))
+    {
+        return Some(requested.to_string());
+    }
+    selected_index
+        .and_then(|index| tracks.get(index))
+        .or_else(|| tracks.first())
+        .and_then(|track| track.get("handle"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 fn active_handle(tracks: &[Value], requested: &str, automatic: &str) -> Option<String> {
@@ -2595,6 +2790,84 @@ fn valid_language_preferences(prefs: &LanguagePreferences) -> bool {
 
 fn valid_start_at(value: Option<f64>) -> bool {
     value.is_none_or(|seconds| seconds.is_finite() && seconds >= 0.0)
+}
+
+fn valid_playable(value: Option<&Value>) -> bool {
+    value.is_none_or(|raw| {
+        raw.is_object()
+            && serde_json::from_value::<den_remux::PlaybackRequest>(json!({
+                "imdb": "tt0000001",
+                "playable": raw,
+            }))
+            .is_ok()
+    })
+}
+
+fn valid_max_bitrate(value: Option<u64>) -> bool {
+    value.is_none_or(|rate| rate > 0)
+}
+
+fn can_convert(hearth: &Hearth, sources: Sources<'_>) -> bool {
+    !sources.guest && sources.remux_scout.is_some() && hearth.remux.is_some()
+}
+
+fn is_managed_hls(result: &Prepared) -> bool {
+    match result {
+        Prepared::Ready(value) => {
+            value.get("subtitleResync").and_then(|resync| resync.get("reason")).and_then(Value::as_str)
+                == Some("managed_delivery")
+        }
+        _ => false,
+    }
+}
+
+fn release_filename_of(result: &Prepared) -> Option<&str> {
+    let Prepared::Ready(value) = result else { return None };
+    value
+        .get("release")
+        .or_else(|| value.get("session").and_then(|session| session.get("release")))
+        .and_then(|release| release.get("filename"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+fn pin_release_filename(body: &mut Value, selection: &Selection, filename: Option<&str>) {
+    if selection.mode != "explicit" {
+        if let Some(filename) = filename.filter(|name| !name.is_empty()) {
+            body["filename"] = json!(filename);
+        }
+    }
+}
+
+fn audio_selection_changed(result: &Prepared, session: &Session, requested: &str) -> bool {
+    if requested == session.requested_audio {
+        return false;
+    }
+    let active = tracks_of(result, session)
+        .get("selection")
+        .and_then(|selection| selection.get("audio"))
+        .and_then(|audio| audio.get("active"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    active.as_deref() != Some(requested)
+}
+
+fn release_of(result: &Prepared) -> Option<Value> {
+    let Prepared::Ready(value) = result else { return None };
+    let release = value
+        .get("release")
+        .or_else(|| value.get("session").and_then(|session| session.get("release")))?
+        .as_object()?;
+    let filename = release.get("filename")?.as_str().filter(|name| !name.is_empty())?;
+    let mut out = serde_json::Map::new();
+    out.insert("filename".into(), json!(filename));
+    if let Some(label) = release.get("label").and_then(Value::as_str).filter(|label| !label.is_empty()) {
+        out.insert("label".into(), json!(label));
+    }
+    if let Some(size) = release.get("size").and_then(Value::as_u64) {
+        out.insert("size".into(), json!(size));
+    }
+    Some(Value::Object(out))
 }
 
 fn supports_direct_native(headers: &hyper::HeaderMap) -> bool {
@@ -2826,6 +3099,10 @@ mod tests {
                 languages: LanguagePreferences::default(),
                 receiver: None,
                 start_at: None,
+                playable: None,
+                max_bitrate: None,
+                delivery_mode: None,
+                native_player: false,
             },
             selection: Selection { mode: "explicit".into(), source_option_id: Some("src_one".into()) },
             result,
@@ -2836,6 +3113,7 @@ mod tests {
             session_owners: 1,
             closed: false,
             degraded: false,
+            can_convert: true,
         }
     }
 
@@ -3096,14 +3374,27 @@ mod tests {
             languages: LanguagePreferences::default(),
             receiver: None,
             start_at: None,
+            playable: None,
+            max_bitrate: None,
+            delivery_mode: None,
+            native_player: false,
         };
         let selection = Selection { mode: "explicit".into(), source_option_id: Some("opt-1".into()) };
 
         for product in ["apple-tv", "apple-mobile"] {
             let mut headers = hyper::HeaderMap::new();
             headers.insert("x-den-client", HeaderValue::from_static(product));
-            let body =
-                legacy_playback_body(&headers, "tt13875494", &content, &selection, None, None, None, false);
+            let body = legacy_playback_body(
+                &headers,
+                "tt13875494",
+                &content,
+                &selection,
+                None,
+                None,
+                None,
+                false,
+                true,
+            );
             assert_eq!(body["player"], "native");
             assert_eq!(body["playable"]["hevcMain10"], 153);
             assert_eq!(body["playable"]["hdr"], true);
@@ -3122,8 +3413,17 @@ mod tests {
 
         let mut web_headers = hyper::HeaderMap::new();
         web_headers.insert("x-den-client", HeaderValue::from_static("web"));
-        let web_body =
-            legacy_playback_body(&web_headers, "tt13875494", &content, &selection, None, None, None, false);
+        let web_body = legacy_playback_body(
+            &web_headers,
+            "tt13875494",
+            &content,
+            &selection,
+            None,
+            None,
+            None,
+            false,
+            true,
+        );
         assert!(web_body.get("player").is_none());
         assert!(web_body.get("playable").is_none());
     }
@@ -3141,6 +3441,10 @@ mod tests {
                 languages: LanguagePreferences::default(),
                 receiver: Receiver::from_member(Some(&member)),
                 start_at: None,
+                playable: None,
+                max_bitrate: None,
+                delivery_mode: None,
+                native_player: false,
             };
             for product in ["web", "apple-tv", "apple-mobile"] {
                 let mut headers = hyper::HeaderMap::new();
@@ -3154,9 +3458,14 @@ mod tests {
                     None,
                     None,
                     false,
+                    true,
                 );
                 assert_eq!(body["player"], player, "{product}");
-                assert_eq!(body.get("playable").is_some(), product != "web", "{product}");
+                let expect_playable = product != "web" || player == "cast";
+                assert_eq!(body.get("playable").is_some(), expect_playable, "{product} {player}");
+                if product == "web" && player == "cast" {
+                    assert_eq!(body["playable"], json!({ "h264": 42 }));
+                }
                 let (validated, _, _, _, _) =
                     crate::playback::validate_request(body).expect("receiver body passes Remux validation");
                 let managed = crate::playback::managed_request(&validated, None)
@@ -3186,15 +3495,20 @@ mod tests {
             languages: LanguagePreferences::default(),
             receiver: None,
             start_at: None,
+            playable: None,
+            max_bitrate: None,
+            delivery_mode: None,
+            native_player: false,
         };
-        let body = legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, true);
+        let body =
+            legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, true, true);
         assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));
         assert!(body.get("audio").is_none());
         assert!(body.get("originalLanguage").is_none());
         assert!(crate::playback::validate_request(body).is_ok());
 
         let no_subs_body =
-            legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, false);
+            legacy_playback_body(&headers, "tt6773088", &omitted, &selection, None, None, None, false, true);
         assert!(no_subs_body.get("subtitleLanguages").is_none());
 
         // Explicit preferences pass through untouched and pass Remux validation.
@@ -3206,7 +3520,8 @@ mod tests {
             },
             ..omitted.clone()
         };
-        let body = legacy_playback_body(&headers, "tt6773088", &explicit, &selection, None, None, None, true);
+        let body =
+            legacy_playback_body(&headers, "tt6773088", &explicit, &selection, None, None, None, true, true);
         assert_eq!(body["audio"], json!(["en", "sv"]));
         assert_eq!(body["subtitleLanguages"], json!(["sv", "en"]));
         assert_eq!(body["originalLanguage"], json!("en"));
@@ -3221,7 +3536,8 @@ mod tests {
             },
             ..omitted
         };
-        let body = legacy_playback_body(&headers, "tt6773088", &disabled, &selection, None, None, None, true);
+        let body =
+            legacy_playback_body(&headers, "tt6773088", &disabled, &selection, None, None, None, true, true);
         assert!(body.get("subtitleLanguages").is_none());
         assert!(crate::playback::validate_request(body).is_ok());
 
@@ -3340,13 +3656,18 @@ mod tests {
             languages: LanguagePreferences::default(),
             receiver: None,
             start_at: Some(0.0),
+            playable: None,
+            max_bitrate: None,
+            delivery_mode: None,
+            native_player: false,
         };
-        let zero = legacy_playback_body(&headers, "tt33043892", &base, &selection, None, None, None, false);
+        let zero =
+            legacy_playback_body(&headers, "tt33043892", &base, &selection, None, None, None, false, true);
         assert!(zero.get("startAt").is_none());
 
         let resumed = Content { start_at: Some(417.0), ..base };
         let body =
-            legacy_playback_body(&headers, "tt33043892", &resumed, &selection, None, None, None, false);
+            legacy_playback_body(&headers, "tt33043892", &resumed, &selection, None, None, None, false, true);
         assert_eq!(body["startAt"], json!(417.0));
         assert!(crate::playback::validate_request(body).is_ok());
     }
@@ -3418,5 +3739,196 @@ mod tests {
         assert!(
             direct_native_prepared(den_scout::direct_native::DirectNativeOutcome::FallbackToRemux).is_none()
         );
+    }
+
+    #[test]
+    fn web_playable_max_bitrate_and_delivery_mode_forward_and_gate_conversion() {
+        let selection = Selection { mode: "automatic".into(), source_option_id: None };
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-den-client", HeaderValue::from_static("web"));
+
+        let web_playable = json!({ "h264": 42, "hevcMain": 0, "hdr": false });
+        assert!(valid_playable(Some(&web_playable)));
+        assert!(!valid_playable(Some(&json!("not-an-object"))));
+        assert!(valid_max_bitrate(Some(8_000_000)));
+        assert!(!valid_max_bitrate(Some(0)));
+        assert_eq!(DeliveryMode::parse(None), Some(None));
+        assert_eq!(DeliveryMode::parse(Some("converted")), Some(Some(DeliveryMode::Converted)));
+        assert_eq!(DeliveryMode::parse(Some("direct")), Some(Some(DeliveryMode::Direct)));
+        assert_eq!(DeliveryMode::parse(Some("auto")), Some(Some(DeliveryMode::Auto)));
+        assert_eq!(DeliveryMode::parse(Some("other")), None);
+
+        let converted = Content {
+            imdb: Some("tt33043892".into()),
+            season: Some(2),
+            episode: Some(8),
+            managed_ref: None,
+            addon: None,
+            languages: LanguagePreferences::default(),
+            receiver: Some(Receiver::Cast),
+            start_at: None,
+            playable: Some(web_playable.clone()),
+            max_bitrate: Some(8_000_000),
+            delivery_mode: Some(DeliveryMode::Converted),
+            native_player: false,
+        };
+        let member_body = legacy_playback_body(
+            &headers,
+            "tt33043892",
+            &converted,
+            &selection,
+            None,
+            None,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(member_body["playable"], web_playable);
+        assert_eq!(member_body["maxBitrate"], json!(8_000_000));
+        assert_eq!(member_body["directFailed"], json!(true));
+        let (validated, direct_failed, direct_only, _, _) =
+            crate::playback::validate_request(member_body).expect("converted web body passes validation");
+        assert!(direct_failed && !direct_only);
+        assert_eq!(validated["maxBitrate"], json!(8_000_000));
+
+        // Guests (allow_convert = false) cannot force directFailed.
+        let guest_body = legacy_playback_body(
+            &headers,
+            "tt33043892",
+            &converted,
+            &selection,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert!(guest_body.get("directFailed").is_none());
+
+        let direct = Content { delivery_mode: Some(DeliveryMode::Direct), ..converted };
+        let direct_body =
+            legacy_playback_body(&headers, "tt33043892", &direct, &selection, None, None, None, true, true);
+        let (_, direct_failed, direct_only, _, _) =
+            crate::playback::validate_request(direct_body).expect("direct web body passes validation");
+        assert!(!direct_failed && direct_only);
+
+        let ios_native = Content { receiver: None, native_player: true, ..direct };
+        let ios_body = legacy_playback_body(
+            &headers,
+            "tt33043892",
+            &ios_native,
+            &selection,
+            None,
+            None,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(ios_body["player"], json!("native"));
+        let (validated, _, _, _, _) =
+            crate::playback::validate_request(ios_body).expect("ios native web body passes validation");
+        let managed = crate::playback::managed_request(&validated, None).expect("managed request");
+        assert!(!managed.receiver, "native web HLS must not be misclassified as a remote receiver");
+    }
+
+    #[test]
+    fn representation_exposes_delivery_mode_segment_format_can_convert_and_active_audio_index() {
+        let session = session();
+        let remux = preparation(Prepared::Ready(json!({
+            "url": "/remux/s/abc/sig/master.m3u8",
+            "session": {
+                "id": "abc",
+                "expiresAt": 123,
+                "audioTrack": 1,
+                "audioTracks": [
+                    { "language": "pt-BR", "name": "Portuguese" },
+                    { "language": "en", "name": "English" }
+                ],
+                "subtitles": []
+            }
+        })));
+        let remux_rep = representation(&remux, &auth(), Some(&session));
+        assert_eq!(remux_rep["delivery"]["mode"], "converted");
+        assert_eq!(remux_rep["delivery"]["canConvert"], true);
+        assert_eq!(remux_rep["delivery"]["segmentFormat"], "fmp4");
+        assert_eq!(
+            remux_rep["tracks"]["selection"]["audio"]["active"], remux_rep["tracks"]["audio"][1]["handle"],
+            "automatic selection reports the track index Remux actually picked, not audio[0]"
+        );
+
+        let managed = preparation(Prepared::Ready(json!({
+            "url": "https://cdn.example/stream.m3u8",
+            "release": {
+                "filename": "Show.S01E02.MULTi.2160p.WEB.H265-SUPPLY.mkv",
+                "label": "4K • WEB • 6.0 GB",
+                "size": 6_396_402_813u64
+            },
+            "subtitleResync": { "supported": false, "reason": "managed_delivery" },
+            "audioTrack": 0,
+            "audioTracks": [{ "language": "en" }],
+            "subtitles": []
+        })));
+        let managed_rep = representation(&managed, &auth(), Some(&session));
+        assert_eq!(managed_rep["delivery"]["mode"], "direct");
+        assert_eq!(managed_rep["delivery"]["canConvert"], true);
+        assert_eq!(managed_rep["delivery"]["segmentFormat"], "ts");
+        assert_eq!(
+            managed_rep["release"],
+            json!({
+                "filename": "Show.S01E02.MULTi.2160p.WEB.H265-SUPPLY.mkv",
+                "label": "4K • WEB • 6.0 GB",
+                "size": 6_396_402_813u64
+            })
+        );
+
+        let guest_managed = Preparation { can_convert: false, ..managed };
+        let guest_rep = representation(&guest_managed, &auth(), Some(&session));
+        assert_eq!(guest_rep["delivery"]["canConvert"], false);
+
+        let addon = preparation(Prepared::Ready(json!({
+            "url": "https://addon.example/video.mp4",
+            "subtitles": []
+        })));
+        let addon_rep = representation(&addon, &auth(), Some(&session));
+        assert_eq!(addon_rep["delivery"]["mode"], "direct");
+        assert_eq!(addon_rep["delivery"]["canConvert"], false);
+        assert!(addon_rep["delivery"].get("segmentFormat").is_none());
+    }
+
+    #[test]
+    fn subtitle_toggle_with_active_audio_does_not_mark_audio_changed_and_track_changes_pin_filename() {
+        let ready = Prepared::Ready(json!({
+            "url": "/remux/s/session1/sig/master.m3u8",
+            "release": { "filename": "Crystal.Lake.S01E04.2160p.WEB-DL.mkv", "label": "4K • WEB-DL", "size": 3_300_000_000u64 },
+            "session": {
+                "sid": "session1",
+                "audioTrack": 1,
+                "audioTracks": [{ "language": "it" }, { "language": "en" }],
+                "subtitles": [{ "language": "en", "name": "English" }]
+            }
+        }));
+        let session = session();
+        let tracks = tracks_of(&ready, &session);
+        let active_audio = tracks["selection"]["audio"]["active"].as_str().expect("active audio handle");
+        let other_audio = tracks["audio"][0]["handle"].as_str().expect("italian audio handle");
+
+        assert!(
+            !audio_selection_changed(&ready, &session, active_audio),
+            "sending the already-active audio handle during a subtitle toggle must not rebuild the session"
+        );
+        assert!(
+            audio_selection_changed(&ready, &session, other_audio),
+            "explicitly picking a different audio track must still trigger a track change"
+        );
+
+        let mut body = json!({ "imdb": "tt23148340", "audioTrack": 1 });
+        let auto = Selection { mode: "automatic".into(), source_option_id: None };
+        pin_release_filename(&mut body, &auto, release_filename_of(&ready));
+        assert_eq!(body["filename"], json!("Crystal.Lake.S01E04.2160p.WEB-DL.mkv"));
+
+        let mut explicit_body = json!({ "imdb": "tt23148340", "sourceOptionId": "src_1", "audioTrack": 1 });
+        let explicit = Selection { mode: "explicit".into(), source_option_id: Some("src_1".into()) };
+        pin_release_filename(&mut explicit_body, &explicit, release_filename_of(&ready));
+        assert!(explicit_body.get("filename").is_none());
     }
 }

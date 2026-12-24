@@ -18,6 +18,7 @@
         "name": "4K • WEB-DL • HDR • 12 GB",
         "description": "TorBox · Ready",
         "readiness": "ready",
+        "availability": "instant",
         "actions": ["play"]
       }
     },
@@ -29,6 +30,7 @@
         "name": "4K • WEB-DL • HDR • 12 GB",
         "description": "Förbereder källan",
         "readiness": "preparing",
+        "availability": "weak",
         "actions": []
       }
     },
@@ -51,6 +53,7 @@
         "name": "4K • WEB-DL • HDR • 12 GB",
         "description": "Not available yet",
         "readiness": "unavailable",
+        "availability": "unavailable",
         "actions": []
       }
     },
