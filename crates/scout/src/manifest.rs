@@ -64,12 +64,16 @@ pub fn unconfigured_manifest() -> serde_json::Value {
 /// Go `buildManifest`: the manifest for a config (`None` = unconfigured).
 pub(crate) fn build_manifest(config: Option<&Config>) -> ManifestJson {
     let mut description =
-        "Self-hosted stream aggregator for Den — configure to add your debrid token.".to_owned();
+        "Self-hosted stream aggregator for Den — configure to add your stream sources.".to_owned();
     let mut install_id = String::new();
     if let Some(config) = config {
         install_id = config.iid.clone();
         let services: Vec<&str> = config.debrid.iter().map(|d| d.service.as_str()).collect();
-        description = format!("Cached-first, ranked, junk-filtered streams via {}.", services.join(", "));
+        description = if services.is_empty() {
+            "Ranked streams from your configured sources.".to_owned()
+        } else {
+            format!("Cached-first, ranked, junk-filtered streams via {}.", services.join(", "))
+        };
     }
     ManifestJson {
         id: "com.den.scout".to_owned(),
@@ -82,5 +86,22 @@ pub(crate) fn build_manifest(config: Option<&Config>) -> ManifestJson {
         catalogs: Vec::new(),
         behavior_hints: ManifestHints { configurable: true, configuration_required: config.is_none() },
         den_install_id: install_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_description_omits_debrid_when_unconfigured_or_sources_only() {
+        let unconfigured = build_manifest(None).description;
+        assert!(
+            !unconfigured.to_ascii_lowercase().contains("debrid"),
+            "unconfigured Scout manifest must not assume a debrid token: {unconfigured}"
+        );
+        let cfg = Config::default();
+        let sources_only = build_manifest(Some(&cfg)).description;
+        assert_eq!(sources_only, "Ranked streams from your configured sources.");
     }
 }

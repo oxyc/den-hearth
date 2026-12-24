@@ -600,7 +600,7 @@ pub fn manifest(install: Option<&Install>) -> Value {
             format!("Den: {} from your own node.", offered.join(", "))
         }
         None => {
-            "Den's self-hosted node: streams through your debrid account, subtitles and trailers — configure \
+            "Den's self-hosted media node: streams from your addons, subtitles and trailers — configure \
                  to choose which."
                 .to_owned()
         }
@@ -766,6 +766,11 @@ mod tests {
                 .unwrap()
                 .to_owned()
         };
+        let unconfigured = manifest(None)["description"].as_str().unwrap().to_owned();
+        assert!(
+            !unconfigured.to_ascii_lowercase().contains("debrid"),
+            "unconfigured Hearth manifest must not assume a debrid account: {unconfigured}"
+        );
         assert_eq!(
             description(vec!["scout", "subs", "reel"]),
             "Den: streams, subtitles, trailers from your own node."
