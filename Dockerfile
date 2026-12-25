@@ -17,20 +17,22 @@
 
 # ---- build: Rust, with the dependency layer cached by cargo-chef ----------------------------------
 FROM rust:1-trixie AS chef
-RUN cargo install cargo-chef --version 0.1.78 --locked
+COPY --from=lukemathwalker/cargo-chef:0.1.78-rust-1-trixie /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 WORKDIR /src
 
 # The recipe is the workspace's manifests and lockfile only, so the layer below is keyed on dependencies:
 # a code-only change recompiles the workspace crates, not the dependency tree, and a release (which moves
-# only VERSION) recompiles nothing.
+# only VERSION) or non-Rust change (tools, controller, docs, workflows) recompiles nothing.
 FROM chef AS planner
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json -p den-hearth
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
 # Empty in every release build. bench/http builds with `stub-upstreams`, which points the upstream bases at local stubs.
 ARG HEARTH_FEATURES=""
 RUN cargo build --release --locked -p den-hearth ${HEARTH_FEATURES:+--features "$HEARTH_FEATURES"}   # `strip = true` in the release profile
@@ -212,16 +214,24 @@ RUN sh scripts/probe-general-ffmpeg.sh /usr/local/bin/ffmpeg-general /usr/local/
     && touch /general-e2e-passed
 
 # ---- test: Remux's #[ignore]d end-to-end tests against its own ffmpeg ---------------------------------
+# Cook dev/test dependencies separately so main can cache them (`scope=e2e-deps`) without exporting
+# ephemeral per-commit test binaries to the GitHub Actions cache.
+FROM chef AS e2e-deps
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 zlib1g libva2 libva-drm2 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --tests --locked --recipe-path recipe.json -p den-remux
+
 # `docker build --target e2e .` (CI runs it; the default build skips it). The segment alignment depends on
 # exactly how ffmpeg seeks, so these tests only count with the ffmpeg the image ships. ffprobe is built for
 # them alone; the runtime image does not carry it. No GPU here: the transcode's flags are unit-tested.
-FROM chef AS e2e
-RUN apt-get update && apt-get install -y --no-install-recommends libssl3t64 zlib1g libva2 libva-drm2 \
-    && rm -rf /var/lib/apt/lists/*
+# Runs only `#[ignore]`d tests: `checks` already runs every non-ignored `den-remux` test via nextest.
+FROM e2e-deps AS e2e
 COPY --from=general-e2e /general-e2e-passed /general-e2e-passed
 COPY --from=ffmpeg /opt/ffmpeg/bin/ffmpeg /opt/ffmpeg/bin/ffprobe /usr/local/bin/
-COPY . .
-RUN cargo test --locked -p den-remux -- --include-ignored
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo test --locked -p den-remux -- --ignored
 
 # ---- test: Remux's ffmpeg alone, at the runtime image's path --------------------------------------------
 # The cross-repo playback e2e (den-edge `web/e2e-stack/ci.sh`) copies /usr/local/bin/ffmpeg-remux out of an image.

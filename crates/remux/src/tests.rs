@@ -5945,12 +5945,13 @@ async fn a_cancelled_fetch_backs_off_like_a_failed_one() {
     assert_eq!(call(&b, "GET", &master_url, None, "").await.status, StatusCode::OK);
     let s = b.session(&sid).unwrap();
     RESUME_HOLD_46.store(true, Relaxed);
-    let mut fetch = Box::pin(s.resolve_again(&b));
-    tokio::select! {
-        done = &mut fetch => panic!("the fetch finished ({done}) though scout was holding its answer"),
-        held = RESUME_HELD.acquire() => held.unwrap().forget(),
+    {
+        let mut fetch = std::pin::pin!(s.resolve_again(&b));
+        tokio::select! {
+            done = &mut fetch => panic!("the fetch finished ({done}) though scout was holding its answer"),
+            held = RESUME_HELD.acquire() => held.unwrap().forget(),
+        }
     }
-    drop(fetch);
     let asked = resume_calls("46");
     assert!(!s.resolve_again(&b).await, "backing off");
     assert_eq!(resume_calls("46"), asked, "nothing asked of scout");

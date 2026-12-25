@@ -1,6 +1,6 @@
-# The two builds CI runs from the Dockerfile. Each writes its own GitHub Actions cache scope, so the e2e job and
-# the image build never overwrite each other's cache when they run side by side; the e2e build also reads the
-# image's scope for the ffmpeg stage they share.
+# The builds CI runs from the Dockerfiles. Durable cache scopes (`release-image`, `controller-release-image`,
+# `e2e-deps`) are exported only on main (`candidate` in ci.yml) so PRs read warm caches without writing
+# per-PR or ephemeral test-run layers to the shared GitHub Actions cache quota.
 group "default" {
   targets = ["hearth"]
 }
@@ -38,18 +38,27 @@ target "hearth" {
 }
 
 # Remux's ffmpeg alone, for the cross-repo playback e2e. The workflow names where it is pushed (`*.output`).
+# Reads the ffmpeg stage directly from main's `release-image` cache; no cache-to needed for a single COPY layer.
 target "stack-ffmpeg" {
   inherits   = ["common"]
   target     = "stack-ffmpeg"
-  cache-from = ["type=gha,scope=stack-ffmpeg", "type=gha,scope=e2e", "type=gha,scope=release-image"]
-  cache-to   = ["type=gha,mode=max,scope=stack-ffmpeg"]
+  cache-from = ["type=gha,scope=release-image"]
 }
 
-# Remux's #[ignore]d end-to-end tests against the image's own ffmpeg. Nothing is exported but the cache.
+# Pre-cooked dev/test dependencies for Remux's e2e stage. Exported only on main (ci.yml) so PRs read
+# main's warm dependency cache without writing per-PR or ephemeral test-run layers to the GHA cache.
+target "e2e-deps" {
+  inherits   = ["common"]
+  target     = "e2e-deps"
+  cache-from = ["type=gha,scope=e2e-deps", "type=gha,scope=release-image"]
+  output     = ["type=cacheonly"]
+}
+
+# Remux's #[ignore]d end-to-end tests against the image's own ffmpeg. Reads cached deps and ffmpeg;
+# never exports ephemeral test-run layers to the GitHub Actions cache.
 target "e2e" {
   inherits   = ["common"]
   target     = "e2e"
-  cache-from = ["type=gha,scope=e2e", "type=gha,scope=release-image"]
-  cache-to   = ["type=gha,mode=max,scope=e2e"]
+  cache-from = ["type=gha,scope=e2e-deps", "type=gha,scope=release-image"]
   output     = ["type=cacheonly"]
 }

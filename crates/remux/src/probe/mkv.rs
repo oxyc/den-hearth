@@ -497,7 +497,7 @@ pub async fn probe(src: &Source<'_>, head: &[u8]) -> Result<MediaInfo, ProbeErro
         let features = super::vp9_features(&video.private);
         let recorded =
             super::Vp9Config { depth: features.depth.or(Some(video.bits).filter(|b| *b > 0)), ..features };
-        let rate = (video.default_duration > 0).then(|| 1e9 / video.default_duration as f64);
+        let rate = (video.default_duration > 0).then_some(1e9 / video.default_duration as f64);
         let (codecs, vp9_hdr, vp9_hlg) =
             super::vp9_track(recorded, colour(video), video.width, video.height, rate);
         (hdr, hlg) = (vp9_hdr, vp9_hlg);
@@ -614,7 +614,7 @@ pub async fn probe(src: &Source<'_>, head: &[u8]) -> Result<MediaInfo, ProbeErro
         height: video.height,
         hdr,
         hlg,
-        frame_rate: (video.default_duration > 0).then(|| 1e9 / video.default_duration as f64),
+        frame_rate: (video.default_duration > 0).then_some(1e9 / video.default_duration as f64),
         dolby_vision,
         dolby_vision_record_mismatch,
         dolby_vision_recordless,

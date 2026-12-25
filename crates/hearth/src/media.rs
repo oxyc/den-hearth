@@ -642,7 +642,7 @@ mod tests {
             }
         });
         let g = gate(1, 30, 60);
-        let mut b = Box::pin(body(
+        let mut b = std::pin::pin!(body(
             g.guard(Response::new(StreamBody::new(frames).boxed()), g.try_enter(MediaClass::Remux).unwrap()),
         ));
         // Start the pump without consuming a frame.

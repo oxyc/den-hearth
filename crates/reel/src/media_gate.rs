@@ -408,7 +408,7 @@ mod tests {
             futures_util::stream::pending(),
         );
         let response = Response::new(StreamBody::new(frames).boxed());
-        let mut body = Box::pin(gate.guard(response, gate.try_enter().unwrap()).into_body());
+        let mut body = std::pin::pin!(gate.guard(response, gate.try_enter().unwrap()).into_body());
 
         // Signal the task to start without consuming its first frame. It fills the one-frame queue,
         // holds the second frame at send, and is therefore genuinely downstream-backpressured.

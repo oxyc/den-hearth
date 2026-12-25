@@ -31,16 +31,19 @@ if [ "$TEST_ONLY" = 0 ]; then
     "$(getconf _NPROCESSORS_ONLN)" "$(rustc --version)" "$(uptime | sed 's/.*load averages*: //')" >"$RESULT"
 fi
 
-for crate in $CRATES; do
-  RAW=$(mktemp "${TMPDIR:-/tmp}/divan-$crate.XXXXXX")
-  if [ "$TEST_ONLY" = 1 ]; then
-    cargo bench -p "den-$crate" --features bench --bench "$crate" --locked -- --test ${FILTER:+"$FILTER"}
-  else
+if [ "$TEST_ONLY" = 1 ]; then
+  ARGS=()
+  for crate in $CRATES; do
+    ARGS+=(-p "den-$crate" --features "den-$crate/bench" --bench "$crate")
+  done
+  cargo bench "${ARGS[@]}" --locked -- --test ${FILTER:+"$FILTER"}
+else
+  for crate in $CRATES; do
+    RAW=$(mktemp "${TMPDIR:-/tmp}/divan-$crate.XXXXXX")
     cargo bench -p "den-$crate" --features bench --bench "$crate" --locked -- --color never \
       ${DIVAN_ARGS:-} ${FILTER:+"$FILTER"} | tee "$RAW"
     python3 "$ROOT/bench/divan_to_jsonl.py" "$crate" <"$RAW" >>"$RESULT"
-  fi
-  rm -f "$RAW"
-done
-
-[ "$TEST_ONLY" = 1 ] || echo "wrote $RESULT"
+    rm -f "$RAW"
+  done
+  echo "wrote $RESULT"
+fi
