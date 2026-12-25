@@ -400,7 +400,7 @@ fn parse_moov(moov: &[u8]) -> Result<MediaInfo, ProbeError> {
             let ticks = runs.as_chunks::<8>().0.iter().try_fold(0u64, |ticks, run| {
                 ticks.checked_add((u32_at(run, 0)? as u64).checked_mul(u32_at(run, 4)? as u64)?)
             })?;
-            (ticks > 0).then(|| frames as f64 * video.timescale as f64 / ticks as f64)
+            (ticks > 0).then_some(frames as f64 * video.timescale as f64 / ticks as f64)
         }),
         dolby_vision: DOVI_CONFIG_TYPES.iter().find_map(config).and_then(super::dovi_config),
         dolby_vision_record_mismatch: false,

@@ -470,7 +470,7 @@ pub async fn probe(src: &Source<'_>, head: &[u8]) -> Result<MediaInfo, ProbeErro
         height: pic.height,
         hdr: pic.hdr,
         hlg: pic.hlg,
-        frame_rate: pic.frame_rate.or_else(|| (frame > 0).then(|| 90_000.0 / frame as f64)),
+        frame_rate: pic.frame_rate.or_else(|| (frame > 0).then_some(90_000.0 / frame as f64)),
         dolby_vision: None,
         dolby_vision_record_mismatch: false,
         dolby_vision_recordless: false,
