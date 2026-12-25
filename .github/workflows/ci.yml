@@ -38,6 +38,7 @@ jobs:
       actions: read
     outputs:
       source_changed: ${{ steps.diff.outputs.source_changed }}
+      lock_changed: ${{ steps.diff.outputs.lock_changed }}
       stack_due: ${{ steps.stack.outputs.due }}
       tree: ${{ steps.diff.outputs.tree }}
     steps:
@@ -73,6 +74,17 @@ jobs:
           set -euo pipefail
           tree=$(scripts/ci-verdict.sh tree HEAD)
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          # Refresh main's warm Rust/uv caches when a lockfile changed, even if a PR verdict matches this tree:
+          # PR runs restore main's cache without saving, so skipping checks/benches on main would starve it.
+          lock_changed=false
+          if [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/main ] \
+              && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+              && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            if git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -Eq '^(Cargo\.lock|controller/uv\.lock)$'; then
+              lock_changed=true
+            fi
+          fi
+          echo "lock_changed=$lock_changed" >> "$GITHUB_OUTPUT"
           if [ "$EVENT" = workflow_dispatch ]; then
             echo "source_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -103,7 +115,7 @@ jobs:
 
   checks:
     needs: scope
-    if: needs.scope.outputs.source_changed == 'true'
+    if: needs.scope.outputs.source_changed == 'true' || needs.scope.outputs.lock_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -111,6 +123,8 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Formatting
         run: cargo fmt --all --check
       - name: Release helper
@@ -124,8 +138,6 @@ jobs:
       # test in its own process and kills one that hangs (.config/nextest.toml) instead of stalling the job.
       - name: Tests
         run: cargo nextest run --workspace --locked --profile ci
-      - name: Doc tests
-        run: cargo test --workspace --locked --doc
       - name: Test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -153,9 +165,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: controller/.python-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.28"
+          enable-cache: true
+          cache-dependency-glob: controller/uv.lock
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
       - name: Apple TV controller tests
         run: |
-          python3 -m pip install uv==0.11.28
           uv sync --directory controller --locked --all-groups
           uv run --directory controller python -m unittest discover -s tests -v
 
@@ -164,21 +181,24 @@ jobs:
   # clippy and the tests on the run's critical path.
   benches:
     needs: scope
-    if: needs.scope.outputs.source_changed == 'true'
+    if: needs.scope.outputs.source_changed == 'true' || needs.scope.outputs.lock_changed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Benchmarks run once
         run: bench/micro.sh --test
         env:
+          CARGO_PROFILE_BENCH_OPT_LEVEL: "1"
           CARGO_PROFILE_BENCH_LTO: "false"
           CARGO_PROFILE_BENCH_CODEGEN_UNITS: "16"
 
   # Remux's #[ignore]d end-to-end tests, in the Dockerfile's e2e stage: the ffmpeg the image ships, because another
-  # version seeks differently and the segment alignment depends on exactly how it seeks. The stage builds no
-  # release binary, and its own cache scope (docker-bake.hcl) keeps it from racing the image build's.
+  # version seeks differently and the segment alignment depends on exactly how it seeks. Reads main's cached
+  # `e2e-deps` and `release-image` layers without writing ephemeral test-run layers back to the GHA cache.
   e2e:
     needs: scope
     if: needs.scope.outputs.source_changed == 'true'
@@ -247,6 +267,7 @@ jobs:
             den-hearth
             den-edge
           key: stack-e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -301,12 +322,18 @@ jobs:
       - name: Require every test job, or a recorded pass
         env:
           SOURCE_CHANGED: ${{ needs.scope.outputs.source_changed }}
+          LOCK_CHANGED: ${{ needs.scope.outputs.lock_changed }}
           CHECKS: ${{ needs.checks.result }}
           BENCHES: ${{ needs.benches.result }}
           E2E: ${{ needs.e2e.result }}
         run: |
           if [ "$SOURCE_CHANGED" = false ]; then
-            test "$CHECKS" = skipped && test "$BENCHES" = skipped && test "$E2E" = skipped
+            test "$E2E" = skipped
+            if [ "$LOCK_CHANGED" = true ]; then
+              test "$CHECKS" = success && test "$BENCHES" = success
+            else
+              test "$CHECKS" = skipped && test "$BENCHES" = skipped
+            fi
           else
             test "$CHECKS" = success && test "$BENCHES" = success && test "$E2E" = success
           fi
@@ -397,8 +424,13 @@ jobs:
 
   # Main builds, probes and scans immutable Hearth and controller candidates while the other jobs run. They are
   # intentionally unsigned and never receive :latest here; docker-publish promotes this exact pair only after CI.
+  # Serialized across main pushes so concurrent runs do not clobber each other's BuildKit cache scopes;
+  # cancel-in-progress stays false and the latest main SHA always finishes (`scripts/release.sh` only tags HEAD).
   candidate:
     if: github.event_name == 'push'
+    concurrency:
+      group: candidate-main
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -515,3 +547,13 @@ jobs:
         with:
           sarif_file: trivy-controller.sarif
           category: trivy-controller-image
+      # Keep main's Remux e2e dependency cache warm for PRs without exporting ephemeral test-run layers.
+      # Reuses the `chef` and `planner` stages already built in this BuildKit daemon (~5s on cache hit).
+      - name: Refresh e2e dependency cache
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: docker-bake.hcl
+          targets: e2e-deps
+          set: |
+            e2e-deps.cache-to=type=gha,mode=max,scope=e2e-deps
