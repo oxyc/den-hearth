@@ -59,6 +59,10 @@ const SUBTITLE_LEAD_SEGMENTS: usize = 12;
 const RESTART_GAP_SEGMENTS: usize = 3;
 /// How long a segment request waits for ffmpeg before answering 503 with Retry-After.
 const SEGMENT_WAIT: Duration = Duration::from_secs(20);
+/// How long a subtitle window behind the current playback position waits for a concurrent backward video seek before
+/// answering with an empty WebVTT (`no-store`). AirPlay probes `sub0_0.vtt` when resuming mid-stream to read
+/// `X-TIMESTAMP-MAP`, without requesting `seg0.m4s`; waiting out `SEGMENT_WAIT` makes AirPlay time out and stall.
+const BEHIND_SUBTITLE_WAIT: Duration = Duration::from_millis(500);
 /// How long creating a session for a native player waits for its `init.mp4` (`Session::prepare`).
 const INIT_WAIT: Duration = Duration::from_secs(15);
 /// `start_producer` taking at least this long is worth a log line: resuming a merely paused job answers in
@@ -1317,7 +1321,9 @@ impl Session {
     /// makes it is kept going, resumed, or started where the runs have read to, as the video's next request would.
     /// Apple TV asks for no more video while a window it asked for goes unanswered, so a run left paused for that video
     /// never came, and the player gave up on the window and replayed what it had already played. A window behind the
-    /// video, or further ahead (a seek), starts nothing: its video's requests drive that.
+    /// video, or further ahead (a seek), starts nothing: its video's requests drive that. When a window behind the
+    /// video has no producer able to reach it after `BEHIND_SUBTITLE_WAIT`, it answers with an empty WebVTT
+    /// (`no-store`) so an AirPlay mid-stream probe of `sub0_0.vtt` succeeds without stalling playback.
     pub async fn serve_subtitle_window(&self, st: &Arc<AppState>, n: usize, w: usize) -> Response<Body> {
         let (Some(track), Some(seg)) = (self.renditions.get(n).and_then(|r| r.own), self.segments.get(w))
         else {
@@ -1325,9 +1331,10 @@ impl Session {
         };
         // Segment 0 starts at 0 whatever the file's first keyframe says, and a job for it starts at that keyframe.
         let from = seg.start.max(self.info.keyframes.first().copied().unwrap_or(0.0));
-        let deadline = Instant::now() + SEGMENT_WAIT;
+        let started = Instant::now();
+        let deadline = started + SEGMENT_WAIT;
         loop {
-            let (start, doc) = {
+            let (start, doc, behind) = {
                 let mut i = self.lock();
                 if i.ended {
                     return gone();
@@ -1349,11 +1356,17 @@ impl Session {
                 if doc.is_some() {
                     i.subtitle_used = Some((n, "embedded"));
                 }
-                (start, doc)
+                let behind = doc.is_none()
+                    && w < i.want
+                    && !i.job.as_ref().is_some_and(|j| j.exit.is_none() && j.start <= from + SNAP);
+                (start, doc, behind)
             };
             self.wake.notify_one();
             if let Some(doc) = doc {
                 return httputil::text("text/vtt; charset=utf-8", &self.cache_control(), doc);
+            }
+            if behind && started.elapsed() >= BEHIND_SUBTITLE_WAIT {
+                return httputil::text("text/vtt; charset=utf-8", "no-store", crate::subs::EMPTY.into());
             }
             if Instant::now() >= deadline {
                 return busy();

@@ -3993,6 +3993,45 @@ async fn concurrent_embedded_subtitle_windows_never_deadlock_with_supervisor() {
     state.end_all("test").await;
 }
 
+/// Resuming mid-stream and probing `sub0_0.vtt` (as AirPlay does to read `X-TIMESTAMP-MAP`) without requesting
+/// `seg0.m4s` must return an empty `no-store` WebVTT promptly rather than hanging for `SEGMENT_WAIT`. Once a real
+/// run later covers segment 0, `sub0_0.vtt` serves the real cues with normal session caching.
+#[tokio::test]
+async fn behind_subtitle_window_probe_returns_empty_instead_of_stalling() {
+    let origin = origin().await;
+    let state = test_state(&origin, 2, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let body = r#"{"imdb":"tt0000015","startAt":20}"#;
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    let base = j["playlist"].as_str().unwrap().trim_end_matches("master.m3u8").to_string();
+    let session = state.sessions().values().next().cloned().expect("session");
+    assert!(session.wanted() > 0, "mid-stream startAt should start past segment 0");
+
+    let probe = tokio::time::timeout(
+        Duration::from_secs(3),
+        call(&state, "GET", &format!("{base}sub0_0.vtt"), None, ""),
+    )
+    .await
+    .expect("behind-window sub0_0.vtt probe must not stall for SEGMENT_WAIT");
+    assert_eq!(probe.status, StatusCode::OK, "{}", probe.text());
+    assert_eq!(probe.headers["content-type"], "text/vtt; charset=utf-8");
+    assert_eq!(probe.headers["cache-control"], "no-store");
+    assert_eq!(probe.text(), crate::subs::EMPTY);
+
+    let track = session.renditions[0].own.expect("embedded track");
+    let vtt = session.dir.join("seeded-zero.vtt");
+    std::fs::write(&vtt, "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nOpening cue\n").unwrap();
+    session.seed_own_cues_for_test(0, track, &vtt, 0.0, 60.0);
+
+    let real = call(&state, "GET", &format!("{base}sub0_0.vtt"), None, "").await;
+    assert_eq!(real.status, StatusCode::OK, "{}", real.text());
+    assert!(real.text().contains("Opening cue"), "{}", real.text());
+    assert_kept_for_session(&real, j["expiresAt"].as_u64().unwrap(), "sub0_0.vtt");
+    state.end_all("test").await;
+}
+
 /// Which subtitle a rendition is, for every audio/original/download situation, is den-core's `subtitle_pick` — the rule
 /// the Apple TV, the iPhone and Den Web pick with. The lists are the shapes releases come in: `forced-first.mkv`
 /// as probed (The Evening Programme), the same release with its SDH track, a Blu-ray with a commentary, a release whose
