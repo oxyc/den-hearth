@@ -1405,14 +1405,14 @@ async fn end_to_end_with(
         .collect();
 
     // Out of order on purpose: 3 starts a job mid-file (-ss), 1 is behind that job (restart), 0 is the
-    // start of the file (restart without -ss), and the rest ride the last job.
+    // start of the file (restart without -ss), and the rest ride the last job. Fetch seg3 before init.mp4
+    // so the first run genuinely starts mid-file instead of running from 0.0 over the entire 30 s fixture.
     let mut order = vec![3, 1, 0];
     order.extend((0..n).filter(|i| ![3, 1, 0].contains(i)));
     let out = temp_dir();
-    let init = call(&state, "GET", &format!("{base}init.mp4"), None, "").await;
-    assert_eq!(init.status, StatusCode::OK);
     let jobs_before_segments = state.jobs_started.load(Relaxed);
     let mut segs = vec![Bytes::new(); n];
+    let mut init = None;
     for i in order {
         let r = call(&state, "GET", &format!("{base}seg{i}.m4s"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "seg{i}: {}", r.text());
@@ -1420,7 +1420,13 @@ async fn end_to_end_with(
         assert!(r.headers["cache-control"].to_str().unwrap().ends_with(", immutable"), "seg{i}");
         assert_eq!(r.headers["accept-ranges"], "bytes");
         segs[i] = r.body;
+        if init.is_none() {
+            let r = call(&state, "GET", &format!("{base}init.mp4"), None, "").await;
+            assert_eq!(r.status, StatusCode::OK);
+            init = Some(r);
+        }
     }
+    let init = init.expect("at least one segment fetched");
     // A connection that broke partway through a finished segment asks for the rest: exactly those bytes, as a 206,
     // open-ended or bounded, and only while the ETag it holds still names what is on disk.
     let last = n - 1;
@@ -4283,14 +4289,15 @@ async fn a_releases_own_subtitles_arrive_with_its_video() {
         r.text()
     };
 
-    // A seek: the run starts at the segment covering 20 s, and its Finnish cue there arrives.
+    // A seek: the run starts at the segment covering 20 s, and its Finnish cue there arrives. Fetch the sought
+    // segment before init.mp4 so the first run genuinely starts at 20 s rather than at 0.0.
     let seek = starts
         .iter()
         .zip(&durs)
         .position(|(start, duration)| *start <= 20.0 && 20.0 < start + duration)
         .unwrap();
-    assert_eq!(get("init.mp4".into()).await.status, StatusCode::OK);
     assert_eq!(get(format!("seg{seek}.m4s")).await.status, StatusCode::OK);
+    assert_eq!(get("init.mp4".into()).await.status, StatusCode::OK);
     let sought = window(get(format!("sub0_{seek}.vtt")).await);
     assert!(sought.contains("Hyvää yötä") && !sought.contains("Moi"), "{sought}");
     // Behind it: another run, from zero, brings the start of the film.
