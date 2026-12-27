@@ -1404,15 +1404,16 @@ async fn end_to_end_with(
         })
         .collect();
 
-    // Out of order on purpose: 3 starts a job mid-file (-ss), 1 is behind that job (restart), 0 is the
-    // start of the file (restart without -ss), and the rest ride the last job. Fetch seg3 before init.mp4
-    // so the first run genuinely starts mid-file instead of running from 0.0 over the entire 30 s fixture.
+    // Out of order on purpose: 3 starts mid-file, then segments before 2 are evicted (the 30 s fixture fits inside
+    // `BEHIND_SEGMENTS`) so 1 and 0 still exercise backward restarts, and the rest ride the last job.
     let mut order = vec![3, 1, 0];
     order.extend((0..n).filter(|i| ![3, 1, 0].contains(i)));
     let out = temp_dir();
+    let init = call(&state, "GET", &format!("{base}init.mp4"), None, "").await;
+    assert_eq!(init.status, StatusCode::OK);
     let jobs_before_segments = state.jobs_started.load(Relaxed);
+    let session = state.session(created["sid"].as_str().unwrap()).unwrap();
     let mut segs = vec![Bytes::new(); n];
-    let mut init = None;
     for i in order {
         let r = call(&state, "GET", &format!("{base}seg{i}.m4s"), None, "").await;
         assert_eq!(r.status, StatusCode::OK, "seg{i}: {}", r.text());
@@ -1420,13 +1421,10 @@ async fn end_to_end_with(
         assert!(r.headers["cache-control"].to_str().unwrap().ends_with(", immutable"), "seg{i}");
         assert_eq!(r.headers["accept-ranges"], "bytes");
         segs[i] = r.body;
-        if init.is_none() {
-            let r = call(&state, "GET", &format!("{base}init.mp4"), None, "").await;
-            assert_eq!(r.status, StatusCode::OK);
-            init = Some(r);
+        if i == 3 {
+            session.evict_before_for_test(2, &state);
         }
     }
-    let init = init.expect("at least one segment fetched");
     // A connection that broke partway through a finished segment asks for the rest: exactly those bytes, as a 206,
     // open-ended or bounded, and only while the ETag it holds still names what is on disk.
     let last = n - 1;

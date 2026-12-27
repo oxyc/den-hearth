@@ -1306,6 +1306,23 @@ impl Session {
         i.finished.push(99);
     }
 
+    #[cfg(test)]
+    pub fn evict_before_for_test(&self, n: usize, st: &AppState) {
+        let mut i = self.lock();
+        let lo = self.segments[n].start - SNAP;
+        let mut freed = 0;
+        i.gops.retain(|g| {
+            let keep = g.start + g.dur > lo;
+            if !keep {
+                let _ = std::fs::remove_file(&g.path);
+                freed += g.size;
+            }
+            keep
+        });
+        i.bytes -= freed;
+        st.scratch_bytes.fetch_sub(freed, Relaxed);
+    }
+
     /// Rendition `n`'s playlist: a segment per video segment from the release's own track where `subs::plan` chose
     /// it, else the one document den-subtitles serves spanning the film. A language with neither is the document,
     /// which serves as empty.
