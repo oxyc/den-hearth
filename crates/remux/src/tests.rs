@@ -5801,6 +5801,29 @@ async fn a_cached_segment_does_not_wait_for_an_unrelated_source_renewal() {
     state.end_all("test").await;
 }
 
+/// Serving a segment several windows ahead must keep the recent tail on disk so an AirPlay handoff at the
+/// actual playhead (behind the phone's read-ahead buffer) serves from scratch instead of restarting ffmpeg.
+#[tokio::test]
+async fn pruning_keeps_recent_segments_behind_read_ahead_for_airplay_handoff() {
+    let origin = origin().await;
+    let state = test_state(&origin, 2, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let session = state.sessions().values().next().cloned().expect("session");
+    assert!(session.segments.len() >= 5, "fixture needs at least 5 segments");
+    for seg in 0..5 {
+        session.cache_segment_for_test(seg);
+    }
+
+    let ahead = session.serve_segment(&state, 4, false, &hyper::HeaderMap::new()).await;
+    assert_eq!(ahead.status(), StatusCode::OK);
+    let handoff = session.serve_segment(&state, 0, false, &hyper::HeaderMap::new()).await;
+    assert_eq!(handoff.status(), StatusCode::OK);
+    assert_eq!(state.jobs_started.load(Relaxed), 0, "segment 0 stayed cached behind seg 4");
+    state.end_all("test").await;
+}
+
 // ---- a restart --------------------------------------------------------------------------------------
 
 /// A second process over `old`'s scratch, after `old` has shut down as `finish` does and the new one has started as
