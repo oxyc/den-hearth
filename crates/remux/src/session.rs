@@ -672,6 +672,32 @@ impl Session {
         Some(chain.into_iter().map(|k| i.gops[k].path.clone()).collect())
     }
 
+    fn own_covered(&self, i: &Inner, n: usize) -> bool {
+        let seg = self.segments[n];
+        let from = seg.start.max(self.info.keyframes.first().copied().unwrap_or(0.0));
+        self.text_tracks.iter().all(|&t| i.own.covers(t, from, seg.end))
+    }
+
+    /// The segment to pre-warm in the background while serving a cached segment `n`.
+    ///
+    /// A rebuilt session (`door` not yet resolved) waits until the first missing video segment is within
+    /// `RESUME_LEAD` so scout isn't contacted unnecessarily. An already-resolved session whose producer
+    /// was parked (`job` is `None`) pre-warms within `AHEAD_SEGMENTS` — and steps back to any cached
+    /// segment whose embedded subtitle window was left short of `subs::TRAIL` when the previous run
+    /// stopped — so a cold ffmpeg restart finishes before the player reaches the gap.
+    pub(super) fn prewarm_target(&self, i: &Inner, n: usize) -> Option<usize> {
+        let last = self.segments.len() - 1;
+        if self.door.get().is_none() {
+            (n + 1..=(n + RESUME_LEAD).min(last)).find(|&m| self.ready(i, m).is_none())
+        } else if i.job.is_none() {
+            (n..=(n + AHEAD_SEGMENTS).min(last))
+                .find(|&m| (m > n && self.ready(i, m).is_none()) || !self.own_covered(i, m))
+                .filter(|&m| self.producer_needed(i, m).ok().unwrap_or(false))
+        } else {
+            None
+        }
+    }
+
     /// Where a job has to start to produce segment `n`: `n`'s own keyframe, unless the next keyframe
     /// is too close behind it to land on reliably (see `job::MIN_SEEK_GAP`), in which case an earlier
     /// segment's. An open-GOP Matroska copy starts one seekable GOP earlier (`open_gop_preroll`).
@@ -1323,6 +1349,18 @@ impl Session {
         st.scratch_bytes.fetch_sub(freed, Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn prewarm_target_for_test(&self, n: usize) -> Option<usize> {
+        let i = self.lock();
+        self.prewarm_target(&i, n)
+    }
+
+    #[cfg(test)]
+    pub fn subtitle_run_for_test(&self, track: usize, w: usize) -> Option<usize> {
+        let i = self.lock();
+        self.subtitle_run_for(&i, track, w)
+    }
+
     /// Rendition `n`'s playlist: a segment per video segment from the release's own track where `subs::plan` chose
     /// it, else the one document den-subtitles serves spanning the film. A language with neither is the document,
     /// which serves as empty.
@@ -1400,14 +1438,18 @@ impl Session {
     }
 
     /// The segment a run has to make for window `w` of own track `track` while playback waits on it: the first window
-    /// after the newest video request, up to `w`, that the runs have not read. `None` once they have, and for a window
+    /// from the newest video request up to `w` that the runs have not read. `None` once they have, and for a window
     /// behind the video or more than `SUBTITLE_LEAD_SEGMENTS` past it.
+    ///
+    /// Including `i.want` handles a window whose video segment was already served from disk (for example after the
+    /// previous producer was parked right at `seg[want].end`, leaving `i.own` short of `subs::TRAIL`) so `sub0_{want}`
+    /// restarts a producer instead of stalling in the gap between `subtitle_run_for` and `behind`.
     fn subtitle_run_for(&self, i: &Inner, track: usize, w: usize) -> Option<usize> {
-        if w <= i.want || w > i.want + SUBTITLE_LEAD_SEGMENTS {
+        if w < i.want || w > i.want + SUBTITLE_LEAD_SEGMENTS {
             return None;
         }
         let first_keyframe = self.info.keyframes.first().copied().unwrap_or(0.0);
-        (i.want + 1..=w).find(|&m| {
+        (i.want..=w).find(|&m| {
             let seg = self.segments[m];
             !i.own.covers(track, seg.start.max(first_keyframe), seg.end)
         })
