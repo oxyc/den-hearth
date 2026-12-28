@@ -2450,6 +2450,43 @@ async fn a_paused_session_releases_its_producer_and_resumes_on_demand() {
     state.end_all("test").await;
 }
 
+/// After a live session's producer is parked, serving a cached segment within `AHEAD_SEGMENTS` of the first
+/// uncached segment pre-warms the replacement producer in the background before the player reaches the gap.
+#[tokio::test]
+#[ignore = "needs ffmpeg"]
+async fn serving_cached_segment_from_parked_session_prewarms_next_producer() {
+    HELD_COPY_OPEN.store(false, Relaxed);
+    let origin = origin().await;
+    let state = test_state(&origin, 4, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let created =
+        call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000030"}"#).await.json();
+    let sid = created["sid"].as_str().unwrap().to_string();
+    let base = created["playlist"].as_str().unwrap().trim_end_matches("master.m3u8").to_string();
+    assert_eq!(call(&state, "GET", &format!("{base}seg0.m4s"), None, "").await.status, StatusCode::OK);
+
+    for _ in 0..200 {
+        if state.active_producers.load(Relaxed) == 0
+            && state.session(&sid).is_some_and(|s| s.job_pid().is_none())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(state.session(&sid).is_some_and(|s| s.job_pid().is_none()), "the producer was not parked");
+    assert_eq!(state.jobs_started.load(Relaxed), 1);
+
+    HELD_COPY_OPEN.store(true, Relaxed);
+    // Serving cached seg1 (within AHEAD_SEGMENTS of missing seg5) must start job 2 in the background.
+    assert_eq!(call(&state, "GET", &format!("{base}seg1.m4s"), None, "").await.status, StatusCode::OK);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.jobs_started.load(Relaxed) < 2 {
+        assert!(Instant::now() < deadline, "serving a cached segment from a parked session did not pre-warm");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    state.end_all("test").await;
+}
+
 #[tokio::test]
 #[ignore = "needs ffmpeg"]
 async fn one_two_four_and_eight_sessions_stay_inside_the_active_cap() {
@@ -4033,6 +4070,76 @@ async fn behind_subtitle_window_probe_returns_empty_instead_of_stalling() {
     assert_eq!(real.status, StatusCode::OK, "{}", real.text());
     assert!(real.text().contains("Opening cue"), "{}", real.text());
     assert_kept_for_session(&real, j["expiresAt"].as_u64().unwrap(), "sub0_0.vtt");
+    state.end_all("test").await;
+}
+
+/// When a live session's producer is parked right after finishing segment K, `i.own` stops `subs::TRAIL` short of
+/// segment K's end. Serving an earlier cached segment must pre-warm from segment K (not K+1) to close the gap, and
+/// once K is covered it pre-warms K+1 as soon as it enters `AHEAD_SEGMENTS`.
+#[tokio::test]
+async fn parked_session_prewarms_ahead_and_bridges_subtitle_trail_gap() {
+    let origin = origin().await;
+    let state = test_state(&origin, 2, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let session = state.sessions().values().next().cloned().expect("session");
+    assert!(session.resolved() && session.job_pid().is_none());
+    assert!(session.segments.len() > 5, "fixture needs at least 6 segments");
+
+    for n in 0..=4 {
+        session.cache_segment_for_test(n);
+    }
+    let tracks: Vec<usize> = session.renditions.iter().filter_map(|r| r.own).collect();
+    assert!(!tracks.is_empty(), "fixture needs at least one embedded subtitle track");
+    let vtt = session.dir.join("seeded-trail.vtt");
+    std::fs::write(&vtt, "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nCue\n").unwrap();
+    let seg4_end = session.segments[4].end;
+    // Simulate a producer parked right at seg4.end (so own coverage stops TRAIL short of seg4.end).
+    for &track in &tracks {
+        session.seed_own_cues_for_test(0, track, &vtt, 0.0, seg4_end - crate::subs::TRAIL);
+    }
+    assert_eq!(
+        session.prewarm_target_for_test(0),
+        Some(4),
+        "pre-warm must step back to seg4 to close the subtitle TRAIL gap"
+    );
+
+    // Once seg4 is fully covered, seg5 is outside AHEAD_SEGMENTS (4) from seg0, and inside from seg1.
+    for &track in &tracks {
+        session.seed_own_cues_for_test(0, track, &vtt, 0.0, seg4_end);
+    }
+    assert_eq!(session.prewarm_target_for_test(0), None);
+    assert_eq!(session.prewarm_target_for_test(1), Some(5));
+    state.end_all("test").await;
+}
+
+/// Requesting the subtitle window for the current video segment (`w == i.want`) when `i.own` does not yet cover it
+/// (e.g. a producer was parked at `seg[want].end`, leaving `i.own` short of `subs::TRAIL`) must still trigger a run
+/// rather than falling into the gap between `subtitle_run_for` and `behind`.
+#[tokio::test]
+async fn subtitle_window_at_current_segment_starts_producer_when_uncovered() {
+    let origin = origin().await;
+    let state = test_state(&origin, 2, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015","startAt":20}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let session = state.sessions().values().next().cloned().expect("session");
+    let want = session.wanted();
+    assert!(want > 0 && want + 1 < session.segments.len());
+    let track = session.renditions[0].own.expect("embedded track");
+    let vtt = session.dir.join("seeded-current.vtt");
+    std::fs::write(&vtt, "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nCue\n").unwrap();
+    let want_end = session.segments[want].end;
+
+    session.seed_own_cues_for_test(0, track, &vtt, 0.0, want_end - crate::subs::TRAIL);
+    assert_eq!(session.subtitle_run_for_test(track, want), Some(want));
+    assert_eq!(session.subtitle_run_for_test(track, want + 1), Some(want));
+    assert_eq!(session.subtitle_run_for_test(track, want - 1), None);
+
+    session.seed_own_cues_for_test(0, track, &vtt, 0.0, want_end);
+    assert_eq!(session.subtitle_run_for_test(track, want), None);
+    assert_eq!(session.subtitle_run_for_test(track, want + 1), Some(want + 1));
     state.end_all("test").await;
 }
 

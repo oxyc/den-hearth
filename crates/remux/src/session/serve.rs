@@ -193,14 +193,11 @@ impl Session {
                     Ok(None) => false,
                     Err(()) => return source_failed(),
                 };
-                // A rebuilt session serving from scratch: once what scratch holds runs out within `RESUME_LEAD`
-                // segments of this one, its release is fetched and a run started there, while the player still
-                // plays what it has.
-                if ready.is_some() && self.door.get().is_none() && !i.warming {
-                    let last = self.segments.len() - 1;
-                    if let Some(m) =
-                        (n + 1..=(n + RESUME_LEAD).min(last)).find(|&m| self.ready(&i, m).is_none())
-                    {
+                // Pre-warm the next uncached segment in the background while serving from scratch: for a
+                // rebuilt session once the gap is within `RESUME_LEAD`, and for a live session whose
+                // producer was parked once within `AHEAD_SEGMENTS`.
+                if ready.is_some() && !i.warming {
+                    if let Some(m) = self.prewarm_target(&i, n) {
                         i.warming = true;
                         let (s, st) = (self.clone(), st.clone());
                         tokio::spawn(async move {
