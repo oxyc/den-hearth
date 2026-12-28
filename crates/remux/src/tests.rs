@@ -1404,14 +1404,15 @@ async fn end_to_end_with(
         })
         .collect();
 
-    // Out of order on purpose: 3 starts a job mid-file (-ss), 1 is behind that job (restart), 0 is the
-    // start of the file (restart without -ss), and the rest ride the last job.
+    // Out of order on purpose: 3 starts mid-file, then segments before 2 are evicted (the 30 s fixture fits inside
+    // `BEHIND_SEGMENTS`) so 1 and 0 still exercise backward restarts, and the rest ride the last job.
     let mut order = vec![3, 1, 0];
     order.extend((0..n).filter(|i| ![3, 1, 0].contains(i)));
     let out = temp_dir();
     let init = call(&state, "GET", &format!("{base}init.mp4"), None, "").await;
     assert_eq!(init.status, StatusCode::OK);
     let jobs_before_segments = state.jobs_started.load(Relaxed);
+    let session = state.session(created["sid"].as_str().unwrap()).unwrap();
     let mut segs = vec![Bytes::new(); n];
     for i in order {
         let r = call(&state, "GET", &format!("{base}seg{i}.m4s"), None, "").await;
@@ -1420,6 +1421,9 @@ async fn end_to_end_with(
         assert!(r.headers["cache-control"].to_str().unwrap().ends_with(", immutable"), "seg{i}");
         assert_eq!(r.headers["accept-ranges"], "bytes");
         segs[i] = r.body;
+        if i == 3 {
+            session.evict_before_for_test(2, &state);
+        }
     }
     // A connection that broke partway through a finished segment asks for the rest: exactly those bytes, as a 206,
     // open-ended or bounded, and only while the ETag it holds still names what is on disk.
@@ -4283,14 +4287,15 @@ async fn a_releases_own_subtitles_arrive_with_its_video() {
         r.text()
     };
 
-    // A seek: the run starts at the segment covering 20 s, and its Finnish cue there arrives.
+    // A seek: the run starts at the segment covering 20 s, and its Finnish cue there arrives. Fetch the sought
+    // segment before init.mp4 so the first run genuinely starts at 20 s rather than at 0.0.
     let seek = starts
         .iter()
         .zip(&durs)
         .position(|(start, duration)| *start <= 20.0 && 20.0 < start + duration)
         .unwrap();
-    assert_eq!(get("init.mp4".into()).await.status, StatusCode::OK);
     assert_eq!(get(format!("seg{seek}.m4s")).await.status, StatusCode::OK);
+    assert_eq!(get("init.mp4".into()).await.status, StatusCode::OK);
     let sought = window(get(format!("sub0_{seek}.vtt")).await);
     assert!(sought.contains("Hyvää yötä") && !sought.contains("Moi"), "{sought}");
     // Behind it: another run, from zero, brings the start of the film.
@@ -5798,6 +5803,29 @@ async fn a_cached_segment_does_not_wait_for_an_unrelated_source_renewal() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.into_body().collect().await.unwrap().to_bytes(), "cached segment");
     assert_eq!(calls.load(Relaxed), 0, "usable bytes need no renewal");
+    state.end_all("test").await;
+}
+
+/// Serving a segment several windows ahead must keep the recent tail on disk so an AirPlay handoff at the
+/// actual playhead (behind the phone's read-ahead buffer) serves from scratch instead of restarting ffmpeg.
+#[tokio::test]
+async fn pruning_keeps_recent_segments_behind_read_ahead_for_airplay_handoff() {
+    let origin = origin().await;
+    let state = test_state(&origin, 2, Duration::from_secs(600));
+    let cookie = login(&state, "phone-key").await;
+    let r = call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015"}"#).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let session = state.sessions().values().next().cloned().expect("session");
+    assert!(session.segments.len() >= 5, "fixture needs at least 5 segments");
+    for seg in 0..5 {
+        session.cache_segment_for_test(seg);
+    }
+
+    let ahead = session.serve_segment(&state, 4, false, &hyper::HeaderMap::new()).await;
+    assert_eq!(ahead.status(), StatusCode::OK);
+    let handoff = session.serve_segment(&state, 0, false, &hyper::HeaderMap::new()).await;
+    assert_eq!(handoff.status(), StatusCode::OK);
+    assert_eq!(state.jobs_started.load(Relaxed), 0, "segment 0 stayed cached behind seg 4");
     state.end_all("test").await;
 }
 

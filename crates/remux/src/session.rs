@@ -48,6 +48,10 @@ use den_net::DolbyVisionPlay;
 
 /// How far ahead of the newest request a job may produce before it is paused, in segments.
 const AHEAD_SEGMENTS: usize = 4;
+/// How many segments behind the newest request stay on disk when pruning. iOS WebKit buffers several segments ahead
+/// of the playhead before AirPlay connects; keeping this tail avoids deleting the segment AirPlay immediately asks
+/// for and forcing a cold ffmpeg restart that exceeds AirPlay's 5 s segment timeout.
+const BEHIND_SEGMENTS: usize = 6;
 /// How far past the newest video segment asked for a request for a window of the release's own subtitles still counts
 /// as playback asking for it, in segments. A native player buffers subtitles further ahead than video: Apple TV asks
 /// for windows up to eight segments past its newest video request, and while one goes unanswered it asks for no more
@@ -1061,11 +1065,11 @@ impl Session {
         }
     }
 
-    /// Delete the GOPs outside the window around segment `n`: everything before the previous segment,
+    /// Delete the GOPs outside the window around segment `n`: everything older than `BEHIND_SEGMENTS` behind it,
     /// and anything a dead job left far ahead.
     fn prune(&self, i: &mut Inner, n: usize, st: &AppState) {
         let last = self.segments.len() - 1;
-        let lo = self.segments[n.saturating_sub(1)].start - SNAP;
+        let lo = self.segments[n.saturating_sub(BEHIND_SEGMENTS)].start - SNAP;
         let hi = pause_edge(&self.segments, n, i.sub_want, !self.text_tracks.is_empty())
             .max(self.segments[(n + AHEAD_SEGMENTS + 1).min(last)].end)
             + SNAP;
@@ -1300,6 +1304,23 @@ impl Session {
             size,
         });
         i.finished.push(99);
+    }
+
+    #[cfg(test)]
+    pub fn evict_before_for_test(&self, n: usize, st: &AppState) {
+        let mut i = self.lock();
+        let lo = self.segments[n].start - SNAP;
+        let mut freed = 0;
+        i.gops.retain(|g| {
+            let keep = g.start + g.dur > lo;
+            if !keep {
+                let _ = std::fs::remove_file(&g.path);
+                freed += g.size;
+            }
+            keep
+        });
+        i.bytes -= freed;
+        st.scratch_bytes.fetch_sub(freed, Relaxed);
     }
 
     /// Rendition `n`'s playlist: a segment per video segment from the release's own track where `subs::plan` chose
