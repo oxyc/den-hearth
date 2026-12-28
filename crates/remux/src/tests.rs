@@ -4122,7 +4122,8 @@ async fn subtitle_window_at_current_segment_starts_producer_when_uncovered() {
     let origin = origin().await;
     let state = test_state(&origin, 2, Duration::from_secs(600));
     let cookie = login(&state, "phone-key").await;
-    let r = call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015","startAt":20}"#).await;
+    let r =
+        call(&state, "POST", "/remux/session", Some(&cookie), r#"{"imdb":"tt0000015","startAt":20}"#).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     let session = state.sessions().values().next().cloned().expect("session");
     let want = session.wanted();
