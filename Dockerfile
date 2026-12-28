@@ -60,10 +60,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-c
 
 # JS runtime for yt-dlp. Recent yt-dlp requires one to run the player JavaScript it extracts formats
 # from; deno is the one yt-dlp enables by default.
-ARG DENO_VERSION=2.9.9
+ARG DENO_VERSION=2.9.10
 # Checksummed like yt-dlp below: this binary executes YouTube's JS in our container, so it is the
 # last thing that should arrive unverified.
-ARG DENO_SHA256_AMD64=96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909
+ARG DENO_SHA256_AMD64=8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63
 RUN set -eux; \
     case "$TARGETARCH" in \
       amd64) arch=x86_64-unknown-linux-gnu; sha=$DENO_SHA256_AMD64 ;; \
